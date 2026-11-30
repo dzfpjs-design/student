@@ -352,7 +352,7 @@ ENUMS['frame_motion_band'] = frozenset(('lt_2', '2_to_4_5', '4_5_to_7', '7_to_11
 ENUMS['frame_skin_band'] = frozenset(('lt_025', '025_to_10', '10_to_22', 'ge_22'))
 ENUMS['frame_content_motion'] = frozenset(('changed', 'unchanged', 'unavailable'))
 ENUMS['frame_paper_band'] = frozenset(('lt_10', 'ge_10'))
-ENUMS['frame_light_band'] = frozenset(('dark', 'usable'))
+ENUMS['frame_light_band'] = frozenset(('dark', 'dim_with_ink', 'usable'))
 # Existing fixed structured stdout producers; no dynamic event passthrough.
 EVENTS = EVENTS.union(('privacy_database_delete_failed', 'privacy_analysis_candidate_residual', 'privacy_delete_dependency_blocked', 'learning_adaptation_pending', 'document_learning_worker_error', 'speaking_candidate_worker_error', 'pet_audio_worker_error'))
 ERROR_CODES = ERROR_CODES.union(('RUNTIME_AWAKE_UNCONFIRMED','LOCAL_SERVICE_SHUTDOWN_PENDING','LOCAL_SERVICE_SHUTDOWN_ABNORMAL'))

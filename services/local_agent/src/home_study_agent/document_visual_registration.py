@@ -3,16 +3,19 @@
 There is no image/descriptor serialization. Landmarks are restricted to OCR ink
 neighbourhoods: a stationary desk must never register two different worksheets.
 """
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from hashlib import sha256
 from math import atan2, degrees, hypot
+import re
 from threading import RLock, Timer
 from time import monotonic
 from weakref import WeakKeyDictionary, WeakSet
 
 import cv2
 import numpy as np
+
+from .document_lighting import compensate_lighting, estimate_page_lighting
 
 from .document_preview_accumulator import _scale, _spread, _text_key, _TEMPLATE, partition_registered_lines
 from .document_text_overlap import compare as compare_text_overlap
@@ -45,9 +48,12 @@ class Landmarks:
     descriptors: np.ndarray = field(repr=False)
 
 
+ANCHOR_LIMIT = 3
+
+
 class LandmarkCache:
-    """One fixed source, bounded RAM, and five minutes of validated idle time."""
-    def __init__(self, *, ttl=300, limit=4, clock=monotonic):
+    """A bounded set of independent fixed references for one live capture source."""
+    def __init__(self, *, ttl=300, limit=ANCHOR_LIMIT, clock=monotonic):
         self._items = OrderedDict()
         self._ttl, self._limit, self._clock = ttl, limit, clock
         self._lock = RLock()
@@ -78,51 +84,60 @@ class LandmarkCache:
 
     def clear(self, child_id=None):
         with self._lock:
-            for scope in list(self._items):
-                if child_id is None or scope[1] == child_id:
-                    del self._items[scope]
+            for key in list(self._items):
+                if child_id is None or key[0][1] == child_id:
+                    del self._items[key]
             self._schedule()
 
     def activate(self, scope):
         with self._lock:
             now = self._clock()
+            removed = False
             for key, (_, _, _, at) in list(self._items.items()):
-                if key != scope or now - at >= self._ttl:
+                if key[0] != scope or now - at >= self._ttl:
                     del self._items[key]
-            self._schedule()
+                    removed = True
+            if removed:
+                self._schedule()
 
     def get(self, scope, anchor_id, frame_sha):
         with self._lock:
             self.activate(scope)
-            value = self._items.get(scope)
+            value = self._items.get((scope, anchor_id))
             if value is None or value[:2] != (anchor_id, frame_sha):
                 return None
-            self._items.move_to_end(scope)
             # Merely looking up an anchor cannot extend its lifetime. The
             # caller refreshes it only after verified registration commits.
             return value[2]
 
+    def anchor_ids(self, scope):
+        with self._lock:
+            self.activate(scope)
+            return tuple(key[1] for key in reversed(self._items))
+
     def touch(self, scope, anchor_id, frame_sha):
         """Renew idle time without replacing the original geometry/descriptors."""
         with self._lock:
-            value = self._items.get(scope)
+            key = (scope, anchor_id)
+            value = self._items.get(key)
             if value is None or value[:2] != (anchor_id, frame_sha):
                 return False
             now = self._clock()
             if now - value[3] >= self._ttl:
-                del self._items[scope]
+                del self._items[key]
                 self._schedule()
                 return False
-            self._items[scope] = (*value[:3], now)
-            self._items.move_to_end(scope)
+            self._items[key] = (*value[:3], now)
+            self._items.move_to_end(key)
             self._schedule()
             return True
 
     def put(self, scope, anchor_id, landmarks):
         with self._lock:
             self.activate(scope)
-            self._items[scope] = (anchor_id, landmarks.frame_sha256, landmarks, self._clock())
-            self._items.move_to_end(scope)
+            key = (scope, anchor_id)
+            self._items[key] = (anchor_id, landmarks.frame_sha256, landmarks, self._clock())
+            self._items.move_to_end(key)
             while len(self._items) > self._limit:
                 self._items.popitem(last=False)
             self._schedule()
@@ -259,11 +274,16 @@ def extract_landmarks(image, frame, diagnostics=None):
             return None
         brightness, contrast = float(gray.mean()), float(gray.std())
         report('dark', brightness=round(brightness, 1), contrast=round(contrast, 1))
-        if brightness < 20 or contrast < 7:
+        if brightness < 20:
             return None
         factor = min(1., 1920 / max(width, height))
         if factor < 1:
             gray = cv2.resize(gray, (round(width * factor), round(height * factor)), interpolation=cv2.INTER_AREA)
+        lighting = estimate_page_lighting(gray)
+        if contrast < 7 and lighting is None:
+            return None
+        if lighting is not None:
+            gray = compensate_lighting(gray, lighting)
         h, w = gray.shape
         mask = np.zeros_like(gray)
         for line in lines:
@@ -366,6 +386,150 @@ def _text_evidence(anchor, frame, matrix, diagnostics=None):
     return bool(consistent), bool(broad_conflict)
 
 
+def _body_readings(frame, matrix=None, scale=None):
+    readings = []
+    frame_scale = _scale(frame)
+    if scale is None:
+        scale = frame_scale
+    for line in frame['lines']:
+        if line['confidence'] < .9:
+            continue
+        key = _text_key(line['text'])
+        if not key or _TEMPLATE.match(key):
+            continue
+        polygon = np.asarray(line['original_polygon']) * frame_scale
+        if matrix is not None:
+            polygon = polygon @ matrix[:, :2].T + matrix[:, 2]
+        readings.append((key, polygon / scale))
+    return readings
+
+
+def _inside_unchanged_division_exercise(low, high, labels, dividends, divisors):
+    """Check the result slot beside a divisor under a numbered, unchanged dividend."""
+    x, middle = low[0], (low[1] + high[1]) / 2
+    height = high[1] - low[1]
+    above = [(a, b) for a, b in dividends if abs(x - a[0]) <= .65 * height
+             and .85 * height <= middle - (a[1] + b[1]) / 2 <= 2.2 * height]
+    left = [(a, b) for a, b in divisors if .1 * height <= x - b[0] <= 4 * height
+            and abs(middle - (a[1] + b[1]) / 2) <= .45 * height]
+    if len(above) != 1 or len(left) != 1:
+        return False
+    dividend_low, dividend_high = above[0]
+    divisor_low, _ = left[0]
+    dividend_middle = (dividend_low[1] + dividend_high[1]) / 2
+    return sum(abs(a[0] - divisor_low[0]) <= .65 * height
+               and abs((a[1] + b[1]) / 2 - dividend_middle) <= .45 * height
+               for a, b in labels) == 1
+
+
+def _incompatible_readings(previous, current):
+    """Veto spatially separate substitutions on copied forms with shared body text.
+
+    Compare only reciprocal, similarly sized regions. A larger OCR region
+    spanning unchanged smaller rows is ambiguous, not a confirmed substitution.
+    Text resemblance here can only suppress a veto; it cannot establish identity.
+    """
+    if not previous or not current:
+        return False
+    old, new = (np.asarray([polygon for _, polygon in rows]) for rows in (previous, current))
+    old_low, old_high, new_low, new_high = old.min(1), old.max(1), new.min(1), new.max(1)
+    overlap = np.prod(np.maximum(0, np.minimum(new_high[:, None], old_high) - np.maximum(new_low[:, None], old_low)), axis=2)
+    union = np.prod(new_high - new_low, axis=1)[:, None] + np.prod(old_high - old_low, axis=1) - overlap
+    iou = overlap / np.maximum(union, 1e-12)
+    old_best = iou.argmax(axis=0)
+    new_best = iou.argmax(axis=1)
+    labels, dividends, divisors = [], [], []
+    for n, o in enumerate(new_best):
+        text = current[n][0]
+        if old_best[o] != n or iou[n, o] < .85 or previous[o][0] != text:
+            continue
+        if re.fullmatch(r'\d{1,3}[.．、]', text):
+            labels.append((new_low[n], new_high[n]))
+        elif text.isdecimal():
+            dividends.append((new_low[n], new_high[n]))
+        elif re.fullmatch(r'[/÷]\s*\d+', text):
+            divisors.append((new_low[n], new_high[n]))
+    agreeing_rows = np.array([i for i, j in enumerate(new_best)
+                              if iou[i, j] >= .60 and previous[j][0] == current[i][0]
+                              and sum(c.isalnum() for c in current[i][0]) >= 8], dtype=int)
+    disputed = []
+    for n, o in enumerate(new_best):
+        if old_best[o] != n or iou[n, o] < .60:
+            continue
+        left, right = previous[o][0], current[n][0]
+        if left == right:
+            continue
+        # Several answer edits on one page must retain both source readings.
+        # Only waive the form-substitution veto for this local, unchanged
+        # arithmetic layout; the independent visual/text identity is still required.
+        if (left.isdecimal() and right.isdecimal()
+                and _inside_unchanged_division_exercise(new_low[n], new_high[n], labels, dividends, divisors)
+                and _inside_unchanged_division_exercise(old_low[o], old_high[o], labels, dividends, divisors)):
+            continue
+        if len(agreeing_rows) >= 2:
+            # A paragraph-sized duplicate OCR box spanning several agreed
+            # source lines cannot independently contradict those same rows.
+            covered = overlap[agreeing_rows, o] / np.maximum(1e-12, np.prod((new_high - new_low)[agreeing_rows], axis=1))
+            if np.count_nonzero(covered >= .85) >= 2:
+                continue
+        # Common stems on two worksheets can differ only in their numbers.
+        # OCR splits/joins and a local correction can still be kept as alternatives.
+        left_grams = {left[i:i + 3] for i in range(len(left) - 2)}
+        right_grams = {right[i:i + 3] for i in range(len(right) - 2)}
+        if min(len(left_grams), len(right_grams)) >= 3:
+            related = len(left_grams & right_grams) >= .35 * min(len(left_grams), len(right_grams))
+            numerical_change = (any(c.isdigit() for c in left) and any(c.isdigit() for c in right)
+                                and ''.join(c for c in left if not c.isdigit()) == ''.join(c for c in right if not c.isdigit()))
+            if related and not numerical_change:
+                continue
+        elif not (left.isdecimal() and right.isdecimal()):
+            continue
+        center = new[n].mean(0)
+        if any(np.linalg.norm(center - other) >= .15 for other in disputed):
+            return True
+        disputed.append(center)
+    return False
+
+
+def _body_corroboration(previous, current, scale, diagnostics):
+    """Test an image-only transform on unique, substantial OCR lines held out of its fit."""
+    by_key = []
+    totals = []
+    for rows in (previous, current):
+        counts = Counter(key for key, _ in rows)
+        totals.append(sum(sum(c.isalnum() for c in key) for key, _ in rows))
+        by_key.append({key: polygon for key, polygon in rows if counts[key] == 1
+                       and sum(c.isalnum() for c in key) >= 8
+                       and len({c.casefold() for c in key if c.isalnum()}) >= 4})
+    fixed, moving = by_key
+    shared = sorted(fixed.keys() & moving.keys())
+    accepted = [k for k in shared if np.linalg.norm((fixed[k].mean(0) - moving[k].mean(0)) * scale) <= .006
+                and np.max(np.linalg.norm((fixed[k] - moving[k]) * scale, axis=1)) <= .020]
+    amount = sum(sum(c.isalnum() for c in k) for k in accepted)
+    coverage = amount / max(1, *totals)
+    diagnostics.update(body_agreement_lines=len(accepted), body_agreement_characters=amount,
+                       body_agreement_fraction=round(coverage, 4))
+    if len(accepted) < 6 or len(accepted) < .75 * len(shared) or amount < 80 or coverage < .45:
+        return False
+    for collection in by_key:
+        shapes = np.asarray([collection[k] for k in accepted]) * scale
+        if not _registration_support(shapes.reshape(-1, 2), scale):
+            return False
+        directions = shapes[:, 1] - shapes[:, 0]
+        lengths = np.linalg.norm(directions, axis=1)
+        if np.any(lengths <= 1e-12):
+            return False
+        _, axes = np.linalg.eigh((directions / lengths[:, None]).T @ (directions / lengths[:, None]))
+        normal = np.array([-axes[1, -1], axes[0, -1]])
+        rows = shapes.mean(1) @ normal
+        depth = np.ptp(rows)
+        if depth < max(.07, 3 * np.median(np.ptp(shapes @ normal, axis=1))):
+            return False
+        if len(set(np.minimum(2, ((rows - rows.min()) / depth * 3).astype(int)))) < 3:
+            return False
+    return True
+
+
 def register(anchor, frame, fixed, moving):
     """Return a checked transform or an unconfirmed-content boundary; no warp."""
     if fixed is None or moving is None:
@@ -393,14 +557,24 @@ def register(anchor, frame, fixed, moving):
         if matrix is None or mask is None or not np.isfinite(matrix).all():
             return None, False, None
         inliers = mask.ravel().astype(bool)
-        if inliers.sum() < 24 or inliers.mean() < .65:
+        weak_consensus = inliers.mean() < .65
+        # A weaker ratio is only a candidate for the separate, stricter
+        # body-text corroboration below; it cannot use the usual text shortcut.
+        if inliers.sum() < 24 or (weak_consensus and (inliers.sum() < 72 or inliers.mean() < .55)):
             return None, False, {'method': METHOD, 'status': 'insufficient_inliers',
                                  'matches': len(matches), 'inliers': int(inliers.sum())}
         residuals = np.linalg.norm(source @ matrix[:, :2].T + matrix[:, 2] - target, axis=1)[inliers]
         scale = hypot(matrix[0, 0], matrix[1, 0])
         angle = abs(degrees(atan2(matrix[1, 0], matrix[0, 0])))
-        if (not .9 <= scale <= 1.1 or angle > 5 or np.linalg.norm(matrix[:, 2]) > .08
-                or np.quantile(residuals, .9) > .003 or residuals.max() > .005
+        # The affine offset is motion at the upper-left corner. Rotation or
+        # zoom about the sheet centre adds an offset there even on a fixed desk.
+        # Bound centre motion and rotation independently in frame-diagonal units.
+        centre_motion = np.linalg.norm(matrix[:, :2] @ (incoming_scale / 2) + matrix[:, 2] - anchor_scale / 2)
+        pose = {'centre_motion_diagonal': round(float(centre_motion), 5),
+                'rotation_degrees': round(angle, 3), 'linear_scale': round(scale, 5)}
+        if not .9 <= scale <= 1.1 or angle > 5 or centre_motion > .08:
+            return None, False, {'method': METHOD, 'status': 'pose_outside_limits', **pose}
+        if (np.quantile(residuals, .9) > .003 or residuals.max() > .005
                 or not _registration_support(source[inliers], incoming_scale)
                 or not _registration_support(target[inliers], anchor_scale)):
             return None, False, None
@@ -409,16 +583,30 @@ def register(anchor, frame, fixed, moving):
         intersection = reference_overlap(transformed)
         if intersection < .80:
             return None, False, None
-        stable, holdout = _spatial_holdout(source[inliers], target[inliers])
+        stable, holdout = _spatial_holdout(source[inliers] - incoming_scale / 2, target[inliers] - anchor_scale / 2)
         if not stable:
             return None, False, {'method': METHOD, **holdout}
         content = {}
         consistent, conflict = _text_evidence(anchor, frame, matrix, diagnostics=content)
+        previous = _body_readings(anchor, scale=anchor_scale)
+        current = _body_readings(frame, matrix, anchor_scale)
+        # Two distinct printed passages/numeric fields replaced at the same
+        # locations defeat apparent identity from the rest of a common form.
+        incompatible = _incompatible_readings(previous, current)
+        if weak_consensus or not consistent:
+            # Geometry is established solely by pixels (including all normal
+            # spatial holdouts). Test that transform against exact OCR text;
+            # a guessed alignment from shared text cannot enter this path.
+            precise = (inliers.sum() >= 72 and np.quantile(residuals, .9) <= .0015
+                       and holdout['holdout_p90'] <= .002 and holdout['holdout_max'] <= .003)
+            consistent = precise and _body_corroboration(previous, current, anchor_scale, content)
+        if incompatible:
+            consistent, conflict = False, True
         stats = {'method': METHOD, 'anchor_frame_sha256': fixed.frame_sha256,
                  'source_frame_sha256': moving.frame_sha256, 'inliers': int(inliers.sum()),
                  'matches': len(matches), 'p90_residual': round(float(np.quantile(residuals, .9)), 6),
                  'status': 'verified' if consistent else 'conflicting_page' if conflict else 'text_identity_unconfirmed',
-                 **holdout, **content}
+                 **pose, **holdout, **content}
         # The geometry and independent unchanged text establish a usable
         # coordinate registration, not immutable page content. Preserve edits
         # as competing readings; physical boundaries belong to the source/page

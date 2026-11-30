@@ -220,39 +220,60 @@ class DocumentOcrPreviewService:
             return build_page_draft(page_token, preview_id, frame, allow_text_anchor=False)
         where = ("session_id=? AND child_id=? AND phase=? AND lease_id=? AND monitor_generation=? AND page_token=?")
         parameters = (*scope, page_token)
-        anchor = connection.execute(f"""SELECT preview_id,geometry_json,page_draft_json FROM document_ocr_preview
-            WHERE {where} AND json_extract(page_draft_json,'$.reason') IN ('anchor_started','conflicting_page')
-            ORDER BY rowid DESC LIMIT 1""", parameters).fetchone()
-        if anchor is None:
-            return build_page_draft(page_token, preview_id, frame, visual_anchor=landmarks is not None, allow_text_anchor=False)
-        anchor_frame = json.loads(anchor['geometry_json'])
-        anchor_draft = json.loads(anchor['page_draft_json'])
-        fixed = self._visual_landmarks.get((*scope, page_token), anchor['preview_id'], anchor_frame['frame_sha256'])
-        if anchor_draft.get('alignment_method') == METHOD and fixed is None:
-            # No raw frame/descriptor is persisted. After restart/expiry the
-            # durable old draft stays readable, but a new coordinate anchor is
-            # required rather than silently continuing without its evidence.
-            return build_page_draft(page_token, preview_id, frame, visual_anchor=landmarks is not None, allow_text_anchor=False)
+        def separate(evidence=None, *, can_anchor=True):
+            return build_page_draft(page_token, preview_id, frame, visual_anchor=can_anchor and landmarks is not None,
+                                    registration=evidence, allow_text_anchor=False)
+
+        # Only committed root frames with live local descriptors are eligible.
+        # A successful intermediate observation never becomes a transform hop.
+        candidates = self._visual_landmarks.anchor_ids(parameters)
+        if not candidates:
+            return separate()
+        marks = ','.join('?' for _ in candidates)
+        anchors = {row['preview_id']: row for row in connection.execute(
+            f"SELECT preview_id,geometry_json FROM document_ocr_preview WHERE preview_id IN ({marks}) AND {where}",
+            (*candidates, *parameters))}
+        matches = []
+        newest_evidence = None
+        # The first root owns the most recent committed match, including a
+        # return to an earlier frame. A mere cache read cannot promote a root.
+        for index, anchor_id in enumerate(candidates):
+            row = anchors.get(anchor_id)
+            if row is None:
+                return separate()
+            reference = json.loads(row['geometry_json'])
+            fixed = self._visual_landmarks.get(parameters, anchor_id, reference['frame_sha256'])
+            matrix, conflict, evidence = register(reference, frame, fixed, landmarks)
+            if index == 0:
+                newest_evidence = evidence
+                if conflict:
+                    return separate(evidence)
+            if matrix is None:
+                continue
+            duplicate = connection.execute(f"""SELECT 1 FROM document_ocr_preview
+                WHERE {where} AND frame_sha256=? AND json_extract(page_draft_json,'$.anchor_preview_id')=?
+                AND json_extract(page_draft_json,'$.reason') IN ('anchor_started','conflicting_page','merged') LIMIT 1""",
+                (*parameters, frame['frame_sha256'], anchor_id)).fetchone()
+            if duplicate:
+                # A replay cannot prove a return to an older physical page or
+                # resurrect that group's accumulated observations.
+                if index:
+                    return separate()
+                return build_page_draft(page_token, preview_id, frame, anchor_id=anchor_id, anchor=reference,
+                                        duplicate=True, registration=evidence)
+            matches.append((anchor_id, reference, matrix, evidence))
+        if not matches:
+            return separate(newest_evidence)
+        if len(matches) != 1:
+            return separate({'method': METHOD, 'status': 'ambiguous_anchor'}, can_anchor=False)
+        anchor_id, anchor_frame, matrix, evidence = matches[0]
         latest = connection.execute(f"""SELECT page_draft_json FROM document_ocr_preview
             WHERE {where} AND json_extract(page_draft_json,'$.anchor_preview_id')=?
             AND json_extract(page_draft_json,'$.reason') IN ('anchor_started','conflicting_page','merged')
-            ORDER BY rowid DESC LIMIT 1""", (*parameters, anchor['preview_id'])).fetchone()
-        duplicate = connection.execute(f"""SELECT 1 FROM document_ocr_preview
-            WHERE {where} AND json_extract(page_draft_json,'$.anchor_preview_id')=? AND frame_sha256=?
-            AND json_extract(page_draft_json,'$.reason') IN ('anchor_started','conflicting_page','merged') LIMIT 1""",
-            (*parameters, anchor['preview_id'], frame['frame_sha256'])).fetchone()
-        matrix, conflict, evidence = register(anchor_frame, frame, fixed, landmarks)
-        if matrix is None:
-            # Live previews require checked image geometry AND independent
-            # text agreement. The standalone text-only utility is not a live
-            # fallback. A qualified new source starts its own candidate; it
-            # never inherits the old draft or claims a physical page turn.
-            return build_page_draft(page_token, preview_id, frame, visual_anchor=landmarks is not None,
-                                    registration=evidence, allow_text_anchor=False)
-        draft = build_page_draft(page_token, preview_id, frame, anchor_id=anchor['preview_id'],
+            ORDER BY rowid DESC LIMIT 1""", (*parameters, anchor_id)).fetchone()
+        draft = build_page_draft(page_token, preview_id, frame, anchor_id=anchor_id,
                                  anchor=anchor_frame, previous=json.loads(latest['page_draft_json']),
-                                 duplicate=duplicate is not None, visual_matrix=matrix,
-                                 visual_conflict=conflict, registration=evidence)
+                                 visual_matrix=matrix, registration=evidence)
         if (not draft['merged'] and draft['reason'] not in {'duplicate_frame', 'line_limit', 'source_limit'}
                 and draft['anchor_preview_id'] != preview_id):
             # A checked transform may still leave a newly visible OCR region
@@ -350,6 +371,10 @@ class DocumentOcrPreviewService:
                  json.dumps(draft, ensure_ascii=False, allow_nan=False) if draft is not None else None,
                  text, question_count, preview['created_at']))
             connection.commit()
+            if draft and (draft.get('registration') or {}).get('status') == 'conflicting_page':
+                # A confirmed content conflict ends every older candidate's
+                # eligibility, even when the renderer's source token is stable.
+                self._visual_landmarks.clear(child_id)
             if (landmarks is not None and draft is not None
                     and draft['anchor_preview_id'] == preview['preview_id']
                     and draft['reason'] in {'anchor_started', 'conflicting_page'}):

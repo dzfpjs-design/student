@@ -13,6 +13,8 @@ import * as inputs from './LocalInputs'
 import type { SessionWorkspaceState, TutorTurn } from './types'
 import { readTutorCompletions } from './tutorCompletionJournal'
 import { TutorPlaybackController } from './tutorPlaybackController'
+import { reviewCourseApi as courses, type ReviewCourse } from './reviewCourseApi'
+import type { TutorPlaybackCheckpoint } from './types'
 import * as ocrEvidence from './tutorOcrEvidence'
 import type { DocumentCameraCapture } from './DocumentCameraCapture'
 import { emitCaptureReceipt } from './deviceCommandReceipt'
@@ -62,6 +64,36 @@ beforeEach(() => {
   vi.spyOn(localApi, 'agentRuntimeStatus').mockResolvedValue({} as never)
 })
 afterEach(() => { cleanup(); localStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+it('keeps one live companion and clears the course blackboard when returning to the timetable', async () => {
+  const date='2026-11-29', subject='英语'
+  const lesson:ReviewCourse['days'][number]={day_number:1,scheduled_date:date,original_date:date,completed_at:null,status:'current',goals:[{node_id:'n',title:'介绍朋友'}],review_goals:[]}
+  const plan:ReviewCourse={plan_id:'english',subject,title:'英语复习',grade:'小学四年级',semester:'上册',edition:'合成教材',version:1,
+    start_date:date,end_date:date,weekdays:[7],weak_goals:[],current_day:1,days:[lesson],minutes_per_lesson:20,total_days:1,completed_days:0,status:'active'}
+  vi.spyOn(courses,'active').mockResolvedValue({plans:[plan],plan,agenda:{date,total_minutes:20,
+    scheduled:[{plan_id:'english',subject,title:plan.title,status:'current',day_number:1,scheduled_date:date,minutes_per_lesson:20}]}})
+  vi.spyOn(courses,'items').mockResolvedValue({items:[],day_completed:false})
+  const presentation={title:'介绍朋友',version:'tutor_blackboard_v1',subject,source:'model_structured',sync_mode:'segment_estimate',
+    segments:[{segment_id:'a',narration:'先介绍你的朋友。',blocks:[{kind:'text',tone:'chalk',text:'This is my friend.'}]}]}
+  const taught={...previous(),subject,turn_id:'english-lesson',output_envelope:{review_course_lesson:{plan_id:'english',day_number:1,source_key:'english-1'},result:{blackboard:presentation}}} as unknown as TutorTurn
+  vi.spyOn(courses,'start').mockResolvedValue(taught)
+  let checkpoint:TutorPlaybackCheckpoint|null=null
+  vi.spyOn(localApi,'tutorPlayback').mockImplementation(async()=>({playback:checkpoint}))
+  const write=vi.spyOn(localApi,'mutateTutorPlayback').mockImplementation(async(_sid,op,values)=>{
+    if(op==='begin') checkpoint={child_id:taught.child_id,session_id:taught.session_id,turn_id:taught.turn_id,playback_id:'p1',
+      source_version:'v1',revision:1,generation:1,status:'paused',segment_index:0,segment_started:false,presentation} as TutorPlaybackCheckpoint
+    else if(checkpoint)checkpoint={...checkpoint,revision:checkpoint.revision+1,status:values.command==='pause'?'paused':'playing',segment_started:op==='segment'}
+    return {playback:checkpoint!}
+  })
+  vi.mocked(inputs.speakLocally).mockImplementation((_text,_session,delivery,started)=>{delivery?.('system_offline');started?.()})
+  await act(async()=>{render(<SessionWorkspace initial={workspace()} childName="测试同学" childGrade="四年级" onBack={()=>{}}/>)})
+  fireEvent.click(await screen.findByRole('button',{name:'开始上课'}))
+  expect(await screen.findByText('This is my friend.')).toBeVisible()
+  expect(screen.getAllByLabelText('语音学习伙伴')).toHaveLength(1)
+  expect(vi.mocked(inputs.speakLocally).mock.calls.some(([text])=>text==='先介绍你的朋友。')).toBe(true)
+  fireEvent.click(screen.getByRole('button',{name:'返回今日课表'}))
+  await waitFor(()=>expect(write).toHaveBeenCalledWith(taught.session_id,'control',expect.objectContaining({command:'pause'})))
+  expect(screen.queryByLabelText('英语讲解黑板')).not.toBeInTheDocument()
+})
 it.each(['current', 'new_offer', 'another_case', 'paused', 'missing', 'joint_current', 'joint_replaced', 'joint_changed'])('reads back only the %s original question repair', async status => {
   const planned = { agent_turn_id: 'repair-turn', transcript: '我重新念一下', response_text: '先核对。',
     action: { type: 'repair_mistake_question', local_only: true }, runtime_capability: 'mistake.repair_question', runtime_execution_location: 'server' }

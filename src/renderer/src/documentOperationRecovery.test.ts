@@ -7,7 +7,7 @@ const receipt: DocumentDeliveryReceipt = { session_id: 'session', client_action_
 it('acknowledges saved delivery only and leaves an unconfirmed original request untouched', async () => {
   const read = vi.fn().mockResolvedValue([receipt, { ...receipt, client_action_id: 'pending', status: 'unconfirmed' }])
   const ack = vi.fn().mockResolvedValue(receipt)
-  await expect(recoverDocumentOperations('session', read, ack, () => true)).resolves.toEqual({ saved: 1, unconfirmed: 1 })
+  await expect(recoverDocumentOperations('session', read, ack, () => true)).resolves.toEqual({ saved: 1, unconfirmed: 1, historical: 0 })
   expect(ack).toHaveBeenCalledExactlyOnceWith('session', 'revision', 'original')
 })
 

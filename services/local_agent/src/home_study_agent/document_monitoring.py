@@ -129,6 +129,8 @@ class DocumentMonitoringService:
                 raise ValueError('DOCUMENT_MONITOR_MIGRATION_REQUIRED')
             from .answer_attempt_ledger import ensure_visual_promotion_schema
             ensure_visual_promotion_schema(connection)
+            from .observed_question_regions import ensure_schema
+            ensure_schema(connection)
             self._backfill_question_observations(connection)
             connection.commit()
 
@@ -164,6 +166,8 @@ class DocumentMonitoringService:
                         OR a.details_json LIKE '%grading_mark%'
                         OR a.details_json LIKE '%wrong_question_candidates%'
                       ))
+                  OR (a.details_json LIKE '%text_geometry%' AND NOT EXISTS (
+                        SELECT 1 FROM observed_page_inventory_revision p WHERE p.revision_id=r.revision_id))
                ORDER BY r.created_at,r.revision_index"""
         ).fetchall()
         for row in rows:
@@ -269,7 +273,7 @@ class DocumentMonitoringService:
 
     def record_revision(
         self, session_id: str, artifact_id: str, content_signature: str, client_action_id: str,
-        *, expected_generation: int | None = None, _on_recorded=None,
+        *, expected_generation: int | None = None, expected_phase: str | None = None, _on_recorded=None,
     ) -> dict:
         if not content_signature or len(content_signature) > 512:
             raise ValueError("invalid document content signature")
@@ -282,6 +286,8 @@ class DocumentMonitoringService:
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             monitor = self._active_monitor(connection, session_id)
+            if expected_phase and self._active_study_session(session_id, connection)['state'] != expected_phase:
+                raise ValueError('document observation phase changed')
             # The OCR caller captures this epoch before starting work. Validate
             # inside the write transaction, including retries of a saved result.
             if expected_generation is not None and (
@@ -560,43 +566,21 @@ class DocumentMonitoringService:
         blocks = cloud.get("blocks")
         if not isinstance(blocks, list):
             return []
-        grouped: list[dict[str, Any]] = []
-        current: list[dict[str, Any]] = []
-        numbered = re.compile(r"^\s*\d{1,3}\s*[.、．)]\s*\S")
+        from .document_answer_regions import grouped_answer_regions
+        from .mistake_capture import QUESTION_MARKER
 
-        def flush() -> None:
-            if not current:
-                return
-            printed = [item for item in current if item.get("source") not in {"handwritten", "grading_mark"}]
-            answer = [item for item in current if item.get("source") in {"handwritten", "grading_mark"}]
-            texts = [DocumentMonitoringService._normalized_text(str(item.get("text") or "")) for item in printed]
-            text = "\n".join(value for value in texts if value)
+        grouped = []
+        for _, region in grouped_answer_regions(blocks, QUESTION_MARKER):
+            printed = [item for item in region if item.get('source') in (None, 'printed')]
+            answers = [item for item in region if item.get('source') in ('handwritten', 'grading_mark')]
+            text = "\n".join(DocumentMonitoringService._normalized_text(item['text']) for item in printed)
             if len(text) < 4:
-                return
-            confidences = [float(item["confidence"]) for item in current
-                           if isinstance(item.get("confidence"), (int, float)) and math.isfinite(item["confidence"])]
-            grouped.append({
-                "text": text,
-                "block_kind": "question",
-                "needs_manual_boundary_check": True,
-                "confidence": min(confidences) if confidences else 0.0,
-                "source_kind": "cloud_binary_page_ocr",
-                "answer_evidence": answer,
-            })
-
-        for block in blocks:
-            if not isinstance(block, dict) or block.get("kind") not in {"text", "formula"}:
                 continue
-            text = DocumentMonitoringService._normalized_text(str(block.get("text") or ""))
-            if not text:
-                continue
-            source = block.get("source")
-            if numbered.match(text) and source not in {"handwritten", "grading_mark"}:
-                flush()
-                current = [block]
-            elif current:
-                current.append(block)
-        flush()
+            confidences = [float(item['confidence']) for item in region
+                           if type(item.get('confidence')) in (float, int) and math.isfinite(item['confidence'])]
+            grouped.append({'text': text, 'block_kind': 'question', 'needs_manual_boundary_check': True,
+                            'confidence': min(confidences) if confidences else 0., 'source_kind': 'cloud_binary_page_ocr',
+                            'answer_evidence': answers})
         return grouped
 
     @staticmethod
@@ -712,6 +696,14 @@ class DocumentMonitoringService:
                         "rapidocr_question_block_v1" if is_legacy_rapidocr else "current"
                     ),
                 })
+        from .observed_question_regions import projected_questions
+        proofs = projected_questions(connection, revision_id, artifact["artifact_id"], artifact["child_id"]) if (
+            isinstance(pipeline, dict) and pipeline.get('text_geometry')) else {}
+        if isinstance(pipeline, dict) and pipeline.get('text_geometry'):
+            connection.execute('INSERT OR IGNORE INTO observed_page_inventory_revision(revision_id) VALUES(?)',(revision_id,))
+        for reconstructed, proof in proofs.items():
+            candidates.append(dict(text=reconstructed,source_kind='located_question',
+                                   confidence=proof['confidence']))
         candidates.extend(DocumentMonitoringService._cloud_question_blocks(details))
         if not candidates:
             return
@@ -739,6 +731,11 @@ class DocumentMonitoringService:
             facts = strict_facts.get(source_text) if block.get("source_kind") == "local_ocr" else None
             if facts:
                 question_text = DocumentMonitoringService._normalized_text(facts["question_text"])
+            elif block.get("printed_question_text") and block.get("source_kind") == "local_ocr":
+                from .local_ocr.written_responses import verified_prompt
+                prompt = verified_prompt(block)
+                if prompt:
+                    question_text = DocumentMonitoringService._normalized_text(prompt)
             confidence = block.get("confidence")
             confidence = float(confidence) if isinstance(confidence, (int, float)) and math.isfinite(confidence) else 0.0
             confidence = round(min(1.0, max(0.0, confidence)), 4)
@@ -751,7 +748,7 @@ class DocumentMonitoringService:
                 (artifact["child_id"], fingerprint),
             ).fetchone()
             question_id = existing["question_id"] if existing else str(uuid4())
-            is_marked = source_text in marked or source_text in corrections
+            is_marked = block.get("source_kind") != "located_question" and (source_text in marked or source_text in corrections)
             if not existing:
                 connection.execute(
                     """INSERT INTO observed_question(
@@ -788,6 +785,12 @@ class DocumentMonitoringService:
                 if not recorded:
                     continue
                 occurrence_id = recorded["occurrence_id"]
+            proof = proofs.get(question_text)
+            if proof:
+                connection.execute("INSERT OR IGNORE INTO observed_question_source_region VALUES(?,?)",
+                                   (occurrence_id,json.dumps(proof,ensure_ascii=False,allow_nan=False)))
+            if block.get("source_kind") == "located_question":
+                continue
             answer_evidence = list(block.get("answer_evidence") or [])
             if facts:
                 answer_evidence.extend([
@@ -964,6 +967,10 @@ class DocumentMonitoringService:
                WHERE occurrence.revision_id=? AND occurrence.child_id=?""",
             (revision_id, result['child_id']),
         ).fetchone()
+        from .observed_question_regions import verified_occurrences
+        _, visible = verified_occurrences(connection,revision_id,result['artifact_id'],result['child_id'])
+        result['observed_questions'] = sorted(visible.values(), key=lambda item: (
+            item['number'] is None, item['number'] or 0, item['region']['xyxy'][1]))
         result['observed_question_count'] = int(observed['observed_count'] or 0)
         result['marked_question_count'] = max(result['marked_question_count'], int(observed['marked_count'] or 0))
         result['queued_mistake_candidate_count'] = int(observed['queued_count'] or 0)

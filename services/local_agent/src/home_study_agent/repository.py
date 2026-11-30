@@ -4032,6 +4032,8 @@ class StudyRepository:
             )
             if on_persist is not None:
                 on_persist(connection, turn_id)
+            from .teaching_notes import apply_turn_preference
+            apply_turn_preference(connection, turn_id)
             if reservation_attempt is not None:
                 from .tutor_dispatch_authorization import TutorDispatchRevokedError
                 changed = connection.execute("""UPDATE tutor_request_reservation

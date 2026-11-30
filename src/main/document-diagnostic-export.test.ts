@@ -12,7 +12,8 @@ it('keeps only closed page-state and pending-OCR metadata in the daily log ZIP',
     const recorder = new DiagnosticRecorder(join(root, 'diagnostics'))
     for (const frame_state of states) await recorder.record({ source: 'renderer', event: 'document.capture.frame_state',
       details: { frame_state, frame_motion_band: '2_to_4_5', frame_skin_band: 'lt_025',
-        frame_content_motion: 'changed', frame_paper_band: 'ge_10', frame_light_band: 'usable',
+        frame_content_motion: 'changed', frame_paper_band: 'ge_10',
+        frame_light_band: frame_state === 'stable' ? 'dim_with_ink' : 'usable',
         pixels: 'PRIVATE_PIXELS', page: 'PRIVATE_PAGE' } })
     await recorder.record({ source: 'renderer', event: 'document.capture.frame_state', details: {
       frame_state: 'PRIVATE_STATE', frame_motion_band: 'PRIVATE_MOTION', frame_skin_band: 'PRIVATE_SKIN',
@@ -42,6 +43,7 @@ it('keeps only closed page-state and pending-OCR metadata in the daily log ZIP',
     expect(rows[0].details).toEqual({ frame_state: 'no_page', frame_motion_band: '2_to_4_5', frame_skin_band: 'lt_025',
       frame_content_motion: 'changed', frame_paper_band: 'ge_10', frame_light_band: 'usable' })
     expect(rows[6].details).toEqual({})
+    expect(rows[5].details.frame_light_band).toBe('dim_with_ink')
     expect(rows[7].details).toEqual({ latency_ms: 90000 })
     expect(rows.slice(8, 23).map(row => row.event)).toEqual(['frame_state','frame_stalled','ocr_started','ocr_pending','ocr_result','ocr_discarded','ocr_retry_considered','revision_saved','revision_inflight_interrupted','revision_historical','ocr_failed','ocr_unconfirmed','revision_failed','revision_unconfirmed','post_revision_failed'].map(event => `document.monitor.${event}`))
     expect(rows[8].details).toEqual({ frame_state: 'occluded', latency_ms: 1200, count: 1 })

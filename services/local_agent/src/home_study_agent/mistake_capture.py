@@ -478,11 +478,9 @@ class MistakeCaptureService:
                     or not (bbox[0] < bbox[2] and bbox[1] < bbox[3])):
                 return []
             visible.append({**block, "text": text.strip(), "center_y": (bbox[1] + bbox[3]) / 2})
-        visible.sort(key=lambda item: (item["bbox"][1], item["bbox"][0]))
-        question_starts = [item for item in visible
-                           if item["source"] in {"printed", "uncertain"}
-                           and QUESTION_MARKER.match(item["text"])]
-        if not question_starts:
+        from .document_answer_regions import grouped_answer_regions
+        regions = grouped_answer_regions(visible, QUESTION_MARKER)
+        if not regions:
             return []
         revision_table = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_page_revision'"
@@ -495,17 +493,14 @@ class MistakeCaptureService:
         previous_revision_id = revision["previous_revision_id"] if revision else None
         groups = []
         answered_question_starts = []
-        for index, start in enumerate(question_starts):
-            top = start["bbox"][1]
-            bottom = question_starts[index + 1]["bbox"][1] if index + 1 < len(question_starts) else 1.0
-            region_blocks = [item for item in visible if top <= item["center_y"] < bottom]
+        for start, region_blocks in regions:
             answer_evidence = [item for item in region_blocks
                                if item["source"] in {"handwritten", "grading_mark"}]
             if not answer_evidence:
                 continue
             answered_question_starts.append(start)
             question_blocks = [item for item in region_blocks
-                               if item["source"] in {"printed", "uncertain"}]
+                               if item["source"] == "printed"]
             if not question_blocks:
                 continue
             left = min(item["bbox"][0] for item in region_blocks)

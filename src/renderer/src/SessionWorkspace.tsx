@@ -1,3 +1,5 @@
+import { ChildReviewCourse, courseVoiceCommand, type CourseVoiceCommand } from './ReviewCourse'
+import type { PaperCapture } from './reviewCourseApi'
 import { AgentReplyText, createAgentReplyStore } from './AgentReplyText'
 import {claimMistakeCoachingVoice,renderMistakeLearningResult} from './mistakeLearningVoice'
 import { saveVoiceInputMode, useVoiceInputMode } from './voiceInputPreference'
@@ -238,7 +240,7 @@ function speakOrdinaryPrompt(text:string,session:SessionWorkspaceState['session'
   })
 }
 
-type AgentReplySpeechPolicy = { skipPublicReplyProvider?:boolean;ordinaryResponseAllowed?:boolean;sourceTutorTurnId?:string;localOnly: boolean; sourceAgentTurnId?: string; onPlaybackStart?: () => void; onPlaybackAbandoned?: () => void } & import('./companionVoice').CompanionSpeechOptions
+type AgentReplySpeechPolicy = { courseSurface?:boolean;skipPublicReplyProvider?:boolean;ordinaryResponseAllowed?:boolean;sourceTutorTurnId?:string;localOnly: boolean; sourceAgentTurnId?: string; onPlaybackStart?: () => void; onPlaybackAbandoned?: () => void } & import('./companionVoice').CompanionSpeechOptions
 type RealtimeSpeechCapture = {
   messages: Array<{ text: string; onFinished?: () => void; policy?: AgentReplySpeechPolicy }>
   localPlaybackUsed: boolean
@@ -696,6 +698,9 @@ export function SessionWorkspace({
   const privacyStopped = useLocalPrivacyStop(initial.session.session_id)
   const mistakeWorkspaceRef = useRef<HTMLDivElement>(null)
   const [topicVoiceRequest, setTopicVoiceRequest] = useState<MistakeTopicVoiceRequest | null>(null)
+  const courseCapture=useRef<PaperCapture|null>(null)
+  const courseVoice=useRef<((command:CourseVoiceCommand)=>boolean)|null>(null)
+  const [coursePractice,setCoursePractice]=useState(false)
   const mistakeReviewCapture = useRef<((signal: AbortSignal) => Promise<string>) | null>(null)
   const waitingMistakeVoice = useRef<{at:number; mistakeId:string; sourceRevision:string; accept:(value:MistakeVoiceInput)=>void; cancel:()=>void} | null>(null)
   const scopedMistakeReview = useRef<AbortController | null>(null)
@@ -993,7 +998,7 @@ export function SessionWorkspace({
 
       {error && <div className="inline-error">{error}</div>}
 
-      {workspace.session.status === 'active' && <AgentCommandPanel key={`${workspace.session.child_id}:${workspace.session.session_id}`} workspace={workspace} childName={childName} childGrade={childGrade} run={run} refreshActivityFocus={refreshActivityFocus} initialVoiceCommand={initialVoiceCommand} initialHouseholdEntry={initialHouseholdEntry} learningSurfaceVisible={!mistakeWorkspaceOpen} initialWakeOnly={initialWakeOnly} onInitialVoiceCommandConsumed={onInitialVoiceCommandConsumed} onOpenMistakeBook={localMistakeWorkspace} onMistakeWorkspaceVoice={handleMistakeWorkspaceVoice} onSwitchChild={onSwitchChild} onReflectionSaved={finishNativeReflection} />}
+      {workspace.session.status === 'active' && <AgentCommandPanel key={`${workspace.session.child_id}:${workspace.session.session_id}`} workspace={workspace} childName={childName} childGrade={childGrade} run={run} refreshActivityFocus={refreshActivityFocus} initialVoiceCommand={initialVoiceCommand} initialHouseholdEntry={initialHouseholdEntry} learningSurfaceVisible={!mistakeWorkspaceOpen} initialWakeOnly={initialWakeOnly} onInitialVoiceCommandConsumed={onInitialVoiceCommandConsumed} onOpenMistakeBook={localMistakeWorkspace} onMistakeWorkspaceVoice={handleMistakeWorkspaceVoice} onCourseVoice={command=>courseVoice.current?.(command)??false} onSwitchChild={onSwitchChild} onReflectionSaved={finishNativeReflection} />}
       {!mistakeWorkspaceOpen&&activeChild&&!privacyStopped&&workspace.session.status==='active'&&<div className="embedded-mistake-workspace mistake-workspace-entry">
         <button type="button" className="secondary-button" onClick={()=>{void localMistakeWorkspace().catch(error=>setError(error instanceof Error?error.message:'错题本暂时无法打开。'))}}><BookPlus size={17}/>打开错题本</button>
       </div>}
@@ -1020,6 +1025,10 @@ export function SessionWorkspace({
             const pending=mistakeWorkspaceWaiter.current;mistakeWorkspaceWaiter.current=null;if(pending){clearTimeout(pending.timer);pending.resolve(receipt)}
           }} onUnavailable={message=>{const pending=mistakeWorkspaceWaiter.current;mistakeWorkspaceWaiter.current=null;if(pending){clearTimeout(pending.timer);pending.reject(Error(message))}}}/>
       </div>}
+      {!privacyStopped && !mistakeWorkspaceOpen && workspace.session.status==='active' && <ChildReviewCourse
+        key={`course-${activityScope}`} sessionId={workspace.session.session_id} childId={workspace.session.child_id}
+        captureRef={courseCapture} voiceRef={courseVoice} onPracticeActive={setCoursePractice}
+        onPresent={(turn,signal)=>dispatchTutorPresentation(turn,{localOnly:true,sourceTutorTurnId:turn.turn_id,courseSurface:true},signal)}/>}
       <section className="session-content" hidden={mistakeWorkspaceOpen}>
         {workspace.session.state === 'check_in' && (
           <CheckInStep
@@ -1068,12 +1077,12 @@ export function SessionWorkspace({
             sessionId={workspace.session.session_id}
             childId={workspace.session.child_id}
             active={Boolean(!privacyStopped && workspace.session.status === 'active' && workspace.session.state !== 'completed')}
-            analysisActive={['homework_capture', 'plan_review', 'study'].includes(workspace.session.state)}
+            analysisActive={coursePractice || ['homework_capture', 'plan_review', 'study'].includes(workspace.session.state)}
             allowDiagnosticFrameCapture={workspace.session.state === 'study'}
             localOcrPreviewPhase={workspace.session.state === 'homework_capture' || workspace.session.state === 'plan_review'
               || workspace.session.state === 'study' ? workspace.session.state : undefined}
             onStatus={setDocumentCameraStatus}
-            reviewCapture={mistakeReviewCapture}
+            reviewCapture={mistakeReviewCapture} courseCapture={courseCapture}
             onSavedRevision={item=>{
               if(!mistakeStillCurrent(false)||item.child_id!==mistakeChildId||item.session_id!==mistakeSessionId)return
               if(item.auto_saved_mistakes?.length) {
@@ -1112,7 +1121,7 @@ export type VoiceProfileSwitch = (targetChildId: string, beforeActivate: (receip
 
 type PreparedAgentTurn={turn:AgentTurn;current:()=>boolean;native?:{dispatch:QwenNativeClientDispatch;port:NativeClientExecutionPort;record:(outcome:NativeClientOutcome)=>void}}
 const nativeAnswerCapabilities=new Set(['learning.evaluate_response','diagnostic.submit','exam.submit','pet_vocabulary.submit','mistake.submit_response','mistake.dialogue'])
-function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActivityFocus, initialVoiceCommand, initialHouseholdEntry, learningSurfaceVisible=true, initialWakeOnly, onInitialVoiceCommandConsumed, onOpenMistakeBook, onMistakeWorkspaceVoice, onSwitchChild, onReflectionSaved }: { workspace: SessionWorkspaceState; childName: string; childGrade: string; run: (action: () => Promise<unknown>) => Promise<boolean>; refreshActivityFocus: (isCurrent?: () => boolean) => Promise<void>; initialVoiceCommand?: string; initialHouseholdEntry?:import('./types').HouseholdNativeEntry; learningSurfaceVisible?:boolean; initialWakeOnly?: boolean; onInitialVoiceCommandConsumed?: () => void; onOpenMistakeBook?: (destination?:'learning'|'mistake_book') => Promise<unknown>; onMistakeWorkspaceVoice?: (command:ReturnType<typeof mistakeWorkspaceVoiceCommand>,input:MistakeVoiceInput)=>boolean; onSwitchChild?: VoiceProfileSwitch; onReflectionSaved?: (saved: SessionWorkspaceState, acknowledge: () => Promise<void>) => Promise<void> }): React.JSX.Element {
+function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActivityFocus, initialVoiceCommand, initialHouseholdEntry, learningSurfaceVisible=true, initialWakeOnly, onInitialVoiceCommandConsumed, onOpenMistakeBook, onMistakeWorkspaceVoice, onCourseVoice, onSwitchChild, onReflectionSaved }: { workspace: SessionWorkspaceState; childName: string; childGrade: string; run: (action: () => Promise<unknown>) => Promise<boolean>; refreshActivityFocus: (isCurrent?: () => boolean) => Promise<void>; initialVoiceCommand?: string; initialHouseholdEntry?:import('./types').HouseholdNativeEntry; learningSurfaceVisible?:boolean; initialWakeOnly?: boolean; onInitialVoiceCommandConsumed?: () => void; onOpenMistakeBook?: (destination?:'learning'|'mistake_book') => Promise<unknown>; onCourseVoice?: (command:CourseVoiceCommand)=>boolean; onMistakeWorkspaceVoice?: (command:ReturnType<typeof mistakeWorkspaceVoiceCommand>,input:MistakeVoiceInput)=>boolean; onSwitchChild?: VoiceProfileSwitch; onReflectionSaved?: (saved: SessionWorkspaceState, acknowledge: () => Promise<void>) => Promise<void> }): React.JSX.Element {
   const privacyStopped = useLocalPrivacyStop(workspace.session.session_id)
   const [privacySaveStatus, setPrivacySaveStatus] = useState<string | null>(null)
   const [captureSaveError, setCaptureSaveError] = useState<string | null>(null)
@@ -1293,6 +1302,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
   const [globalTutorSegments, setGlobalTutorSegments] = useState(0)
   const [localTutorPlayback, setLocalTutorPlayback] = useState(false)
   const [globalTutorBoard, setGlobalTutorBoard] = useState<TutorBlackboardPresentation | null>(null)
+  const dismissedCourseTurn = useRef<string|null>(null)
   const [globalTutorBoardTurnId, setGlobalTutorBoardTurnId] = useState<string | null>(null)
   const [globalTutorVisualTurnId, setGlobalTutorVisualTurnId] = useState<string | null>(null)
   const [globalCaptureVisible, setGlobalCaptureVisible] = useState(false)
@@ -2104,6 +2114,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
     localNarration: setLocalTutorPlayback,
     allowed: () => mountedRef.current && !speechSuppressedRef.current,
     display: (state, revealed) => {
+      if (dismissedCourseTurn.current === state.turn_id) return
       globalTutorPlayingRef.current = state.status === 'playing'
       setGlobalTutorBoardTurnId(['cancelled', 'invalidated'].includes(state.status) ? null : state.turn_id)
       setGlobalTutorBoard(documentCaptureActiveRef.current || speechSuppressedRef.current || ['cancelled', 'invalidated'].includes(state.status) ? null : state.presentation)
@@ -2135,14 +2146,31 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
   }, [tutorPlayback, workspace.session.child_id])
 
   const tutorPresentationOwnerRef = useRef<symbol | null>(null)
+  const detachCourseListener = useRef<(() => void) | null>(null)
+  useEffect(()=>()=>detachCourseListener.current?.(),[])
   const presentGlobalTutorTurn = useCallback(async (turn: TutorTurn, speechPolicy?: AgentReplySpeechPolicy, signal?: AbortSignal): Promise<void> => {
     if (speechSuppressedRef.current || !mountedRef.current || signal?.aborted || speechPolicy?.isCurrent?.() === false) return
+    detachCourseListener.current?.()
+    detachCourseListener.current = null
+    dismissedCourseTurn.current = null
+    const ownsCourse = Boolean(speechPolicy?.courseSurface && signal)
+    let admitted = false
     const owner = Symbol('tutor-presentation')
     tutorPresentationOwnerRef.current = owner
     const abort = (): void => {
       if (tutorPresentationOwnerRef.current !== owner) return
       stopGlobalTutorTimeline()
-      tutorPlayback.interrupt()
+      if (ownsCourse) {
+        dismissedCourseTurn.current = turn.turn_id
+        setGlobalTutorTurn(null)
+        setGlobalTutorBoard(null)
+        setGlobalTutorSegments(0)
+        setGlobalTutorBoardTurnId(null)
+        setGlobalTutorVisualTurnId(null)
+        globalTutorPlayingRef.current = false
+      }
+      if (!ownsCourse || !admitted || tutorPlayback.isPlaying(turn.turn_id)) tutorPlayback.interrupt()
+      tutorPresentationOwnerRef.current = null
     }
     signal?.addEventListener('abort', abort, { once: true })
     try {
@@ -2153,6 +2181,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
         sourceTutorTurnId: turn.turn_id, ordinaryResponseAllowed: true }
       const presentation = tutorBlackboardFromTurn(turn)
       if (!presentation) {
+        if (ownsCourse) throw Error('本课板书未能读取，请重新开始本课。')
         tutorPlayback.interrupt()
         setGlobalTutorBoard(null)
         setGlobalTutorSegments(0)
@@ -2166,10 +2195,16 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
       lastSpeechRequestedAtRef.current = Date.now()
       setVoiceActivationSignal((current) => current + 1)
       setVoiceDelivery('pending')
-      await tutorPlayback.present(turn.turn_id, presentation, policy)
+      await tutorPlayback.present(turn.turn_id, presentation, policy, ownsCourse)
+      admitted = true
     } finally {
-      signal?.removeEventListener('abort', abort)
-      if (tutorPresentationOwnerRef.current === owner) tutorPresentationOwnerRef.current = null
+      const detach = () => signal?.removeEventListener('abort', abort)
+      if (ownsCourse && admitted && tutorPresentationOwnerRef.current === owner) {
+        detachCourseListener.current = detach
+      } else {
+        detach()
+        if (tutorPresentationOwnerRef.current === owner) tutorPresentationOwnerRef.current = null
+      }
     }
   }, [stopGlobalTutorTimeline, workspace.session.session_id, tutorPlayback])
 
@@ -2206,7 +2241,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
         || detail.turn.child_id !== workspace.session.child_id || detail.signal?.aborted
         || !mountedRef.current || speechSuppressedRef.current) return
       event.preventDefault()
-      void presentGlobalTutorTurn(detail.turn, detail.speechPolicy, detail.signal).then(() => detail.resolve(true), () => detail.resolve(false))
+      void presentGlobalTutorTurn(detail.turn, detail.speechPolicy, detail.signal).then(() => detail.resolve(!detail.signal?.aborted), () => detail.resolve(false))
     }
     window.addEventListener('hsc-runtime-tutor-presentation', present)
     return () => window.removeEventListener('hsc-runtime-tutor-presentation', present)
@@ -3089,6 +3124,10 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
         return
       }
     }
+    if(learningSurfaceVisible && !prepared && !overlap && !localRecoveryOnly && !pendingScope && voiceInputId && !onboardingHandoff && !tutorialOwnsSpeech && !voiceHandoffRef.current){
+      const command=courseVoiceCommand(utterance,wakeSettings?.wakeWord)
+      if(command && onCourseVoice?.(command)) return
+    }
     if(!skipMistakeWorkspace&&!prepared&&!overlap&&!localRecoveryOnly&&!pendingScope&&voiceInputId&&onMistakeWorkspaceVoice?.(
       mistakeWorkspaceVoiceCommand(utterance,wakeSettings?.wakeWord),
       {transcript:utterance,voiceInputId,capturedAt:realtimeInputSource?.capturedAt??Date.now(),
@@ -3343,6 +3382,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
       let shouldSpeak = !native&&turn.action.suppress_speech !== true
       let completedByRuntime = false
       let followupOwnsContinuation = false
+      let documentQuestionNeedsClarification = false
       let partialDocumentInspection = false
       let documentCompletionResponse: string | undefined
       let clientToolResult: unknown = null
@@ -4630,18 +4670,36 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
                 || page.cloud_transmission_allowed !== false || page.mastery_update_allowed !== false) {
               throw new VoiceActionUnavailableError('原页读取回执不一致，没有改用当前页面。')
             }
-            const preview = page.extracted_text.replace(/\s+/g, ' ').trim().slice(0, 120)
-            response = preview ? `我读回你开口时那张原页：“${preview}”。这还是识别候选；你可以说哪里识别错了，或继续说你卡在哪一步。`
+            speechPolicy.localOnly = true
+            const selection = page.observed_question_selection ?? 'page'
+            const picked = page.selected_observed_question
+            if (selection === 'ambiguous' || selection === 'unavailable') {
+              documentQuestionNeedsClarification = true
+              speechPolicy.skipPublicReplyProvider = true
+              speechPolicy.ordinaryResponseAllowed = false
+              response = selection === 'ambiguous' ? '这页有几道题，你想讲哪一题？可以告诉我题号，或者读一下开头。'
+                : '我还没读全你说的那道题。可以把题目开头露出来，或者念给我听。'
+              return { artifact_id: page.artifact_id, revision_id: page.revision_id, page_status: page.page_status,
+                observed_question_selection: selection, response_text: response }
+            }
+            if ((selection !== 'page' && selection !== 'selected') || (selection === 'selected'
+                && (page.page_status !== 'text_available' || !picked || !picked.occurrence_id
+                  || typeof picked.question_text !== 'string' || !picked.question_text.trim() || picked.question_text.length > 4000))) {
+              throw new VoiceActionUnavailableError('这次没有核实所选题目的原文，请再读一下题目开头。')
+            }
+            const selected = selection === 'selected' ? picked : undefined
+            const preview = (selected?.question_text ?? page.extracted_text).replace(/\s+/g, ' ').trim().slice(0, 120)
+            response = selected ? `我读到的是：“${preview}”。你卡在哪一步？`
+              : preview ? `我读回你开口时那张原页：“${preview}”。这还是识别候选；你可以说哪里识别错了，或继续说你卡在哪一步。`
               : '开口时的原页没有可靠文字，不能猜题目。请重新说明你想看哪一页。'
             if (page.page_status === 'blocked') response = '开口时的原页已保留，但解析仍受阻，不能判断题目或作业情况。识别候选留在本机，未开始讲解。'
-            speechPolicy.localOnly = true
             const saved = await requestOwnedVoiceEvent(DOCUMENT_REVIEW_REVISION_EVENT,
-              { sessionId: capture.session_id, childId: capture.child_id, revision: page,
+              { sessionId: capture.session_id, childId: capture.child_id, revision: page, selectedQuestion: selected,
                 signal: voiceEventController.current.signal }, voiceEventController.current.signal)
             if (!isCurrent()) throw new SupersededDeviceCommand()
             if (!saved) throw new VoiceActionUnavailableError('当前学习工作区还没有确认保存原页，未开始讲解。')
             return { artifact_id: page.artifact_id, revision_id: page.revision_id,
-              page_status: page.page_status, response_text: response }
+              ...(selected ? { observed_question_selection: selection } : {}), page_status: page.page_status, response_text: response }
           })) return
           originalHandled = true
         }
@@ -4764,11 +4822,11 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
       if (!isCurrent()) throw new SupersededDeviceCommand()
       setTutorRecovery(null)
       if (pendingUtterancesRef.current.length === 0 && voiceInputQueue.pendingCount === 0 && mountedRef.current) {
-        if (!native&&!partialDocumentInspection&&documentGoalToContinue) {
+        if (!native&&!partialDocumentInspection&&!documentQuestionNeedsClarification&&documentGoalToContinue) {
           continuationHandledRef.current.delete(documentGoalToContinue)
           afterSpeech = scheduleContinuation(documentGoalToContinue)
         }
-        if (!native&&!partialDocumentInspection&&!followupOwnsContinuation && turn.after_execution === 'replan' && !afterSpeech && !['request_capture', 'retry_capture'].includes(action.type)
+        if (!native&&!partialDocumentInspection&&!documentQuestionNeedsClarification&&!followupOwnsContinuation && turn.after_execution === 'replan' && !afterSpeech && !['request_capture', 'retry_capture'].includes(action.type)
             && !(action.type === 'control_document_monitor' && action.defer_document_review === true && ['inspect', 'review'].includes(action.command ?? ''))) {
           afterSpeech = scheduleContinuation(turn.agent_turn_id)
         }
@@ -5494,6 +5552,8 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
           onTurn={handleQwenRealtimeTurn} onInputCompleted={handleQwenRealtimeInputCompleted} onStatus={receiveRuntimeStatus}
           onWorkspaceInput={(transcript,capture,voiceInputId)=>{
             if(speechSuppressedRef.current||!mountedRef.current)return false
+            const command=learningSurfaceVisible && !tutorialOwnsSpeech && !capture.reference.mistake_learning && !voiceHandoffRef.current ? courseVoiceCommand(transcript,wakeSettings?.wakeWord) : null
+            if(command && onCourseVoice?.(command))return true
             if(onMistakeWorkspaceVoice?.(mistakeWorkspaceVoiceCommand(transcript,wakeSettings?.wakeWord),
                 {transcript,voiceInputId,capturedAt:capture.capturedAt})===true)return true
             return claimMistakeCoachingVoice(capture.reference.mistake_learning,voiceInputId,transcript)
@@ -7300,7 +7360,7 @@ function StudyStep({ workspace, childGrade, busy, run }: { workspace: SessionWor
     let pending: { finish: (saved: boolean) => void } | null = null
     const receive = (event: Event): void => {
       const detail = (event as CustomEvent<{ sessionId?: string; childId?: string; revision?: DocumentPageRevision;
-        signal?: AbortSignal; resolve?: (saved: boolean) => void }>).detail
+        selectedQuestion?: { occurrence_id: string; question_text: string }; signal?: AbortSignal; resolve?: (saved: boolean) => void }>).detail
       const item = detail?.revision
       if (event.defaultPrevented || detail?.signal?.aborted || detail?.sessionId !== workspace.session.session_id || !item
         || detail.childId !== undefined && detail.childId !== workspace.session.child_id
@@ -7319,7 +7379,8 @@ function StudyStep({ workspace, childGrade, busy, run }: { workspace: SessionWor
       const abort = (): void => owner.finish(false)
       pending = owner
       detail.signal?.addEventListener('abort', abort, { once: true })
-      const review: OcrTutorReview = { artifactId: item.artifact_id, text: item.extracted_text,
+      const review: OcrTutorReview = { artifactId: item.artifact_id, text: detail.selectedQuestion?.question_text ?? item.extracted_text,
+        ...(detail.selectedQuestion ? { observedQuestionId: detail.selectedQuestion.occurrence_id } : {}),
         status: item.review_required ? 'uncertain' : 'needs_confirmation', createdAt: item.created_at }
       const savedDraft = { ...documentDraftRef.current.payload, question: '', tutor_ocr_review: review, tutor_ocr_review_text: review.text }
       // Keep the pending draft visible for recovery; only its durable receipt
@@ -8397,7 +8458,8 @@ function StudyStep({ workspace, childGrade, busy, run }: { workspace: SessionWor
             {tutorFeedbackMessage && <span>{tutorFeedbackMessage}</span>}
             {tutorTurn.output_envelope ? <span>{tutorTurn.output_envelope.reason_summary}</span> : <>
               {tutorTurn.hint_level === 6 && tutorTurn.verification_status === 'cross_provider_agreed' && <span>结论已由另一家模型交叉核对，仍建议用课本方法或代入再检查一次。</span>}
-              {tutorTurn.hint_level === 6 && tutorTurn.verification_status !== 'cross_provider_agreed' && <span>最终结论未通过独立核验，当前只提供方法，不把候选答案作为正确答案。</span>}
+              {tutorTurn.hint_level === 6 && tutorTurn.verification_status === 'cross_provider_method_agreed' && <span>这一步的判断已交叉核对。</span>}
+              {tutorTurn.hint_level === 6 && tutorTurn.verification_status !== 'cross_provider_agreed' && tutorTurn.verification_status !== 'cross_provider_method_agreed' && <span>最终结论未通过独立核验，当前只提供方法，不把候选答案作为正确答案。</span>}
             </>}
           </div>}
           {tutorError && <div className={`tutor-error tutor-recovery${tutorSafetyBlocked ? ' is-safety' : ''}`} role="alert" aria-live="assertive"><span>{tutorError}</span><div>{tutorUnknownOutcome ? <><button className="secondary-button" disabled={tutorBusy || !tutorRequestRecovery} onClick={() => tutorRequestRecovery && void askTutor(tutorRequestRecovery.hintLevel, undefined, true, tutorRequestRecovery)}>确认再次请求</button><button className="secondary-button" onClick={() => void cancelUnknownTutorRetry()}>保留题干，改为新请求</button></> : !tutorSafetyBlocked && <button className="secondary-button" disabled={tutorBusy || question.trim().length < 2} onClick={() => void askTutor()}>重试本题</button>}<button className="secondary-button" onClick={() => { setTutorError(null); setTutorSafetyBlocked(false); setTutorUnknownOutcome(false) }}>{tutorSafetyBlocked ? '我知道了，继续当前任务' : '继续当前任务'}</button></div></div>}

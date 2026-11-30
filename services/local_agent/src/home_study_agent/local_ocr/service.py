@@ -18,8 +18,13 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
+from ..document_lighting import compensate_lighting, estimate_page_lighting
+
 from .resource_budget import CpuResourceQueue
 from .formula_recognition import FormulaRecognitionProvider
+from .arithmetic_ink import reread_division_ink
+from .arithmetic_region import reread_arithmetic_region
+from .faint_ink import complementary_lines, contrast_view, covered, faint_ink_centers
 from .formula_worker import run_formula_provider_isolated
 from .cache_lifecycle import (
     OcrActionConflict, OcrSourceInvalid, assert_current, ensure_schema, reject_deleted,
@@ -41,7 +46,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 9
+OCR_PIPELINE_VERSION = 16
 
 
 class OcrEngineUnavailable(RuntimeError):
@@ -339,6 +344,33 @@ class LocalOcrService:
             quality['issues'].append('orientation_ambiguous')
             quality['passed'] = False
         _, orientation_degrees, engine, route, lines, attempts, prepared, prepared_color, mirror_horizontal = best
+        recovery = {'attempted': False, 'added_lines': 0}
+        if quality['transforms']['faint_ink_detected'] and engine.name == RapidOcrEngine.name:
+            original_gray = cv2.cvtColor(prepared_color, cv2.COLOR_BGR2GRAY)
+            centers = faint_ink_centers(original_gray)
+            uncovered = np.ones(len(centers), dtype=bool)
+            for line in lines:
+                box = _line_bbox(line)
+                if box:
+                    uncovered &= ~covered(centers, box)
+            if int(uncovered.sum()) >= 4:
+                recovery['attempted'] = True
+                # One photometric pass in the chosen orientation. Keep the original
+                # geometry, orientation evidence, colors and all baseline readings.
+                try:
+                    alternate, _, extra, _ = self._recognize_with_fallback(
+                        contrast_view(original_gray), preferred_route, cancelled=cancelled)
+                    if alternate is engine:
+                        added = complementary_lines(lines, extra, centers[uncovered], _line_bbox)
+                        lines = [*lines, *added]
+                        recovery['added_lines'] = len(added)
+                except OcrJobCancelled:
+                    raise
+                except Exception:
+                    # The primary OCR already completed. An optional detector
+                    # failure must not turn that good capture into a lost job.
+                    recovery['unavailable'] = True
+        quality['faint_ink_recovery'] = recovery
         if prepared_color.shape[1] / max(1, prepared_color.shape[0]) > 1.55:
             quality['issues'].append('possible_double_page_manual_split_required')
             quality['passed'] = False
@@ -352,6 +384,23 @@ class LocalOcrService:
             if orientation_ambiguous else f"auto_{orientation_degrees}_degrees"
         )
         quality["orientation_trials"] = orientation_trials
+        local_arithmetic = {'attempted': False, 'lines': []}
+        if not orientation_ambiguous and engine.name == RapidOcrEngine.name:
+            lines = reread_division_ink(prepared_color, lines)
+
+            def read_crop(crop):
+                selected, _, rows, _ = self._recognize_with_fallback(crop, route, cancelled=cancelled)
+                return rows if selected is engine else []
+
+            try:
+                local_arithmetic, disputed = reread_arithmetic_region(prepared_color, lines, _line_bbox, read_crop)
+                if disputed:
+                    lines = [dict(row, local_reread_conflict=True) if i in disputed else row
+                             for i, row in enumerate(lines)]
+            except OcrJobCancelled:
+                raise
+            except Exception:
+                local_arithmetic = {'attempted': True, 'unavailable': True, 'lines': []}
         from .text_geometry import build
         try:
             text_geometry = build(lines, frame_sha256=sha256(image_bytes).hexdigest(),
@@ -371,6 +420,10 @@ class LocalOcrService:
                 block["boundary_review_reasons"].append("low_frame_ocr_confidence")
                 block["needs_manual_boundary_check"] = True
         correction_candidates = _marked_question_candidates(prepared_color, questions, lines=lines)
+        written_responses = []
+        if not orientation_ambiguous and text_geometry:
+            from .written_responses import attach_written_responses
+            written_responses = attach_written_responses(prepared_color, questions, [*lines, *local_arithmetic['lines']])
         # Legacy consumers treat this list as suspected errors and use confidence
         # alone to bypass page-quality warnings. Never feed ticks or fragments to it.
         wrong_question_candidates = [item for item in correction_candidates
@@ -389,6 +442,7 @@ class LocalOcrService:
             quality['passed'] = False
         review_reasons = boundary_reasons + (["correction_marks_require_review"] if correction_candidates else [])
         return {"pipeline_version": OCR_PIPELINE_VERSION, "text_geometry": text_geometry,
+                "written_response_candidates": written_responses, "local_arithmetic_reread": local_arithmetic,
                 "engine": engine.name, "route": route, "engine_attempts": attempts, "quality": quality, "lines": lines,
                 "question_blocks": questions, "wrong_question_candidates": wrong_question_candidates, "confidence": confidence,
                 "correction_mark_candidates": correction_candidates,
@@ -662,15 +716,40 @@ def _prepare_page(image: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray]:
     working = image
     perspective_applied = False
     frame_to_prepared = np.eye(3)
+    lighting = estimate_page_lighting(gray)
+    faint = faint_ink_centers(gray)
+    crop_would_drop_ink = False
     if page is not None and page_ratio >= .30:
         corners = cv2.approxPolyDP(page, .02 * cv2.arcLength(page, True), True)
         if len(corners) == 4:
-            working, frame_to_prepared = _perspective_crop(image, corners.reshape(4, 2).astype("float32"), return_transform=True)
-            perspective_applied = True
-    normalized = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(cv2.cvtColor(working, cv2.COLOR_BGR2GRAY))
+            if lighting is not None or len(faint):
+                margin = max(4, min(gray.shape) * .01)
+                for centers in ((lighting.ink_centers, faint) if lighting is not None else (faint,)):
+                    outside = 0
+                    for point in centers:
+                        if cv2.pointPolygonTest(corners, tuple(point), True) < -margin:
+                            outside += 1
+                            if outside >= 3:
+                                break
+                    if outside >= 3:
+                        crop_would_drop_ink = True
+                        issues.append("page_boundary_uncertain")
+                        break
+            if not crop_would_drop_ink:
+                working, frame_to_prepared = _perspective_crop(image, corners.reshape(4, 2).astype("float32"), return_transform=True)
+                perspective_applied = True
+    if lighting is not None:
+        recognition_gray = compensate_lighting(gray, lighting)
+        if perspective_applied:
+            recognition_gray = cv2.warpPerspective(recognition_gray, frame_to_prepared, (working.shape[1], working.shape[0]))
+    else:
+        recognition_gray = cv2.cvtColor(working, cv2.COLOR_BGR2GRAY)
+    normalized = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(recognition_gray)
     return cv2.cvtColor(normalized, cv2.COLOR_GRAY2BGR), {"passed": not issues, "issues": issues,
             "metrics": {"sharpness": round(sharpness, 1), "brightness": round(brightness, 1), "glare_ratio": round(glare_ratio, 4), "shadow_ratio": round(shadow_ratio, 4), "page_ratio": round(page_ratio, 3), **content_metrics},
-            "transforms": {"perspective_correction": perspective_applied, "orientation": "unverified_0_degrees",
+            "transforms": {"perspective_correction": perspective_applied, "illumination_compensated": lighting is not None,
+                "faint_ink_detected": len(faint) > 0,
+                "crop_skipped_shadow_ink": crop_would_drop_ink, "orientation": "unverified_0_degrees",
                 "frame_to_prepared": frame_to_prepared.tolist(), "prepared_size": [working.shape[1],working.shape[0]]},
             "stages": ["decode", "page_detection", "crop_and_perspective_correction", "contrast_shadow_normalization", "orientation_review", "layout_segmentation"]}, working
 
@@ -1014,6 +1093,9 @@ def _segment_questions(lines: list[dict], page_width: int | None = None, page_he
     for line in ordered:
         text = line.get("text", "").lstrip()
         marker = _starts_question_or_section(text)
+        if (marker and current and text.startswith("例") and current[-1]["text"].rstrip().endswith("举")
+                and line.get("_column") == current[-1].get("_column")):
+            marker = False
         section = bool(re.match(r"^[一二三四五六七八九十百]+[、．.]", text))
         column = int(line.get("_column", 0))
         if current and (column != current_column or section or (marker and not matching_section)):
@@ -1053,7 +1135,8 @@ def _starts_question_or_section(text: str) -> bool:
         return True
     if re.match(r"^[（(]\s*[A-Fa-f]?\s*[）)]\s*\d{1,3}[）).、．\s]", text):
         return True
-    return bool(re.match(r"^[一二三四五六七八九十百]+[、．.]", text))
+    from ..document_page_question_inventory import printed_example_heading
+    return bool(re.match(r"^[一二三四五六七八九十百]+[、．.]", text) or printed_example_heading(text))
 
 
 def _block(lines: list[dict], page_width: int | None = None, page_height: int | None = None,
@@ -1071,6 +1154,11 @@ def _block(lines: list[dict], page_width: int | None = None, page_height: int | 
     if kind == "question":
         body = re.sub(r"^[（(]\s*[A-Fa-f]?\s*[）)]\s*(?=\d)", "", first)
         body = re.sub(r"^[（(]?\d{1,3}[）).、．\s]\s*", "", body)
+        from ..document_page_question_inventory import printed_example_heading
+        if heading := printed_example_heading(first):
+            body = first[heading[1]:].strip()
+            if not body and len(lines) > 1:
+                body = lines[1]["text"].strip()
         if not re.search(r"[\w\u4e00-\u9fff]", body) or re.match(r"^[.,，、．]", body) or re.fullmatch(r"[A-Fa-f\s()（）_]+", body):
             reasons.append("malformed_question_start")
     if any(_line_bbox(line) is None for line in lines):
@@ -1081,6 +1169,8 @@ def _block(lines: list[dict], page_width: int | None = None, page_height: int | 
         reasons.append("cross_page_question_block")
     if any(float(line.get("confidence", 0.0)) < .7 for line in lines):
         reasons.append("uncertain_question_text")
+    if any(line.get("local_reread_conflict") is True for line in lines):
+        reasons.append("conflicting_local_transcription")
     if bbox:
         x, y, w, h = bbox
         margin_x = max(3, int((page_width or 0) * .01))

@@ -274,7 +274,18 @@ if (existsSync(workflowPath)) {
 }
 
 if (!staticOnly) {
-  failures.push(...validateWindowsAgent(resolve(root, 'dist/home-study-local-agent.exe')))
+  const agentPath = resolve(root, 'dist/home-study-local-agent.exe')
+  const agentIssues = validateWindowsAgent(agentPath)
+  failures.push(...agentIssues)
+  if (agentIssues.length === 0) {
+    const python = resolve(root, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python')
+    try {
+      execFileSync(python, [resolve(root, 'scripts/verify_frozen_camera_sources.py'), agentPath,
+        resolve(root, 'services/local_agent/src/home_study_agent')], { stdio: ['ignore', 'ignore', 'inherit'] })
+    } catch {
+      failures.push('安装包内高拍仪程序与本次源码校验失败，请用本次源码重新构建 Windows agent')
+    }
+  }
   failures.push(...validateWindowsAgent(resolve(root, 'dist/hsc-smtp-worker/hsc-smtp-worker.exe'),100_000))
   failures.push(...inspectPackageTree(root, 'dist/hsc-smtp-worker'))
   failures.push(...validateSmtpWorkerManifest(resolve(root, 'dist/hsc-smtp-worker')))

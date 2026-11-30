@@ -49,7 +49,9 @@ def learning(tmp_path,normal_provider_owner,monkeypatch):
         else:value={'phase':'question','text':'这道题的关键条件是什么？'}
         return httpx.Response(200,request=request,json={'choices':[{'finish_reason':'stop','message':{'content':json.dumps(value,ensure_ascii=False)}}],
           'usage':{'prompt_tokens':20,'completion_tokens':30}})
-    gateway=ModelGateway(Settings(data_dir=tmp_path,database_path=db.path,model_api_key='public-synthetic'),transport=httpx.MockTransport(transport))
+    gateway=ModelGateway(Settings(data_dir=tmp_path,database_path=db.path,model_api_key='public-synthetic',
+        tutor_explanation_api_key='synthetic-tutor-only', tutor_explanation_base_url='https://tutor.invalid/v1'),
+        transport=httpx.MockTransport(transport))
     service=MistakeLearningService(db,gateway);intake=MistakeLearningIntake(db)
     mid=intake.create(child_id=CHILD,session_id=sid,question=ORIGINAL,submitted_answer='4/6',subject='数学',client_action_id='public-original')['mistake_id']
     yield db,service,intake,mid,sid,requests

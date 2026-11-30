@@ -1568,7 +1568,7 @@ if (!acquiredLock) {
         localService.setDataEncryptionKey(encodedDataKey)
         localService.setReportDeliverySecrets(deliverySecrets)
       })
-      .then(async () => { if (!current()) throw new Error('ROTATION_RECOVERY_CHANGED'); await localService.start(); if (!current()) { await localService.stop(); throw new Error('ROTATION_RECOVERY_CHANGED') }; if (app.isPackaged) {
+      .then(async () => { if (!current()) throw new Error('ROTATION_RECOVERY_CHANGED'); await localService.start({ retryClosedStartup: !skipRotation }); if (!current()) { await localService.stop(); throw new Error('ROTATION_RECOVERY_CHANGED') }; if (app.isPackaged) {
         try { await importPilotConsent({ resourcesPath: process.resourcesPath, recipient: process.env.HSC_PILOT_TEST_RECIPIENT?.trim() || '', runtime: localService.getRuntime(), sign: (id, recipient) => localService.signPilotProvision(id, recipient) }) }
         catch { console.warn('PILOT_PROVISION_FAILED') }
       } if (!current()) { await localService.stop(); throw new Error('ROTATION_RECOVERY_CHANGED') }; pilotTestEmail.start() })
@@ -1689,7 +1689,7 @@ if (!acquiredLock) {
         void diagnosticRecorder.record({ source: 'main', event: 'app_quit_backend_abnormal_acknowledged', level: 'warn', details: { error_code: 'LOCAL_SERVICE_SHUTDOWN_ABNORMAL' } })
       } else {
         acknowledgedAbnormalBackend = null
-        await localService.stop()
+        await localService.stop({ applicationQuit: true })
         void diagnosticRecorder.record({ source: 'main', event: 'app_quit_service_closed' })
       }
     } catch (error) {

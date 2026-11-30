@@ -2131,6 +2131,8 @@ class AgentOrchestrator:
         if action.get("type") in {"submit_diagnostic_answer", "replay_diagnostic", "cancel_diagnostic"}:
             action["diagnostic_prompt_id"] = (diagnostic_input_binding or {}).get("prompt_id")
             action["diagnostic_item_version"] = (diagnostic_input_binding or {}).get("item_version")
+        if action.get('type') == 'ask_tutor' and action.get('question_relation') == 'next_lesson':
+            action['tutor_request_action_id'] = 'lesson-start:' + hashlib.sha256(client_action_id.encode()).hexdigest()
         if action.get("type") == "control_tutor_playback":
             action["tutor_playback_id"] = (tutor_playback_binding or {}).get("playback_id")
             action["tutor_source_version"] = (tutor_playback_binding or {}).get("source_version")

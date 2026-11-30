@@ -63,6 +63,16 @@ def merge(raw_a, a, raw_b, b):
     return second, matrix, conflict
 
 
+@pytest.mark.parametrize('field', [1, 4])
+def test_several_changed_decimal_givens_or_unlabelled_fields_still_reject_common_form(field):
+    original, old, _ = math_paper()
+    changes = {(q, field): value for q, value in [(0, '99'), (1, '98'), (6, '999')]}
+    edited, new, _ = math_paper(changed=changes)
+    draft, matrix, conflict = merge(original, old, edited, new)
+    assert matrix is None and conflict
+    assert not draft['merged'] and draft['reason'] == 'conflicting_page'
+
+
 @pytest.mark.parametrize('old_split,new_split', [(False, True), (True, False)])
 def test_whole_equations_and_fragment_readings_register_without_false_page_change(old_split, new_split):
     raw_a, a = equation_paper(split=old_split, index=1)
@@ -166,8 +176,9 @@ def test_one_wide_old_box_cannot_hide_three_independent_changed_equations_or_eng
                 for text, (x, y) in zip(new_texts, [( .2, .2), (.75, .2), (.2, .75)])]
     groups = compare(previous, incoming)
     assert len(groups) == 1 and len(groups[0].conflict_centers) == 3
-    combined, reason = _merge(previous, incoming, 'a')
+    combined, reason, compacted = _merge(previous, incoming, 'a')
     assert combined is None and reason == 'conflicting_page'
+    assert not compacted
     consistent, conflicting = _text_evidence({'frame_size': [1599, 1799], 'lines': previous},
                                            {'frame_size': [1599, 1799], 'lines': incoming},
                                            np.array([[1, 0, 0], [0, 1, 0]]))

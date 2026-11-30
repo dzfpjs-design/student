@@ -178,6 +178,8 @@ def project_daily_visual_evidence(database, child_id: str, day: str) -> dict:
             WHERE o.child_id=? AND julianday(o.observed_at)>=julianday(?) AND julianday(o.observed_at)<julianday(?)
             ORDER BY julianday(o.observed_at),o.occurrence_id''',
             (child_id, start.isoformat(), end.isoformat())).fetchall()
+        from .observed_question_regions import occurrence_supported
+        proof_cache={}
         for row in occurrences:
             confidence = _confidence(row['confidence'])
             text = _text(row['canonical_text']) if isinstance(row['canonical_text'], str) else ''
@@ -186,7 +188,7 @@ def project_daily_visual_evidence(database, child_id: str, day: str) -> dict:
             page = page_evidence[0] if page_evidence else None
             if (not _timestamp(row['observed_at'], start, end) or confidence is None or not compact or not page
                     or sha256(compact.encode('utf-8')).hexdigest() != row['question_fingerprint']
-                    or compact not in re.sub(r'\s+', '', page).casefold()):
+                    or not occurrence_supported(connection,proof_cache,child_id,row['revision_id'],row['artifact_id'],row['occurrence_id'],text,page)):
                 invalid += 1
                 continue
             entry = questions.setdefault(row['question_fingerprint'], {'text': text[:1200],

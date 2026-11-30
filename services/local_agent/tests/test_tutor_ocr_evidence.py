@@ -618,3 +618,37 @@ def test_reservation_rejects_different_ocr_confirmation_and_requires_confirmatio
     assert recovered.status_code == 200, recovered.json()
     assert reservation == ("completed", 2)
     assert attempts == [(1, "interrupted", "INTERRUPTED_UNKNOWN_OUTCOME"), (2, "completed", None)]
+
+def test_selected_camera_question_can_be_confirmed_after_reordering_but_not_replaced_by_a_neighbor(tmp_path):
+    import pytest
+    from home_study_agent.tutor_ocr_confirmation import OcrTutorConfirmationError, OcrTutorConfirmationService
+    from test_document_monitoring import _service
+    from test_observed_question_regions import seed_page, split_page
+    from home_study_agent.observed_question_regions import verified_occurrences
+
+    db, monitor = _service(tmp_path)
+    monitor.start('study', 'begin')
+    seed_page(db, split_page())
+    page = monitor.record_revision('study', 'paper', 'source-frame', 'accept-revision')
+    with db.connect() as c:
+        _, valid = verified_occurrences(c, page['revision_id'], 'paper', 'child')
+    assert len(valid) == 1
+    oid, item = next(iter(valid.items()))
+    source = item['question_text']
+    assert source != page['extracted_text']
+    service = OcrTutorConfirmationService(db)
+    service.ensure_schema()
+    receipt = service.confirm('study', 'paper', source, 'ocr_verified', 'confirm-selected', observed_question_id=oid)
+    assert OcrTutorConfirmationService(db).resolve_for_tutor('study', receipt['confirmation_id']).confirmed_text == source
+    with pytest.raises(OcrTutorConfirmationError) as swapped:
+        service.confirm('study', 'paper', page['extracted_text'], 'ocr_verified', 'other-wording', observed_question_id=oid)
+    assert swapped.value.code == 'OCR_VERIFIED_TEXT_MISMATCH'
+    with pytest.raises(OcrTutorConfirmationError) as rebound:
+        service.confirm('study', 'paper', source, 'ocr_verified', 'confirm-selected', observed_question_id='different')
+    assert rebound.value.code == 'OCR_CONFIRMATION_ACTION_CONFLICT'
+    with db.connect() as c:
+        c.execute("DELETE FROM observed_question_source_region WHERE occurrence_id=?", (oid,))
+        c.commit()
+    with pytest.raises(OcrTutorConfirmationError) as missing:
+        service.resolve_for_tutor('study', receipt['confirmation_id'])
+    assert missing.value.code == 'OCR_QUESTION_SOURCE_CHANGED'

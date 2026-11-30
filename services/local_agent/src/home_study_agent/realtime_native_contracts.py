@@ -55,7 +55,7 @@ def schema(spec):
   elif field in {'changes','change_quotes'}:properties[field]={'type':'object','maxProperties':12,'additionalProperties':TEXT}
   else:properties[field]=dict(TEXT)
   if name=='learning.explain' and field=='question_relation':
-   properties[field]['description']='仅明确追问上一轮同一问题或例题时选 followup；新问题或新主题选 new；不确定时先澄清。不得自行指定旧讲解编号。'
+   properties[field]['description']='明确追问同一问题或例题、或补充老师刚问的原题条件时选 followup；只指定科目开始一课或回到上次未查清的问题选 next_lesson，具体新题选 new；不确定时先澄清。不得自行指定旧讲解编号。'
  required=[k for k in spec['required_arguments'] if k in properties and not (name=='learning.explain' and k=='question')]
  if name=='profile.switch':required=['target_child_name']
  return {'type':'object','properties':properties,'required':required,'additionalProperties':False}

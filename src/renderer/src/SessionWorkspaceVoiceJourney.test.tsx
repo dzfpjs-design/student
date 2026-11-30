@@ -100,6 +100,45 @@ describe('cross-activity voice journey contracts', () => {
     window.removeEventListener('hsc-document-monitor-voice-action', events)
   })
 
+  async function requestFrozenPage(text: string) {
+    // Exercise the shared command executor with the server's frozen voice-turn
+    // receipt. Microphone recognition runs separately on the Windows client.
+    const input = screen.getByLabelText('对学习伙伴说')
+    fireEvent.change(input, {target: {value: text}})
+    fireEvent.keyDown(input, {key: 'Enter'})
+    await waitFor(() => expect(localApi.completeAgentTurn).toHaveBeenCalled())
+  }
+
+  it('reads and durably hands the selected photographed question to Tutor without its neighbor', async () => {
+    vi.mocked(localApi.agentTurn).mockResolvedValueOnce(pageReviewTurn())
+    const selected = { number: 2, occurrence_id: 'original-occurrence-2', question_text: '例2：平均分提高两分，第五次是多少分？' }
+    vi.spyOn(localApi, 'originalDocumentVoiceSource').mockResolvedValue({
+      ...originalPage(), observed_question_selection: 'selected', selected_observed_question: selected
+    })
+    await mount()
+    await requestFrozenPage('讲一下原页上的例二')
+    expect(spoken().join(' ')).toContain(selected.question_text)
+    expect(spoken().join(' ')).not.toContain('物体沿斜面运动')
+    expect(localApi.saveSessionDraft).toHaveBeenCalledWith('voice-journey', 'study', expect.objectContaining({
+      tutor_ocr_review: expect.objectContaining({artifactId: 'original-artifact', text: selected.question_text,
+        observedQuestionId: selected.occurrence_id}), tutor_ocr_review_text: selected.question_text
+    }))
+  })
+
+  it.each(['ambiguous', 'unavailable'] as const)('asks for clarification when the requested photographed question is %s', async selection => {
+    vi.mocked(localApi.agentTurn).mockResolvedValueOnce(pageReviewTurn())
+    vi.spyOn(localApi, 'originalDocumentVoiceSource').mockResolvedValue({...originalPage(), observed_question_selection: selection})
+    await mount()
+    await requestFrozenPage('帮我讲开口时的那道题')
+    expect(spoken().join(' ')).toContain(selection === 'ambiguous' ? '哪一题' : '题目开头')
+    expect(spoken().join(' ')).not.toContain('物体沿斜面运动')
+    expect(localApi.saveSessionDraft).not.toHaveBeenCalledWith('voice-journey', 'study',
+      expect.objectContaining({tutor_ocr_review: expect.objectContaining({artifactId: 'original-artifact'})}))
+    expect(localApi.completeAgentTurn).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'completed', undefined,
+      expect.objectContaining({execution_receipt: expect.objectContaining({output:
+        expect.objectContaining({observed_question_selection: selection})})}))
+  })
+
   it('does not speak or replace study evidence when original page reading settles after unmount', async () => {
     const requested = pageReviewTurn(), pending = deferred<Awaited<ReturnType<typeof localApi.originalDocumentVoiceSource>>>()
     vi.mocked(localApi.agentTurn).mockResolvedValueOnce(requested)

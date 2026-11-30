@@ -61,3 +61,51 @@ def test_prepared_but_unknown_operation_is_durable_and_not_acknowledged(inspecti
     with pytest.raises(ValueError, match='IDENTITY_CONFLICT'):
         service.prepare(sid, 'not-yet-sent', 'revision')
     assert service.pending(sid) == pending
+
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_new_camera_generation_can_save_without_replaying_prior_unconfirmed_delivery(inspection, legacy):
+    runtime, _, monitor = inspection
+    db, _, sid, _ = runtime
+    service = DocumentOperationReceipts(db)
+    if legacy:
+        with db.connect() as c:
+            c.execute("ALTER TABLE document_operation_delivery DROP COLUMN monitor_generation")
+            c.execute("INSERT INTO document_operation_delivery VALUES (?,?,?,'ocr',0,'2026-01-01T00:00:00+00:00')",
+                      ('old', sid, c.execute('SELECT child_id FROM daily_session WHERE session_id=?', (sid,)).fetchone()[0]))
+            c.commit()
+        service = DocumentOperationReceipts(db)
+    else:
+        service.prepare(sid, 'old', 'ocr')
+        assert 'previous_monitor_generation' not in service.pending(sid)[0]
+    monitor.start(sid, 'reconnected')
+    assert service.pending(sid)[0]['previous_monitor_generation'] is True
+    with pytest.raises(ValueError, match='PREVIOUS_GENERATION'):
+        service.require_current_delivery(sid, 'old', 'ocr')
+    service.prepare(sid, 'ocr-action', 'ocr')
+    service.require_current_delivery(sid, 'ocr-action', 'ocr')
+    service.record(sid, 'ocr-action', 'ocr', 'artifact')
+    assert service.acknowledge(sid, 'ocr-action', 'ocr')['status'] == 'saved'
+    assert [(r['client_action_id'], r['status']) for r in DocumentOperationReceipts(db).pending(sid)] == [('old', 'unconfirmed')]
+
+
+def test_full_old_delivery_queue_cannot_hide_new_generation_work(inspection):
+    runtime, _, monitor = inspection
+    db, _, sid, _ = runtime
+    service = DocumentOperationReceipts(db)
+    with db.connect() as c:
+        child = c.execute("SELECT child_id FROM daily_session WHERE session_id=?", (sid,)).fetchone()[0]
+        generation = monitor.status(sid)['generation']
+        c.executemany("""INSERT INTO document_operation_delivery
+            (client_action_id,session_id,child_id,operation,prepared_at,monitor_generation)
+            VALUES (?,?,?,'ocr',CURRENT_TIMESTAMP,?)""", [(f'old-{i}', sid, child, generation) for i in range(128)])
+        c.commit()
+    with pytest.raises(ValueError, match='QUEUE_FULL'):
+        service.prepare(sid, 'next', 'ocr')
+    monitor.start(sid, 'next-camera')
+    service.prepare(sid, 'next', 'ocr')
+    pending = service.pending(sid)
+    assert len(pending) == 128 and pending[0]['client_action_id'] == 'next'
+    assert not pending[0].get('previous_monitor_generation')
+    assert all(r.get('previous_monitor_generation') for r in pending[1:])

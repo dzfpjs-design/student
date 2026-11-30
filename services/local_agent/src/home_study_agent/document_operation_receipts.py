@@ -5,10 +5,20 @@ from .document_monitoring import DocumentMonitoringService
 from .repository import utc_now
 
 
+# Older installs recorded the preparation time but not the camera generation.
+# Missing or ambiguous ownership must continue to block automatic retries.
+_PREVIOUS_GENERATION = """COALESCE(
+    d.monitor_generation < m.generation,
+    julianday(d.prepared_at) < julianday(m.generation_started_at), 0)"""
+_JOIN_MONITOR = """LEFT JOIN document_monitor_session m
+    ON m.session_id=d.session_id AND m.child_id=d.child_id"""
+
+
 class DocumentOperationReceipts:
     def __init__(self, database):
         self.database = database
         with database.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
             c.execute('''CREATE TABLE IF NOT EXISTS document_operation_receipt (
                 client_action_id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL REFERENCES daily_session(session_id) ON DELETE CASCADE,
@@ -24,7 +34,9 @@ class DocumentOperationReceipts:
                 child_id TEXT NOT NULL REFERENCES child_profile(child_id) ON DELETE CASCADE,
                 operation TEXT NOT NULL CHECK(operation IN ('ocr','revision')),
                 acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN (0,1)),
-                prepared_at TEXT NOT NULL)''')
+                prepared_at TEXT NOT NULL, monitor_generation INTEGER)''')
+            if 'monitor_generation' not in {row['name'] for row in c.execute('PRAGMA table_info(document_operation_delivery)')}:
+                c.execute('ALTER TABLE document_operation_delivery ADD COLUMN monitor_generation INTEGER')
             c.commit()
 
     def prepare(self, session_id, action_id, operation):
@@ -39,18 +51,42 @@ class DocumentOperationReceipts:
             if old and tuple(old) != identity:
                 raise ValueError('DOCUMENT_RECEIPT_IDENTITY_CONFLICT')
             if not old:
-                if c.execute('SELECT count(*) FROM document_operation_delivery WHERE session_id=? AND acknowledged=0', (session_id,)).fetchone()[0] >= 128:
+                if c.execute(f"""SELECT count(*) FROM document_operation_delivery d {_JOIN_MONITOR}
+                        WHERE d.session_id=? AND d.acknowledged=0 AND NOT {_PREVIOUS_GENERATION}""",
+                        (session_id,)).fetchone()[0] >= 128:
                     raise ValueError('DOCUMENT_RECOVERY_QUEUE_FULL')
-                c.execute('INSERT INTO document_operation_delivery VALUES (?,?,?,?,0,?)', (action_id, *identity, utc_now()))
+                c.execute("""INSERT INTO document_operation_delivery
+                    (client_action_id, session_id, child_id, operation, prepared_at, monitor_generation)
+                    VALUES (?,?,?,?,?,(SELECT generation FROM document_monitor_session WHERE session_id=? AND child_id=?))""",
+                    (action_id, *identity, utc_now(), session_id, session['child_id']))
             c.commit()
         return dict(session_id=session_id, client_action_id=action_id, operation=operation, status='prepared')
 
     def pending(self, session_id):
         with self.database.connect() as c:
-            rows = c.execute('''SELECT d.client_action_id,d.operation FROM document_operation_delivery d
-                JOIN daily_session s USING(session_id) WHERE d.session_id=? AND d.child_id=s.child_id
-                AND d.acknowledged=0 ORDER BY d.prepared_at,d.client_action_id LIMIT 128''', (session_id,)).fetchall()
-        return [self.read(session_id, row['client_action_id'], row['operation']) for row in rows]
+            rows = c.execute(f"""SELECT d.client_action_id,d.operation,{_PREVIOUS_GENERATION} AS historical
+                FROM document_operation_delivery d JOIN daily_session s ON s.session_id=d.session_id AND s.child_id=d.child_id
+                {_JOIN_MONITOR} LEFT JOIN document_operation_receipt r ON r.client_action_id=d.client_action_id
+                WHERE d.session_id=? AND d.acknowledged=0
+                ORDER BY historical, (r.client_action_id IS NULL), d.prepared_at DESC,d.client_action_id LIMIT 128""",
+                (session_id,)).fetchall()
+        result = []
+        for row in rows:
+            receipt = self.read(session_id, row['client_action_id'], row['operation'])
+            if row['historical'] and receipt['status'] == 'unconfirmed':
+                receipt['previous_monitor_generation'] = True
+            result.append(receipt)
+        return result
+
+    def require_current_delivery(self, session_id, action_id, operation):
+        with self.database.connect() as c:
+            row = c.execute(f"""SELECT d.session_id,d.operation,{_PREVIOUS_GENERATION} AS historical
+                FROM document_operation_delivery d {_JOIN_MONITOR} WHERE d.client_action_id=?""", (action_id,)).fetchone()
+        if row:
+            if (row['session_id'], row['operation']) != (session_id, operation):
+                raise ValueError('DOCUMENT_RECEIPT_IDENTITY_CONFLICT')
+            if row['historical']:
+                raise ValueError('DOCUMENT_DELIVERY_PREVIOUS_GENERATION')
 
     def acknowledge(self, session_id, action_id, operation):
         receipt = self.read(session_id, action_id, operation)

@@ -370,7 +370,12 @@ def _source(c, reference, cache=None):
             (tid,row['child_id'],row['session_id'])).fetchone()
         _require(tutor is not None and tutor['status'] == 'completed' and tutor['question'] == args.get('question')
                  and tutor['subject'] == args.get('subject') and receipt.get('capability') == cap, 'owned_tutor_result_required')
-        envelope = _decode(tutor['output_envelope_json']); model = c.execute('SELECT * FROM model_call WHERE call_id=?',
+        from .teaching_notes import consulted_sources_current
+        envelope = _decode(tutor['output_envelope_json'])
+        _require(consulted_sources_current(c, row['child_id'], envelope), 'tutor_teaching_source_changed')
+        from .proactive_course_http import saved_lesson_current
+        _require(saved_lesson_current(c, row['session_id'], row['child_id'], envelope), 'tutor_teaching_source_changed')
+        model = c.execute('SELECT * FROM model_call WHERE call_id=?',
             (envelope.get('request_id'),)).fetchone()
         _require(model is not None and model['status'] == 'completed' and model['child_id'] == row['child_id']
                  and model['session_id'] == row['session_id'], 'accepted_tutor_model_required')

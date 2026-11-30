@@ -435,6 +435,104 @@ describe('continuous document monitor device lifecycle', () => {
       expect(view.queryByText(/高拍仪画面接近全黑/)).toBeNull()
     })
 
+    const startDecodedBlackPaper = async () => {
+      const lit = { ...features }
+      features = { ...lit, brightness: 1, contrast: 0, paperRatio: 0, skinRatio: 0 }
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active />) })
+      await advance(30_000)
+      expect(stop).not.toHaveBeenCalled()
+      await advance(600)
+      expect(localApi.releaseDeviceLease).toHaveBeenCalledExactlyOnceWith('lease-document','document_monitor_sustained_black',expect.any(AbortSignal))
+      return {lit, dark: { ...features }, view}
+    }
+
+    it('reopens the bound camera once for continuously decoded black frames and rearms after a readable page', async () => {
+      const { lit, dark } = await startDecodedBlackPaper()
+      await advance(2100)
+      const media = vi.mocked(navigator.mediaDevices.getUserMedia)
+      expect(media).toHaveBeenCalledTimes(2)
+      expect(media.mock.calls[1][0]).toEqual(media.mock.calls[0][0])
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      expect(intervention).not.toHaveBeenCalled()
+      features = lit
+      await advance(9_000)
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalled()
+      const readablePagePrompts = intervention.mock.calls.length
+      features = dark
+      await advance(30_600)
+      await advance(2_100)
+      expect(media).toHaveBeenCalledTimes(3)
+      expect(intervention).toHaveBeenCalledTimes(readablePagePrompts)
+    })
+
+    it('keeps a dark room and an isolated bright flash in the same black-frame incident', async () => {
+      const { lit, dark } = await startDecodedBlackPaper()
+      await advance(2100)
+      await advance(65_000)
+      features = lit
+      await advance(600)
+      features = dark
+      await advance(65_000)
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(2)
+      expect(stop).toHaveBeenCalledTimes(1)
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      expect(intervention).not.toHaveBeenCalled()
+    })
+
+    it.each(['manual','devicechange'] as const)('stops timed retries after a failed black-frame reopen and accepts %s recovery', async action => {
+      const { view } = await startDecodedBlackPaper()
+      vi.mocked(navigator.mediaDevices.getUserMedia).mockRejectedValue(new DOMException('Unavailable','NotReadableError'))
+      await advance(2100)
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(2)
+      await advance(125_000)
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(2)
+      expect(view.getByText(/检查连接后，可点击/)).toBeTruthy()
+      expect(intervention).not.toHaveBeenCalled()
+      vi.mocked(navigator.mediaDevices.getUserMedia).mockResolvedValue(stream)
+      await act(async () => {
+        if (action === 'manual') fireEvent.click(view.getByRole('button',{name:'重新连接高拍仪'}))
+        else mediaListeners.get('devicechange')?.()
+      })
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(3)
+    })
+
+    it('honors a privacy pause while the black-frame reconnect awaits the lease release', async () => {
+      const ack = deferred<Awaited<ReturnType<typeof localApi.releaseDeviceLease>>>()
+      vi.mocked(localApi.releaseDeviceLease).mockReturnValueOnce(ack.promise)
+      await startDecodedBlackPaper()
+      await advance(2100)
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(1)
+      act(() => { window.dispatchEvent(new CustomEvent('hsc-privacy-pause')) })
+      await act(async () => { ack.resolve({lease_id:'lease-document',status:'released'}) })
+      await advance(70_000)
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(1)
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+    })
+
+    it('cannot open for a different paused child when the previous black-frame lease is finally released', async () => {
+      const ack = deferred<Awaited<ReturnType<typeof localApi.releaseDeviceLease>>>()
+      vi.mocked(localApi.releaseDeviceLease).mockReturnValueOnce(ack.promise)
+      const { view } = await startDecodedBlackPaper()
+      const oldDeviceChange = mediaListeners.get('devicechange')
+      expect(oldDeviceChange).toEqual(expect.any(Function))
+      await advance(2100)
+      vi.mocked(localApi.documentMonitorStatus).mockResolvedValue({
+        session_id:'other-session', status:'paused', latest_event:null, latest_revision:null,
+      })
+      await act(async () => { view.rerender(<ContinuousDocumentMonitor sessionId="other-session" childId="other-child" active />) })
+      await act(async () => {
+        oldDeviceChange?.()
+        ack.resolve({lease_id:'lease-document',status:'released'})
+      })
+      await advance(70_000)
+      expect(localApi.documentMonitorStatus).toHaveBeenCalledWith('other-session')
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(1)
+      expect(localApi.registerDevice).toHaveBeenCalledTimes(1)
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      expect(view.getByRole('button',{name:'继续高拍仪'})).toBeTruthy()
+    })
+
     it('saves a single local review preview during stationary warm-color flicker without creating a formal revision', async () => {
       const preview = prepareWarmPreview()
       let samples = 0
@@ -634,9 +732,9 @@ describe('continuous document monitor device lifecycle', () => {
       expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
     })
 
-    it('can capture visible text after a longer stationary high-warm scene', async () => {
+    it.each([false, true])('can capture visible text after a longer stationary high-warm scene (dim: %s)', async dim => {
       const preview = prepareWarmPreview()
-      features = { ...features, skinRatio: .35 }
+      features = { ...features, skinRatio: .35, ...(dim ? { brightness: 62, contrast: 6, dimPaperWithInk: true } : {}) }
       await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
       await advance(2800)
       expect(preview).not.toHaveBeenCalled()
@@ -645,18 +743,19 @@ describe('continuous document monitor device lifecycle', () => {
       expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
     })
 
-    it('waits for an atomic retirement receipt before retrying interrupted pixels, including changed pixels', async () => {
+    it('waits for an atomic retirement receipt before retrying changed pixels after a sustained blackout', async () => {
       const delayed = deferred<typeof warmPreview>()
       const preview = prepareWarmPreview().mockReturnValueOnce(delayed.promise)
       const resolution = deferred<Awaited<ReturnType<typeof localApi.resolveDocumentMonitorPreview>>>()
       vi.mocked(localApi.resolveDocumentMonitorPreview).mockReturnValueOnce(resolution.promise)
       await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
       await advance(3000)
-      features = { ...features, skinRatio: .84 }
-      await advance(800)
+      const lit = { ...features }
+      features = { ...features, brightness: 0, contrast: 0, paperRatio: 0 }
+      await advance(2000)
       expect(preview.mock.calls[0][4].aborted).toBe(true)
       await act(async () => { delayed.reject(new DOMException('cancelled', 'AbortError')) })
-      features = { ...features, skinRatio: .184, fingerprint: new Uint8Array(48).fill(151) }
+      features = { ...lit, fingerprint: new Uint8Array(48).fill(151) }
       await advance(305_000)
       expect(preview).toHaveBeenCalledTimes(1)
       const original = preview.mock.calls[0]
@@ -1033,19 +1132,51 @@ describe('continuous document monitor device lifecycle', () => {
       expect(vi.mocked(localApi.resolveDocumentMonitorPreview).mock.calls[0][7]).toBe('inspect-current')
     })
 
-    it.each(['movement', 'occlusion', 'darkness', 'privacy', 'child switch'] as const)('ignores a late local preview after %s', async (boundary) => {
+    it.each(['hand movement', 'occlusion', 'hand enters clear frame', 'shadow'] as const)(
+      'saves the already-submitted automatic homework draft during %s without granting it to the tutor', async interruption => {
+        vi.mocked(localApi.pendingDocumentReceipts).mockResolvedValueOnce([{
+          session_id: 'session', client_action_id: 'unconfirmed-formal-ocr', operation: 'ocr', status: 'unconfirmed', local_only: true, replay_allowed: false
+        }])
+        const delayed = deferred<Awaited<ReturnType<typeof localApi.createDocumentMonitorPreview>>>()
+        const preview = prepareWarmPreview().mockReturnValueOnce(delayed.promise)
+        if (interruption === 'hand enters clear frame') features = { ...features, skinRatio: .01, paperRatio: .72 }
+        const savedRevision = vi.fn()
+        let view!: ReturnType<typeof render>
+        await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active
+          localOcrPreviewPhase="homework_capture" onSavedRevision={savedRevision} />) })
+        await advance(3500)
+        expect(preview).toHaveBeenCalledOnce()
+        const [, , generation, action, signal, lease, signature, turn, phase] = preview.mock.calls[0]
+        expect([generation, lease, turn, phase]).toEqual([7, 'lease-document', undefined, 'homework_capture'])
+        if (interruption === 'hand movement') features = { ...features, fingerprint: new Uint8Array(48).fill(151) }
+        else if (interruption === 'hand enters clear frame') features = { ...features, skinRatio: .184 }
+        else if (interruption === 'shadow') features = { ...features, brightness: 13 }
+        else features = { ...features, skinRatio: .84 }
+        await advance(3000)
+        expect(signal.aborted).toBe(false)
+        await act(async () => { delayed.resolve({ ...warmPreview, client_action_id: action, frame_signature: signature }) })
+        expect(view.getByLabelText('本机待核对预览').textContent).toContain(warmPreview.text)
+        expect(preview).toHaveBeenCalledOnce()
+        expect(localApi.resolveDocumentMonitorPreview).not.toHaveBeenCalled()
+        expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+        expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+        expect(savedRevision).not.toHaveBeenCalled()
+        expect(voiceCaptureReference('session', 'child').question_reference).toBeNull()
+      })
+
+    it.each(['sustained blackout', 'privacy', 'child switch', 'phase change', 'lease ended'] as const)('ignores a late automatic local preview after %s', async boundary => {
       const delayed = deferred<typeof warmPreview>()
       const preview = prepareWarmPreview().mockReturnValueOnce(delayed.promise)
       let view!: ReturnType<typeof render>
       await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
       await advance(3000)
       expect(preview).toHaveBeenCalledTimes(1)
-      if (boundary === 'movement') features = { ...features, fingerprint: new Uint8Array(48).fill(148) }
-      else if (boundary === 'occlusion') features = { ...features, skinRatio: .245 }
-      else if (boundary === 'darkness') features = { ...features, brightness: 13 }
+      if (boundary === 'sustained blackout') features = { ...features, brightness: 0, contrast: 0, paperRatio: 0 }
       else if (boundary === 'privacy') await act(async () => { window.dispatchEvent(new Event('hsc-privacy-pause')) })
+      else if (boundary === 'lease ended') await act(async () => { trackListeners.get('ended')?.() })
+      else if (boundary === 'phase change') await act(async () => { view.rerender(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="study" />) })
       else await act(async () => { view.rerender(<ContinuousDocumentMonitor sessionId="session" childId="other" active localOcrPreviewPhase="homework_capture" />) })
-      await advance(500)
+      await advance(boundary === 'sustained blackout' ? 2000 : 500)
       expect(preview.mock.calls[0][4].aborted).toBe(true)
       await act(async () => { delayed.resolve(warmPreview) })
       expect(view.queryByText('待核对题目文字')).toBeNull()
@@ -1060,6 +1191,21 @@ describe('continuous document monitor device lifecycle', () => {
       await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
       await advance(2400)
       expect(preview).not.toHaveBeenCalled()
+    })
+
+    it('discards an automatic candidate interrupted while hashing before any image was submitted', async () => {
+      const preview = prepareWarmPreview()
+      const hashing = deferred<ArrayBuffer>()
+      const digest = vi.spyOn(crypto.subtle, 'digest').mockReturnValueOnce(hashing.promise)
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(3000)
+      expect(digest).toHaveBeenCalledOnce()
+      expect(preview).not.toHaveBeenCalled()
+      features = { ...features, skinRatio: .84 }
+      await advance(600)
+      await act(async () => { hashing.resolve(new ArrayBuffer(32)) })
+      expect(preview).not.toHaveBeenCalled()
+      expect(localApi.resolveDocumentMonitorPreview).not.toHaveBeenCalled()
     })
 
     it('does not count the same decoded frame twice toward a local preview', async () => {
@@ -1431,15 +1577,133 @@ describe('continuous document monitor device lifecycle', () => {
       expect(done).toHaveBeenCalledTimes(1)
     })
 
-    it('does not auto-capture after restart while the original delivery remains unconfirmed', async () => {
+    it.each([
+      { phase: 'homework_capture', operation: 'ocr', clearPage: true },
+      { phase: 'plan_review', operation: 'revision', clearPage: false },
+      { phase: 'study', operation: 'revision', clearPage: true },
+    ] as const)('automatically previews fresh $phase frames while an old $operation delivery remains unconfirmed', async ({ phase, operation, clearPage }) => {
+      vi.mocked(localApi.pendingDocumentReceipts).mockResolvedValueOnce([{
+        session_id: 'session', client_action_id: 'old-request', operation, status: 'unconfirmed', local_only: true, replay_allowed: false
+      }])
+      const preview = prepareWarmPreview().mockImplementation(async (...args) => ({
+        ...warmPreview, client_action_id: args[3], phase
+      }))
+      if (clearPage) features = { ...features, skinRatio: .01, paperRatio: .72 }
+      const savedRevision = vi.fn()
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active
+        localOcrPreviewPhase={phase} onSavedRevision={savedRevision} />) })
+      await advance(6000)
+
+      expect(preview).toHaveBeenCalledOnce()
+      const [session, , generation, action, , lease, , turn, ownerPhase] = preview.mock.calls[0]
+      expect([session, generation, lease, turn, ownerPhase]).toEqual(['session', 7, 'lease-document', undefined, phase])
+      expect(action).toBeTruthy()
+      expect(action).not.toBe('old-request')
+      expect(view.getByLabelText('本机待核对预览').textContent).toContain(warmPreview.text)
+      await advance(30_000)
+      expect(preview).toHaveBeenCalledOnce()
+      expect(localApi.acknowledgeDocumentReceipt).not.toHaveBeenCalled()
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+      expect(savedRevision).not.toHaveBeenCalled()
+    })
+
+    it('saves a new clear homework page after reconnect without replaying an older generation', async () => {
+      vi.mocked(localApi.pendingDocumentReceipts).mockResolvedValueOnce([{
+        session_id: 'session', client_action_id: 'old-request', operation: 'ocr', status: 'unconfirmed',
+        previous_monitor_generation: true, local_only: true, replay_allowed: false
+      }])
+      const onSaved = vi.fn()
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active
+        localOcrPreviewPhase="homework_capture" onSavedRevision={onSaved} />) })
+      await advance(2500)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+      expect(localApi.acknowledgeDocumentReceipt).not.toHaveBeenCalled()
+      expect(onSaved).toHaveBeenCalledOnce()
+    })
+
+    it.each(['writing', 'phase', 'privacy', 'blackout and recovery', 'page turn before first revision'] as const)('handles an already captured homework page during %s', async boundary => {
+      const ocr = deferred<typeof artifact>()
+      vi.mocked(localApi.runDocumentMonitorOcr).mockReturnValueOnce(ocr.promise)
+      const published = vi.fn()
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active
+        localOcrPreviewPhase="homework_capture" onSavedRevision={published} />) })
+      await advance(2000)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      const captured = frameMonitor.fingerprintSignature(features.fingerprint)
+      features = { ...features, skinRatio: .8, fingerprint: new Uint8Array(48).fill(90) }
+      await advance(500)
+      if (boundary === 'page turn before first revision') {
+        features = { ...features, skinRatio: .01, fingerprint: new Uint8Array(48).fill(165) }
+        await advance(2000)
+      }
+      if (boundary === 'blackout and recovery') {
+        const paper = features
+        features = { ...paper, brightness: 3, contrast: 1, paperRatio: 0, skinRatio: 0 }
+        await advance(1600)
+        features = { ...paper, brightness: 170, paperRatio: .72, skinRatio: .01 }
+        await advance(2000)
+      }
+      await act(async () => {
+        if (boundary === 'privacy') window.dispatchEvent(new Event('hsc-privacy-pause'))
+        if (boundary === 'phase') view.rerender(<ContinuousDocumentMonitor sessionId="session" childId="child" active
+          localOcrPreviewPhase="plan_review" onSavedRevision={published} />)
+      })
+      await act(async () => { ocr.resolve(artifact) })
+      if (boundary === 'writing') expect(localApi.recordDocumentMonitorRevision)
+        .toHaveBeenCalledExactlyOnceWith('session', artifact.artifact_id, captured)
+      else expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+      expect(published).not.toHaveBeenCalled()
+      expect(voiceCaptureReference('session', 'child').question_reference).toBeNull()
+    })
+
+    it('holds automatic homework reads when the recovery queue itself cannot be read', async () => {
+      vi.mocked(localApi.pendingDocumentReceipts).mockRejectedValueOnce(new Error('recovery store unavailable'))
+      const preview = prepareWarmPreview()
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active
+        localOcrPreviewPhase="homework_capture" />) })
+      await advance(6000)
+      expect(view.getByText(/恢复状态暂时无法读取/)).toBeTruthy()
+      expect(preview).not.toHaveBeenCalled()
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      expect(localApi.acknowledgeDocumentReceipt).not.toHaveBeenCalled()
+    })
+
+    it('continues previewing new homework frames when a formal revision loses its receipt during the lesson', async () => {
+      const preview = prepareWarmPreview()
+      const warmPaper = { ...features }
+      features = { ...features, skinRatio: .01, paperRatio: .72 }
+      vi.mocked(localApi.recordDocumentMonitorRevision).mockRejectedValueOnce(
+        new ApiError('unconfirmed', undefined, 'DOCUMENT_OPERATION_RESULT_UNCONFIRMED'))
+      const savedRevision = vi.fn()
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active
+        localOcrPreviewPhase="homework_capture" onSavedRevision={savedRevision} />) })
+      await advance(2000)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+      expect(preview).not.toHaveBeenCalled()
+
+      features = { ...warmPaper, fingerprint: new Uint8Array(48).fill(110) }
+      await advance(45_000)
+      expect(preview).toHaveBeenCalledOnce()
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+      expect(localApi.acknowledgeDocumentReceipt).not.toHaveBeenCalled()
+      expect(savedRevision).not.toHaveBeenCalled()
+    })
+
+    it('requires an explicit inspection to make a new formal capture while the original delivery remains unconfirmed', async () => {
       vi.mocked(localApi.pendingDocumentReceipts).mockResolvedValueOnce([{
         session_id: 'session', client_action_id: 'old-request', operation: 'ocr', status: 'unconfirmed', local_only: true, replay_allowed: false
       }])
-      const restored = await mount()
+      await mount()
       await advance(60_000)
       expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
       expect(localApi.acknowledgeDocumentReceipt).not.toHaveBeenCalled()
-      expect(restored.getByText(/上次页面操作还有未确认/)).toBeTruthy()
       const done = vi.fn()
       act(() => window.dispatchEvent(new CustomEvent('hsc-document-monitor-voice-action', { detail: { sessionId: 'session', action: 'inspect', resolve: done } })))
       await advance(2_000)
@@ -1487,6 +1751,28 @@ describe('continuous document monitor device lifecycle', () => {
       view.unmount(); vi.mocked(navigator.mediaDevices.getUserMedia).mockClear()
       await mount()
       expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled()
+    })
+
+    it('opens saved paper history on a paused camera without requesting camera access', async () => {
+      const capture = prepareWarmPreview()
+      vi.mocked(localApi.documentMonitorStatus).mockResolvedValue({
+        session_id: 'session', status: 'paused', latest_event: null, latest_revision: null
+      })
+      vi.mocked(localApi.documentMonitorPreviews).mockResolvedValue({ items: [{
+        preview_id: 'saved-page', created_at: '2026-11-23T10:00:00Z', question_count: 1,
+        text: '513÷43', phase: 'homework_capture'
+      }] })
+      let view!: ReturnType<typeof render>
+      await act(async () => {
+        view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />)
+      })
+      await advance(100)
+      expect(view.getByLabelText('本机待核对预览').textContent).toContain('513÷43')
+      expect(view.getByText(/已暂停拍摄，仍可查阅/)).toBeTruthy()
+      expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled()
+      expect(capture).not.toHaveBeenCalled()
+      act(() => window.dispatchEvent(new CustomEvent('hsc-privacy-pause')))
+      expect(view.queryByLabelText('本机待核对预览')).toBeNull()
     })
 
     it('keeps document resume failed when persistence or frames are unavailable', async () => {

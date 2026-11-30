@@ -80,8 +80,16 @@ def read_for_turn(database, page_source_store, session_id, turn_id):
         details = json.loads(c.execute('SELECT details_json FROM capture_artifact WHERE artifact_id=?',
                                       (reference['binding']['artifact_id'],)).fetchone()[0])
         fallback = details.get('cloud_vision_fallback') or {}
-        blocked = (fallback.get('state') if fallback.get('status') is None else fallback.get('status')) == 'blocked'
+        from .observed_question_regions import cloud_blocks_selected_review, select_for_review
+        selection,selected=select_for_review(c,row['child_id'],result['revision_id'],result['artifact_id'],row['transcript'])
+        blocked=cloud_blocks_selected_review(c,fallback,selected,row['child_id'],session_id)
         page_status = 'blocked' if blocked else 'text_available' if result['extracted_text'].strip() else 'empty'
+        result.pop('observed_questions',None)
+        result['observed_question_selection']=selection
+        if selected and not blocked:
+            result['selected_observed_question']=selected
+        if blocked and selection=='selected':
+            result['observed_question_selection']='unavailable'
         result.pop('intervention', None)
         return {**result, 'local_only': True, 'cloud_transmission_allowed': False,
                 'mastery_update_allowed': False, 'source_voice_input_id': capture['voice_input_id'], 'page_status': page_status}

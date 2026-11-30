@@ -589,7 +589,18 @@ def initialization_preflight(database,*,deadline=None):
             family={suffix:os.path.lexists(Path(str(path)+suffix))for suffix in('','-wal','-shm','-journal')}
             held={}
             for suffix in('','-wal','-journal'):
-                if family[suffix]:held[suffix]=stack.enter_context(HeldFile(path.parent,path.name+suffix,policy))
+                if not family[suffix]:continue
+                while True:
+                    try:
+                        held[suffix]=stack.enter_context(HeldFile(path.parent,path.name+suffix,policy))
+                        break
+                    except PermissionError as error:
+                        if os.name!='nt' or getattr(error,'winerror',None)!=32 or deadline is None or actor[1]is not None:
+                            raise
+                        with g.condition:
+                            remaining=deadline-time.monotonic();_need(remaining>0,'RESTORE_PUBLICATION_BUSY')
+                            g.condition.wait(min(remaining,0.01))
+                            _need(time.monotonic()<deadline,'RESTORE_PUBLICATION_BUSY')
             # SHM content may carry normal readonly-reader marks. Retain only its
             # original metadata identity with share RW/no DELETE on Windows.
             shm_identity=None

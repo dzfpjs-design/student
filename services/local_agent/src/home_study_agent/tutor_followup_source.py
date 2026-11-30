@@ -31,7 +31,11 @@ def snapshot(connection, *, session_id: str, child_id: str, turn_id: str, replay
                  and row['safety_status'] == 'passed' and row['hint_level'] == 6
                  and not row['ocr_confirmation_id']))
     require(not replaced_by_question(connection, session_id, child_id, row['created_at']))
+    from .teaching_notes import consulted_sources_current
     envelope = _decode(row['output_envelope_json'])
+    require(consulted_sources_current(connection, child_id, envelope))
+    from .proactive_course_http import saved_lesson_current
+    require(saved_lesson_current(connection, session_id, child_id, envelope))
     model = connection.execute('SELECT * FROM model_call WHERE call_id=?', (envelope.get('request_id'),)).fetchone()
     require(bool(model and model['status'] == 'completed' and model['child_id'] == child_id and model['session_id'] == session_id))
     manifest = _decode(model['context_manifest_json'])
@@ -70,4 +74,5 @@ def snapshot(connection, *, session_id: str, child_id: str, turn_id: str, replay
     return {'turn_id': turn_id, 'source_sha256': proof['source_sha256'], 'subject': row['subject'],
             'question': question, 'answer': answer, 'blackboard': board,
             'origin_question': origin_question, 'origin_blackboard': origin_board,
+            **({'review_course_lesson': envelope['review_course_lesson']} if 'review_course_lesson' in envelope else {}),
             'privacy_sha256': _hash(proof['privacy'])}

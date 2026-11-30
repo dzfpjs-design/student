@@ -118,12 +118,14 @@ const emptyHistory: PreviewHistory = { scope: null, items: [], loaded: false, un
 type CaptureStatus = 'idle' | 'reading' | 'interrupted' | 'unconfirmed'
 
 function previewWarmth(features: DocumentFrameFeatures, motion: number, allowClear = false): Warmth | null {
-  if (features.paperRatio < .10 || features.brightness < 28 || features.contrast < 7 || motion > maximumMotion) return null
+  if (features.paperRatio < .10 || features.brightness < 28
+    || (features.contrast < 7 && !features.dimPaperWithInk) || motion > maximumMotion) return null
   if (features.skinRatio < .10) return allowClear ? 'clear' : null
   if (features.skinRatio < .22) return 'warm'
   // Color alone cannot tell a stationary hand from a warm backdrop. Require
   // a stronger paper/contrast signal and more settled frames for a partial read.
-  return features.skinRatio < .65 && features.paperRatio >= .20 && features.contrast >= 16 ? 'high' : null
+  const visibleInk = features.contrast >= 16 || features.dimPaperWithInk === true
+  return features.skinRatio < .65 && features.paperRatio >= .20 && visibleInk ? 'high' : null
 }
 
 export function isWarmLocalPreviewCandidate(features: DocumentFrameFeatures, motion: number): boolean {
@@ -357,13 +359,21 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
       attempts.current = null
       pageTokenRef.current = pageToken
     }
+    const inspectionTurnId = inspection?.turnId
+    const inProgress = pending.current
+    if (inProgress?.attempt && !inProgress.controller.signal.aborted && !inProgress.inspectionTurnId && !inspectionTurnId
+        && inProgress.cameraKey === cameraKey) {
+      // Automatic history describes the frozen JPEG. Later writing or shadow
+      // only resets sampling for the next image. Source and privacy boundaries
+      // still invalidate the request, and a named inspection needs live pixels.
+      windowRef.current = null
+      return
+    }
     const warmth = previewWarmth(features, motion, Boolean(inspection) || allowClear)
     if (!warmth) {
       cancelFramePreview()
       return
     }
-    const inspectionTurnId = inspection?.turnId
-    const inProgress = pending.current
     if (inProgress && (inProgress.cameraKey !== cameraKey || inProgress.inspectionTurnId !== inspectionTurnId
         || inProgress.warmth !== warmth || coarseDistance(features.fingerprint, inProgress.frame.fingerprint) > maximumMotion
         || (inspection && previewContentChanged(inProgress.frame, features)))) cancelFramePreview()

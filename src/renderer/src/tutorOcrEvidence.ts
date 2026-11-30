@@ -6,6 +6,7 @@ export const OCR_TUTOR_REVIEW_MAX_AGE_MS = 24 * 60 * 60 * 1000
 
 export type OcrTutorReview = {
   artifactId: string
+  observedQuestionId?: string
   text: string
   status: 'needs_confirmation' | 'confirmed' | 'uncertain' | 'unreadable'
   createdAt: string
@@ -140,6 +141,7 @@ export function parseOcrTutorReview(value: unknown, authoritativePendingRead = f
   if (!value || typeof value !== 'object') return null
   const candidate = value as Partial<OcrTutorReview>
   if (typeof candidate.artifactId !== 'string' || !candidate.artifactId || typeof candidate.text !== 'string' || candidate.text.length > 4000) return null
+  if (candidate.observedQuestionId !== undefined && (typeof candidate.observedQuestionId !== 'string' || !candidate.observedQuestionId.trim() || candidate.observedQuestionId.length > 120)) return null
   if (!['needs_confirmation', 'confirmed', 'uncertain', 'unreadable'].includes(candidate.status ?? '')) return null
   // A fresh server read validates the retained source; it is not a stale browser draft.
   if (!validTime(candidate.createdAt) || (!authoritativePendingRead && Date.now() - Date.parse(candidate.createdAt) > OCR_TUTOR_REVIEW_MAX_AGE_MS) || Date.parse(candidate.createdAt) - Date.now() > 5 * 60 * 1000) return null
@@ -161,10 +163,11 @@ export function ocrTutorReviewMessage(review: OcrTutorReview): string {
 
 export async function confirmOcrTutorEvidence(sessionId: string, review: OcrTutorReview, confirmedText: string): Promise<OcrTutorReview> {
   const normalized = confirmedText.replace(/\s+/g, ' ').trim()
-  const confirmationKind = review.status === 'uncertain' || normalized !== review.text.replace(/\s+/g, ' ').trim()
+  const confirmationKind = (review.status === 'uncertain' && !review.observedQuestionId) || normalized !== review.text.replace(/\s+/g, ' ').trim()
     ? 'manual_correction' : 'ocr_verified'
   const response = await requireSuccess(await localRequest(`/v1/sessions/${sessionId}/tutor-ocr-confirmations`, {
-    artifact_id: review.artifactId, confirmed_text: normalized, confirmation_kind: confirmationKind, client_action_id: crypto.randomUUID()
+    artifact_id: review.artifactId, confirmed_text: normalized, confirmation_kind: confirmationKind,
+    ...(review.observedQuestionId ? { observed_question_id: review.observedQuestionId } : {}), client_action_id: crypto.randomUUID()
   }))
   const confirmation = await response.json() as OcrTutorConfirmation
   return {

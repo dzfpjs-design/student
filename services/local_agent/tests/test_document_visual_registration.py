@@ -157,7 +157,7 @@ def test_validated_activity_renews_idle_time_beyond_five_minutes_without_replaci
         now[0] = second
         assert cache.get(scope, 'anchor', frame['frame_sha256']) is features
         assert cache.touch(scope, 'anchor', frame['frame_sha256'])
-        assert cache._items[scope][2] is features
+        assert cache.get(scope, 'anchor', frame['frame_sha256']) is features
         assert features.descriptors.tobytes() == descriptor_bytes
     now[0] = 1259
     assert not cache.touch(scope, 'unknown-anchor', frame['frame_sha256'])

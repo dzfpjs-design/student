@@ -1,6 +1,27 @@
 import { describe, expect, it } from 'vitest'
 import { DocumentFrameMonitor, documentFrameDiagnosticBands, extractDocumentFrameFeatures, type DocumentFrameFeatures } from './documentFrameMonitor'
 
+it.each(['print', 'blank', 'shadow-edge', 'black', 'noisy'] as const)('handles a dim %s frame before scheduling OCR', kind => {
+  const width = 320, height = 240, data = new Uint8ClampedArray(width * height * 4)
+  let noise = 1
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const shade = kind === 'black' ? 4 : kind === 'shadow-edge' || kind === 'print' ? (x < 155 ? 52 : 101) : 72
+    const ink = kind === 'print' && x % 13 < 3 && y % 34 < 9 && x > 20 && x < 300
+    const index = 4 * (y * width + x)
+    noise = (Math.imul(noise, 1664525) + 1013904223) >>> 0
+    const level = ink ? 17 : shade + (kind === 'noisy' ? (noise >>> 16) % 25 - 12 : 0)
+    data[index] = data[index + 1] = data[index + 2] = level
+    data[index + 3] = 255
+  }
+  const monitor = new DocumentFrameMonitor({ stableSamples: 2 })
+  const page = extractDocumentFrameFeatures({ width, height, data })
+  monitor.observeFreshFrame(page, 0, 8)
+  const result = monitor.observeFreshFrame(page, 500, 9)
+  expect(page.dimPaperWithInk).toBe(kind === 'print')
+  expect(result?.captureRecommended).toBe(kind === 'print')
+  expect(result?.state).toBe(kind === 'print' ? 'stable' : 'no_page')
+})
+
 function frame(overrides: Partial<DocumentFrameFeatures> = {}): DocumentFrameFeatures {
   return {
     brightness: 180,

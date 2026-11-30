@@ -1,0 +1,284 @@
+"""Parent-reported assistance and local, independently reviewable question cards."""
+import json
+from uuid import uuid4
+
+from .mistake_learning_intake import _digest, _now, insert_intake_card
+
+
+class AssistedPageError(ValueError):
+    pass
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def _anchor(row):
+    draft = json.loads(row['page_draft_json'] or '{}')
+    anchor = draft.get('anchor_preview_id')
+    if anchor == row['preview_id']:
+        return anchor
+    proof = draft.get('registration') or {}
+    if anchor and draft.get('reason') in ('merged', 'duplicate_frame') and proof.get('status') == 'verified' and proof.get('source_frame_sha256') == row['frame_sha256']:
+        return anchor
+    return row['preview_id']
+
+
+def _scope(row):
+    return (row['session_id'], row['child_id'], row['phase'], row['lease_id'],
+            row['monitor_generation'], row['page_token'], _anchor(row))
+
+
+def _child(c, child):
+    if not c.execute("SELECT 1 FROM child_profile WHERE child_id=? AND status='active'", (child,)).fetchone():
+        raise AssistedPageError('ASSISTED_PAGE_NOT_FOUND')
+
+
+class ParentAssistedPages:
+    def __init__(self, database):
+        self.database = database
+        with database.connect() as c:
+            c.executescript("""
+            CREATE TABLE IF NOT EXISTS parent_assisted_page(
+              page_id TEXT PRIMARY KEY, child_id TEXT NOT NULL REFERENCES child_profile ON DELETE CASCADE,
+              session_id TEXT NOT NULL REFERENCES daily_session ON DELETE CASCADE, source_key TEXT NOT NULL,
+              subject TEXT NOT NULL, helper TEXT NOT NULL, preview_ids TEXT NOT NULL, artifact_id TEXT,
+              expected_count INTEGER, expected_numbers TEXT NOT NULL, pending TEXT NOT NULL, complete INTEGER NOT NULL,
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL, parent_confirms_same_page INTEGER NOT NULL DEFAULT 0, source_roots TEXT NOT NULL,
+              UNIQUE(child_id,session_id,source_key));
+            CREATE TABLE IF NOT EXISTS parent_assisted_page_question(
+              page_id TEXT NOT NULL REFERENCES parent_assisted_page ON DELETE CASCADE, slot TEXT NOT NULL,
+              child_id TEXT NOT NULL REFERENCES child_profile ON DELETE CASCADE, number INTEGER, section TEXT NOT NULL,
+              mistake_id TEXT NOT NULL REFERENCES mistake_learning_card ON DELETE CASCADE, provenance TEXT NOT NULL,
+              PRIMARY KEY(page_id,slot));
+            CREATE TABLE IF NOT EXISTS parent_assisted_page_action(
+              action_id TEXT PRIMARY KEY, child_id TEXT NOT NULL REFERENCES child_profile ON DELETE CASCADE,
+              page_id TEXT NOT NULL REFERENCES parent_assisted_page ON DELETE CASCADE, request_hash TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS parent_assisted_page_reading(
+              page_id TEXT PRIMARY KEY REFERENCES parent_assisted_page ON DELETE CASCADE,
+              child_id TEXT NOT NULL REFERENCES child_profile ON DELETE CASCADE,
+              partial_questions TEXT NOT NULL, written_response_candidates TEXT NOT NULL);
+            """)
+
+    def previews(self, child, session, offset):
+        with self.database.connect() as c:
+            _child(c, child)
+            if not session:
+                rows = c.execute("""SELECT s.session_id,s.started_at,s.status FROM daily_session s
+                    WHERE s.child_id=? AND EXISTS (SELECT 1 FROM document_ocr_preview p WHERE p.session_id=s.session_id AND p.child_id=s.child_id)
+                    ORDER BY s.started_at DESC,s.session_id LIMIT 41 OFFSET ?""", (child, offset)).fetchall()
+                return {'sessions': [dict(r) for r in rows[:40]], 'has_more': len(rows) > 40}
+            rows = c.execute("""SELECT * FROM document_ocr_preview WHERE child_id=? AND session_id=?
+                ORDER BY created_at DESC,rowid DESC LIMIT 21 OFFSET ?""", (child, session, offset)).fetchall()
+            return {'items': [{**{k: r[k] for k in ('preview_id', 'created_at', 'text', 'question_count')}, 'anchor_id': _anchor(r)}
+                              for r in rows[:20]], 'has_more': len(rows) > 20}
+
+    @staticmethod
+    def _sources(c, child, session, preview_ids, artifact, confirmed):
+        sources, scopes, shas = [], set(), set()
+        for pid in preview_ids:
+            row = c.execute("""SELECT p.*,j.result_json FROM document_ocr_preview p LEFT JOIN ocr_job j
+                ON j.request_id='document-preview:'||p.client_action_id AND j.child_id=p.child_id
+                AND j.session_id=p.session_id AND j.image_hash=p.frame_sha256 AND j.monitor_generation=p.monitor_generation
+                AND j.status='completed' WHERE p.child_id=? AND p.session_id=? AND p.preview_id=?""",
+                            (child, session, pid)).fetchone()
+            if not row:
+                raise AssistedPageError('ASSISTED_PAGE_SOURCE_NOT_FOUND')
+            scopes.add(_scope(row))
+            shas.add(row['frame_sha256'])
+            sources.append({'source_id': pid, 'source_kind': 'preview', 'frame_sha256': row['frame_sha256'],
+                            'result': json.loads(row['result_json'] or '{}')})
+        if len(scopes) > 1:
+            capture_scopes = {scope[:-1] for scope in scopes}
+            if not confirmed or len(capture_scopes) != 1 or not next(iter(capture_scopes))[-1]:
+                raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
+        if artifact:
+            row = c.execute("""SELECT details_json FROM capture_artifact WHERE child_id=? AND session_id=?
+                             AND artifact_id=? AND artifact_type='document_ocr' AND status='completed'""",
+                            (child, session, artifact)).fetchone()
+            if not row:
+                raise AssistedPageError('ASSISTED_PAGE_SOURCE_NOT_FOUND')
+            details = json.loads(row[0])
+            pipe = details.get('local_pipeline') or {}
+            sha = pipe.get('image_sha256')
+            if details.get('monitor_capture_kind') == 'multiframe_candidate' or (shas and sha not in shas):
+                raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
+            # The artifact summary omits individual OCR lines. Accept those
+            # only from the completed job bound to this exact artifact and image.
+            job = c.execute("""SELECT result_json FROM ocr_job WHERE artifact_id=? AND child_id=? AND session_id=?
+                            AND image_hash=? AND status='completed' AND result_json IS NOT NULL LIMIT 1""",
+                            (artifact, child, session, sha)).fetchone()
+            sources.append({'source_id': artifact, 'artifact_id': artifact,
+                           'source_kind': 'artifact', 'frame_sha256': sha, 'result': json.loads(job[0]) if job else pipe})
+        if not sources:
+            raise AssistedPageError('ASSISTED_PAGE_SOURCE_REQUIRED')
+        keys = {_digest(scope) for scope in scopes}
+        if not keys:
+            key = _digest(['artifact', artifact])
+        elif len(keys) == 1:
+            key = next(iter(keys))
+        else:
+            key = _digest(sorted(keys))
+        return key, keys, sources
+
+    @staticmethod
+    def _view(c, child, page_id, *, include_readings=True):
+        row = c.execute('SELECT * FROM parent_assisted_page WHERE child_id=? AND page_id=?',
+                        (child, page_id)).fetchone()
+        if not row:
+            raise AssistedPageError('ASSISTED_PAGE_NOT_FOUND')
+        ids = json.loads(row['preview_ids'])
+        sources = [dict(r) for r in c.execute("""SELECT preview_id AS source_id,created_at FROM document_ocr_preview
+            WHERE child_id=? AND session_id=? AND preview_id IN (SELECT value FROM json_each(?)) ORDER BY created_at,preview_id""",
+                                              (child, row['session_id'], row['preview_ids']))]
+        if row['artifact_id']:
+            sources.extend(dict(r) for r in c.execute("""SELECT artifact_id AS source_id,created_at FROM capture_artifact
+                WHERE child_id=? AND session_id=? AND artifact_id=?""", (child, row['session_id'], row['artifact_id'])))
+        questions = []
+        for q in c.execute("""SELECT q.*,m.prompt_summary FROM parent_assisted_page_question q JOIN mistake_learning_card m
+            ON m.mistake_id=q.mistake_id AND m.child_id=q.child_id AND m.status='active' WHERE q.child_id=? AND q.page_id=?
+            ORDER BY q.section,q.number IS NULL,q.number,q.rowid""", (child, page_id)):
+            questions.append({'mistake_id': q['mistake_id'], 'number': q['number'], 'section': q['section'],
+                              'question_text': q['prompt_summary'], **json.loads(q['provenance'])})
+        readings = {}
+        if include_readings:
+            saved = c.execute('SELECT partial_questions,written_response_candidates FROM parent_assisted_page_reading WHERE page_id=? AND child_id=?',
+                              (page_id, child)).fetchone()
+            if saved:
+                readings = {key: json.loads(saved[key]) for key in saved.keys()}
+        return {**readings, **{k: row[k] for k in ('page_id', 'child_id', 'session_id', 'subject', 'helper', 'artifact_id', 'created_at', 'updated_at', 'expected_count')},
+                'observation': 'completed_with_parent_explanation', 'needs_independent_retest': True,
+                'parent_confirms_same_page': bool(row['parent_confirms_same_page']),
+                'expected_question_numbers': json.loads(row['expected_numbers']), 'preview_ids': ids, 'sources': sources,
+                'recognized_count': len(questions), 'complete': bool(row['complete']), 'pending': json.loads(row['pending']), 'questions': questions}
+
+    def read(self, child, page_id=None):
+        with self.database.connect() as c:
+            c.execute('BEGIN')
+            _child(c, child)
+            if page_id:
+                return self._view(c, child, page_id)
+            rows = c.execute(
+                'SELECT page_id FROM parent_assisted_page WHERE child_id=? ORDER BY updated_at DESC,page_id LIMIT 50', (child,))
+            return {'items': [self._view(c, child, r[0], include_readings=False) for r in rows]}
+
+    @staticmethod
+    def _record_questions(c, child, session, page_id, subject, now, inventory, pending):
+        # A later frame can disprove a previously accepted reading. Keep its
+        # provenance and old work, but withhold the card from independent review.
+        for disputed in pending:
+            if disputed.get('reason') == 'conflicting_readings':
+                c.execute("""UPDATE mistake_learning_card SET status='deleted' WHERE child_id=? AND mistake_id IN
+                    (SELECT mistake_id FROM parent_assisted_page_question WHERE page_id=? AND section=? AND number IS ?)""",
+                          (child, page_id, disputed.get('section') or '', disputed.get('number')))
+        for question in inventory['questions']:
+            text = question['question_text']
+            section = question.get('section') or ''
+            number = question.get('number')
+            slot = _digest([section, number] if number is not None else [section, ' '.join(text.split())])
+            provenance = {k: question[k] for k in (
+                'source_ids', 'region_source_id', 'region', 'worksheet_ref') if question.get(k) is not None}
+            current = c.execute("""SELECT m.prompt_summary,q.slot,q.mistake_id FROM parent_assisted_page_question q
+                JOIN mistake_learning_card m USING(mistake_id) WHERE q.page_id=? AND q.child_id=? AND
+                (q.slot=? OR (q.section=? AND q.number=?))""", (page_id, child, slot, section, number)).fetchone()
+            if not current and number is not None:
+                current = c.execute("""SELECT m.prompt_summary,q.slot,q.mistake_id FROM parent_assisted_page_question q
+                    JOIN mistake_learning_card m USING(mistake_id) WHERE q.page_id=? AND q.child_id=?
+                    AND q.section=? AND q.number IS NULL AND m.prompt_summary=?""", (page_id, child, section, text)).fetchone()
+            if current:
+                if ' '.join(current[0].split()) != ' '.join(text.split()):
+                    pending.append({'number': number, 'section': section, 'reason': 'conflicting_question'})
+                    c.execute('UPDATE parent_assisted_page SET pending=?,complete=0 WHERE page_id=?',
+                              (_json(pending), page_id))
+                    c.execute("UPDATE mistake_learning_card SET status='deleted' WHERE mistake_id=?",
+                              (current['mistake_id'],))
+                else:
+                    c.execute('UPDATE parent_assisted_page_question SET number=COALESCE(?,number),provenance=? WHERE page_id=? AND slot=?',
+                              (number, _json(provenance), page_id, current['slot']))
+                    c.execute("UPDATE mistake_learning_card SET status='active' WHERE mistake_id=?",
+                              (current['mistake_id'],))
+                continue
+            ref = 'parent-assisted-page:'+page_id+':'+slot
+            mid = insert_intake_card(c, child_id=child, session_id=session, subject=subject, question=text, answer='',
+                                     source_type='parent_assisted_page', source_ref=ref, fingerprint=_digest([ref]), now=now)
+            c.execute('INSERT INTO parent_assisted_page_question VALUES(?,?,?,?,?,?,?)',
+                      (page_id, slot, child, number, section, mid, _json(provenance)))
+
+    def save(self, child, req, guard):
+        from .document_page_question_inventory import inventory_page_questions
+        session = req['session_id']
+        ids = sorted(set(req['preview_ids']))
+        numbers = sorted(set(req['expected_question_numbers']))
+        count = req['expected_count']
+        action = req['client_action_id']
+        signature = _digest({**req, 'preview_ids': ids, 'expected_question_numbers': numbers})
+        if count is not None and len(numbers) > count:
+            raise AssistedPageError('ASSISTED_PAGE_RANGE_INVALID')
+        with self.database.external_effect_guard(), self.database.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            guard()
+            _child(c, child)
+            replay = c.execute('SELECT * FROM parent_assisted_page_action WHERE action_id=?', (action,)).fetchone()
+            if replay:
+                if replay['request_hash'] != signature or replay['child_id'] != child:
+                    raise AssistedPageError('ASSISTED_PAGE_ACTION_CONFLICT')
+                return self._view(c, child, replay['page_id'])
+            artifact = req.get('artifact_id')
+            confirmed = req['parent_confirms_same_page']
+            key, roots, sources = self._sources(c, child, session, ids, artifact, confirmed)
+            matches = c.execute("""SELECT * FROM parent_assisted_page p WHERE child_id=? AND session_id=? AND (
+                source_key=? OR EXISTS (SELECT 1 FROM json_each(p.source_roots) WHERE value IN (SELECT value FROM json_each(?)))
+                OR artifact_id=? OR EXISTS
+                (SELECT 1 FROM json_each(p.preview_ids) WHERE value IN (SELECT value FROM json_each(?)))) LIMIT 2""",
+                                (child, session, key, _json(sorted(roots)), artifact, _json(ids))).fetchall()
+            if len(matches) > 1:
+                raise AssistedPageError('ASSISTED_PAGE_EXISTING_PAGES_CONFLICT')
+            existing = matches[0] if matches else None
+            now = _now()
+            subject = req['subject'].strip()
+            helper = req['helper']
+            if existing:
+                if existing['subject'] and subject and subject != existing['subject'] or helper != existing['helper']:
+                    raise AssistedPageError('ASSISTED_PAGE_CONTEXT_CONFLICT')
+                page_id = existing['page_id']
+                subject = subject or existing['subject']
+                count = count if count is not None else existing['expected_count']
+                numbers = sorted(set(numbers+json.loads(existing['expected_numbers'])))
+                if count is not None and len(numbers) > count:
+                    raise AssistedPageError('ASSISTED_PAGE_RANGE_INVALID')
+                old_ids = json.loads(existing['preview_ids'])
+                old_confirmed = bool(existing['parent_confirms_same_page'])
+                if old_confirmed and not confirmed:
+                    if roots-set(json.loads(existing['source_roots'])):
+                        raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
+                confirmed = confirmed or old_confirmed
+                ids = sorted(set(ids+old_ids))
+                if len(ids) > 32 or artifact and existing['artifact_id'] and existing['artifact_id'] != artifact:
+                    raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
+                artifact = artifact or existing['artifact_id']
+                key, roots, sources = self._sources(c, child, session, ids, artifact, confirmed)
+            else:
+                page_id = str(uuid4())
+            inventory = inventory_page_questions(sources, expected_count=count, expected_question_numbers=numbers,
+                                                 parent_confirmed_physical_page=confirmed is True)
+            pending = [{k: p[k] for k in ('number', 'section', 'reason') if k in p} for p in inventory['pending']]
+            if not count and not numbers and not pending:
+                pending.append({'reason': 'question_total_unconfirmed'})
+            complete = bool(inventory['complete'] and (count or numbers) and not pending)
+            c.execute("""INSERT INTO parent_assisted_page VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(page_id) DO UPDATE SET source_key=excluded.source_key,subject=excluded.subject,
+                    preview_ids=excluded.preview_ids,artifact_id=excluded.artifact_id,expected_count=excluded.expected_count,
+                    expected_numbers=excluded.expected_numbers,pending=excluded.pending,complete=excluded.complete,updated_at=excluded.updated_at,
+                    parent_confirms_same_page=excluded.parent_confirms_same_page,source_roots=excluded.source_roots""",
+                      (page_id, child, session, key, subject, helper, _json(ids), artifact, count, _json(numbers), _json(pending), int(complete), now, now, int(confirmed), _json(sorted(roots))))
+            self._record_questions(c, child, session, page_id, subject, now, inventory, pending)
+            c.execute("""INSERT INTO parent_assisted_page_reading(page_id,child_id,partial_questions,written_response_candidates)
+                VALUES(?,?,?,?) ON CONFLICT(page_id) DO UPDATE SET partial_questions=excluded.partial_questions,
+                written_response_candidates=excluded.written_response_candidates""",
+                (page_id, child, _json(inventory.get('partial_questions', [])), _json(inventory.get('written_response_candidates', []))))
+            c.execute('INSERT INTO parent_assisted_page_action VALUES(?,?,?,?)',
+                      (action, child, page_id, signature))
+            guard()
+            result = self._view(c, child, page_id)
+            c.commit()
+            return result

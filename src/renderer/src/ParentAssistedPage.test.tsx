@@ -1,0 +1,99 @@
+import { webcrypto } from 'node:crypto'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ParentAssistedPage } from './ParentAssistedPage'
+
+const child = { child_id: 'grade-four', nickname: '果果', grade: '四年级', curriculum_region: '南京', status: 'active' }
+const now = '2026-11-30T11:00:07Z'
+const frame = (id: string, text: string, anchor = 'paper') => ({ preview_id: id, anchor_id: anchor, created_at: now, text, question_count: 1 })
+const receipt = {
+  page_id: 'sheet-1', session_id: 'session-1', child_id: child.child_id, subject: '数学', helper: 'mother',
+  observation: 'completed_with_parent_explanation', needs_independent_retest: true, expected_count: 3, recognized_count: 1,
+  complete: false, created_at: now, questions: [{ mistake_id: 'mistake-1', number: 12, section: '应用题', question_text: '服务端核对后的完整题干' }],
+  pending: [{ reason: 'expected_question_unresolved', number: 13 }],
+  partial_questions: [{ partial_id: 'f1', observed_text: '还要走多少米？', missing: ['missing_givens'] }],
+  written_response_candidates: [
+    { text: '24+18=42', binding: 'page_only', basis: 'response_layout' },
+    { text: '56÷8=7', number: 12, binding: 'question', basis: 'response_layout',
+      binding_basis: 'same_frame_print_and_work_region', authorship: 'unverified' }
+  ]
+}
+beforeEach(() => vi.stubGlobal('crypto', webcrypto))
+afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
+
+it('confirms the paper, selects complementary frames, retries the same action and reads questions back from the parent endpoint', async () => {
+  const attempts: Record<string, unknown>[] = []
+  let persisted = false
+  const seen: string[] = []
+  async function request<T>(path: string, options?: RequestInit): Promise<T> {
+    seen.push(path)
+    if (!path.startsWith('/v1/parent/children/grade-four/')) throw Error('wrong child')
+    if (path.endsWith('/assisted-page-previews')) return { sessions: [{ session_id: 'session-1', started_at: now, status: 'completed' }] } as T
+    if (path.includes('&offset=0')) return { items: [frame('a', '左半页题目'), frame('other', '另一组题目', 'other')], has_more: true } as T
+    if (path.includes('&offset=2')) return { items: [frame('b', '右半页题目', 'independent-anchor')], has_more: false } as T
+    if (options?.method === 'POST') {
+      attempts.push(JSON.parse(options.body as string))
+      persisted = true
+      if (attempts.length === 1) throw Error('reply lost after commit')
+      return { ...receipt, questions: [] } as T
+    }
+    if (path.endsWith('/sheet-1')) return receipt as T
+    return { items: persisted ? [receipt] : [] } as T
+  }
+  const view = render(<ParentAssistedPage child={child} request={request}/>)
+  expect(seen).toHaveLength(0)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('checkbox', { name: /左半页题目/ }))
+  expect(screen.getByRole('checkbox', { name: /另一组题目/ })).toHaveAccessibleName(/请与已选记录核对是否同一面/)
+  click('较早记录')
+  fireEvent.click(await screen.findByRole('checkbox', { name: /右半页题目/ }))
+  fireEvent.change(screen.getByLabelText('学科'), { target: { value: '数学' } })
+  fireEvent.change(screen.getByLabelText('讲解人'), { target: { value: 'mother' } })
+  fireEvent.change(screen.getByLabelText(/原卷本页共几道题/), { target: { value: '3' } })
+  fireEvent.change(screen.getByLabelText(/原卷题号/), { target: { value: '14、13、12' } })
+  expect(screen.getByRole('button', { name: /录入错题本并安排复测/ })).toBeDisabled()
+  fireEvent.click(screen.getByRole('checkbox', { name: /孩子在妈妈讲解后完成/ }))
+  expect(screen.getByRole('button', { name: /录入错题本并安排复测/ })).toBeDisabled()
+  fireEvent.click(screen.getByRole('checkbox', { name: /确认来自同一张纸/ }))
+  click('录入错题本并安排复测')
+  await screen.findByText(/暂时无法确认保存结果/)
+  click('录入错题本并安排复测')
+  const shown = await screen.findByRole('article', { name: '错题本入本结果' })
+  expect(within(shown).getByText(/服务端核对后的完整题干/)).toBeInTheDocument()
+  expect(within(shown).getByText('妈妈讲解后完成 · 待独立复测')).toBeInTheDocument()
+  expect(within(shown).getByText(/第 13 题/)).toBeInTheDocument()
+  expect(within(shown).getByRole('region', { name: '读到的题干片段' })).toHaveTextContent('还要走多少米？缺已知条件')
+  expect(within(shown).getByRole('region', { name: '纸面作答待核对' })).toHaveTextContent('24+18=42所属题目待核对')
+  expect(within(shown).getByRole('region', { name: '纸面作答待核对' })).toHaveTextContent('56÷8=7第 12 题下方的算式 · 书写者待核对')
+  expect(attempts).toHaveLength(2)
+  expect(attempts[0]).toEqual(attempts[1])
+  expect(attempts[0]).toEqual({ session_id: 'session-1', preview_ids: ['a', 'b'], expected_count: 3, expected_question_numbers: [12, 13, 14],
+    subject: '数学', helper: 'mother', whole_page_assisted: true, parent_confirms_same_page: true, client_action_id: expect.stringMatching(/^[a-f0-9-]{36}$/) })
+  view.unmount()
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('button', { name: /已入 1 道/ }))
+  await screen.findByText(/服务端核对后的完整题干/)
+  expect(attempts).toHaveLength(2)
+})
+
+it('ignores delayed results after switching children and binds the empty view to the selected child', async () => {
+  let deliver!: (value: unknown) => void
+  const seen: string[] = []
+  function request<T>(path: string): Promise<T> {
+    seen.push(path)
+    if (path.includes('grade-four') && path.includes('?session_id=')) return new Promise(resolve => { deliver = value => resolve(value as T) })
+    if (path.endsWith('/assisted-page-previews')) return Promise.resolve({ sessions: path.includes('grade-four')
+      ? [{ session_id: 'session-1', started_at: now, status: 'active' }] : [] } as T)
+    return Promise.resolve({ items: [] } as T)
+  }
+  const view = render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  await waitFor(() => expect(deliver).toBeTypeOf('function'))
+  view.rerender(<ParentAssistedPage child={{ ...child, child_id: 'sibling' }} request={request}/>)
+  await screen.findByText('还没有可录入的纸面作业。')
+  await act(async () => deliver({ items: [frame('private', '上一名孩子的题干')], has_more: false }))
+  expect(screen.queryByText('上一名孩子的题干')).not.toBeInTheDocument()
+  expect(seen.some(path => path.includes('/sibling/'))).toBe(true)
+})

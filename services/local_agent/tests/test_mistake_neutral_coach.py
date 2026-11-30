@@ -55,7 +55,9 @@ def flow(tmp_path,normal_provider_owner,monkeypatch):
             value={'phase':'question','text':controls['coach_text']}
         return httpx.Response(200,request=req,json={'choices':[{'finish_reason':'stop','message':{'content':json.dumps(value,ensure_ascii=False)}}],
             'usage':{'prompt_tokens':20,'completion_tokens':30}})
-    gateway=ObservedGateway(Settings(data_dir=tmp_path,database_path=db.path,model_api_key='public-synthetic'),transport=httpx.MockTransport(transport))
+    gateway=ObservedGateway(Settings(data_dir=tmp_path,database_path=db.path,model_api_key='public-synthetic',
+        tutor_explanation_api_key='synthetic-tutor-only', tutor_explanation_base_url='https://tutor.invalid/v1'),
+        transport=httpx.MockTransport(transport))
     service=MistakeLearningService(db,gateway);intake=MistakeLearningIntake(db)
     mid=intake.create(child_id=CHILD,session_id=sid,question='计算3/4+1/2，我原来写4/6。',submitted_answer='4/6',subject='数学',client_action_id='public-neutral-case')['mistake_id']
     yield db,service,mid,sid,privacy,requests,identities,controls
@@ -142,7 +144,8 @@ def test_one_shared_deadline_and_uncertain_only_clarification_contract(flow,monk
     monkeypatch.setattr(module.asyncio,'wait_for',bounded)
     result=call(flow,'uncertain-two-phase','条件还没说清楚')
     assert result['action_status']=='completed'
-    assert len(timeouts)==2 and 0<timeouts[1]<timeouts[0]<=65
+    # The dedicated Tutor route shares one 115-second budget across both calls.
+    assert len(timeouts)==2 and 0<timeouts[1]<timeouts[0]<=115
     body=json.loads(requests[-1]['messages'][1]['content'])
     assert body['model_check']['claim_status']=='uncertain'
     assert 'uncertain时只问一个缺失条件' in requests[-1]['messages'][0]['content']

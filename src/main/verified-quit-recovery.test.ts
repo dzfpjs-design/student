@@ -18,7 +18,7 @@ function link(w:any,kind='retry'){return decodeURIComponent(w.url).match(new Reg
 function navigate(w:any,url:string|undefined){if(typeof url!=='string')throw new Error('PUBLIC_RECOVERY_ACTION_MISSING');const e={preventDefault:vi.fn()};w.webContents.emit('will-navigate',e,url);expect(e.preventDefault).toHaveBeenCalledOnce()}
 beforeEach(()=>{windows.length=0})
 
-it('the recovery surface exposes no service bridge and rejects remote, stale and wrong-window actions',()=>{
+it('the recovery surface exposes no service bridge and rejects remote, stale and wrong-window actions',async()=>{
  let canExit=false;const retry=vi.fn(),ack=vi.fn(()=>true)
  const recovery=createVerifiedQuitRecovery({canExit:()=>canExit,retry,loadFailed:vi.fn()})
  recovery.show('backend_pending');const first=windows[0],old=link(first)
@@ -32,7 +32,8 @@ it('the recovery surface exposes no service bridge and rejects remote, stale and
  navigate(first,bad);expect(retry).toHaveBeenCalledOnce()
  first.destroyed=true;first.emit('closed');recovery.focusIfActive();expect(windows).toHaveLength(2)
  navigate(first,bad);expect(retry).toHaveBeenCalledOnce()
- const e={preventDefault:vi.fn()};windows[1].emit('close',e);expect(e.preventDefault).toHaveBeenCalledOnce();expect(retry).toHaveBeenCalledTimes(2)
+ const e={preventDefault:vi.fn()};windows[1].emit('close',e);expect(e.preventDefault).toHaveBeenCalledOnce()
+ await turns();expect(retry).toHaveBeenCalledTimes(2)
  canExit=true;const final={preventDefault:vi.fn()};windows[1].emit('close',final);expect(final.preventDefault).not.toHaveBeenCalled()
 })
 
@@ -49,7 +50,7 @@ function originalMainFixture(mode:'pending'|'abnormal',failFlush:'once'|'always'
   const will={prevented:false,preventDefault(){this.prevented=true}};app.emit('will-quit',will);if(!will.prevented){finished++;order.push('exit')}
  }
  const localService={
-  async stop(){stopCalls++;order.push('stop');if(mode==='abnormal'||!closed)throw Object.assign(Error('public shutdown blocked'),{code:mode==='abnormal'?'LOCAL_SERVICE_SHUTDOWN_ABNORMAL':'LOCAL_SERVICE_SHUTDOWN_PENDING'})},
+  async stop(options:{applicationQuit?:boolean}={}){expect(options.applicationQuit).toBe(true);stopCalls++;order.push('stop');if(mode==='abnormal'||!closed)throw Object.assign(Error('public shutdown blocked'),{code:mode==='abnormal'?'LOCAL_SERVICE_SHUTDOWN_ABNORMAL':'LOCAL_SERVICE_SHUTDOWN_PENDING'})},
   captureAbnormalShutdownAcknowledgement(){return mode==='abnormal'?()=>valid:null},
   observeShutdownClosure(callback:any){observed=callback;return()=>{observed=null}},
  }
@@ -99,6 +100,21 @@ it('abnormal acknowledgement is explicit, rechecks original ownership and never 
  expect(f.records.filter(x=>x.event==='app_quit_service_closed')).toHaveLength(0)
  expect(f.records.filter(x=>x.event==='app_quit_backend_abnormal_acknowledged')).toHaveLength(1)
  expect(f.order).toContain('codec')
+})
+
+it('closing the abnormal recovery window exits the real main flow once without retrying a closed backend',async()=>{
+ const f=originalMainFixture('abnormal');f.app.quit();await turns();await turns()
+ const warning=windows[0]
+ expect(link(warning,'retry')).toBeUndefined()
+ const first={preventDefault:vi.fn()},second={preventDefault:vi.fn()}
+ warning.emit('close',first);warning.emit('close',second)
+ expect(first.preventDefault).toHaveBeenCalledOnce()
+ expect(second.preventDefault).toHaveBeenCalledOnce()
+ expect(f.finished).toBe(0)
+ await vi.waitFor(()=>expect(f.finished).toBe(1))
+ expect(f.stopCalls).toBe(1)
+ expect(f.records.filter(row=>row.event==='app_quit_service_closed')).toHaveLength(0)
+ expect(f.records.filter(row=>row.event==='app_quit_backend_abnormal_acknowledged')).toHaveLength(1)
 })
 
 it('unexpected quit callback rejection preserves draining and the same usable retry entry',async()=>{

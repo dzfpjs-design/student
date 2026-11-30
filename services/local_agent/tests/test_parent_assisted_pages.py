@@ -1,0 +1,194 @@
+from fastapi.testclient import TestClient
+
+from home_study_agent.app import create_app
+from home_study_agent.config import Settings
+from home_study_agent.local_ocr.service import OCR_PIPELINE_VERSION
+from test_document_ocr_preview import image_request, start_homework
+from test_document_page_question_inventory import A, B, source
+
+CHILD = 'child-primary-4'
+BASE = f'/v1/parent/children/{CHILD}/mistake-learning'
+LOCAL = {'X-HSC-Session': 'synthetic-assistance-local'}
+
+
+def unlock(client, *, setup):
+    response = client.post('/v1/parent/'+('setup' if setup else 'unlock'), json={'pin': '2468'}, headers=LOCAL)
+    assert response.status_code == 200
+    return {'X-HSC-Parent': response.json()['parent_token'], **LOCAL}
+
+
+def create_reading(client, monkeypatch, route, generation, action, *, diagonal=False, items=(), page_token=None):
+    reading = source(action, items)['result']
+    monkeypatch.setattr(client.app.state.local_ocr, '_process', lambda *_a, **_k: {
+        **reading, 'engine': 'rapidocr-onnx', 'pipeline_version': OCR_PIPELINE_VERSION})
+    response = client.post(route+'/previews', json={**image_request(generation, signed=True, diagonal=diagonal),
+                                                    'client_action_id': action, 'page_token': page_token})
+    assert response.status_code == 200, response.text
+    return response.json()['preview_id']
+
+
+def test_assisted_paper_auth_cards_review_and_recovery(tmp_path, monkeypatch):
+    settings = Settings(data_dir=tmp_path, database_path=tmp_path/'app.db',
+                        maintenance_enabled=False, session_token=LOCAL['X-HSC-Session'])
+    with TestClient(create_app(settings), client=('127.0.0.1', 4151)) as client:
+        client.headers.update(LOCAL)
+        route, db, generation = start_homework(client)
+        sid = route.split('/')[3]
+        headers = unlock(client, setup=True)
+        p1 = create_reading(client, monkeypatch, route, generation, 'synthetic-page-left',
+                            items=[('question', '1. '+A, False), ('question', '2. '+B, False)])
+        p2 = create_reading(client, monkeypatch, route, generation, 'synthetic-other-original', diagonal=True)
+        path = BASE+'/assisted-pages'
+        data = {'session_id': sid, 'preview_ids': [p1], 'subject': '数学', 'expected_question_numbers': [1, 2, 3], 'expected_count': 3,
+                'helper': 'mother', 'whole_page_assisted': True, 'client_action_id': 'assisted-source-v1'}
+        assert client.post(path, json=data).status_code == 401
+        assert client.get(BASE+'/assisted-page-previews').status_code == 401
+        assert client.get(BASE+'/assisted-page-previews',
+                          headers=headers).json()['sessions'][0]['session_id'] == sid
+        assert {r['preview_id'] for r in client.get(
+            BASE+'/assisted-page-previews', params={'session_id': sid}, headers=headers).json()['items']} == {p1, p2}
+        assert client.post(path, json={**data, 'preview_ids': [p1, p2]}, headers=headers).status_code == 409
+        assert client.post(path, json={**data, 'session_id': 'wrong-session'}, headers=headers).status_code == 404
+        assert client.post(path.replace(CHILD, 'another-child'), json=data, headers=headers).status_code == 404
+        saved = client.post(path, json=data, headers=headers)
+        assert saved.status_code == 200, saved.text
+        result = saved.json()
+        assert result['helper'] == 'mother' and result['observation'] == 'completed_with_parent_explanation'
+        assert result['recognized_count'] == 2 and not result['complete']
+        assert any(row['reason'] == 'expected_question_unresolved' and row['number']
+                   == 3 for row in result['pending'])
+        assert all(r['source_ids'] == [p1] for r in result['questions'])
+        assert client.post(path, json=data, headers=headers).json() == result
+        assert client.post(path, json={**data, 'helper': 'father'}, headers=headers).status_code == 409
+        supplemented = client.post(
+            path, json={**data, 'client_action_id': 'another-parent-confirmation'}, headers=headers).json()
+        assert [q['mistake_id'] for q in supplemented['questions']] == [
+            q['mistake_id'] for q in result['questions']]
+        empty = client.post(path, json={**data, 'preview_ids': [p2], 'expected_question_numbers': [],
+                                        'expected_count': None, 'client_action_id': 'unreadable-entire-page'}, headers=headers).json()
+        assert empty['recognized_count'] == 0 and empty['pending'] and not empty['complete']
+        with db.connect() as c:
+            assert c.execute('SELECT COUNT(*) FROM mistake_learning_card').fetchone()[0] == 2
+            assert c.execute('SELECT COUNT(*) FROM mistake_learning_original_review').fetchone()[0] == 0
+            assert c.execute('SELECT COUNT(*) FROM mistake_case').fetchone()[0] == 0
+            for card in c.execute('SELECT * FROM mistake_learning_card'):
+                assert card['submitted_answer'] == '' and card['source_type'] == 'parent_assisted_page'
+                assert result['page_id'] in card['source_ref']
+    with TestClient(create_app(settings), client=('127.0.0.1', 4151)) as restarted:
+        headers = unlock(restarted, setup=False)
+        page = restarted.get(path+'/'+result['page_id'], headers=headers).json()
+        assert page == supplemented
+        items = restarted.get(f'/v1/children/{CHILD}/mistake-learning', headers=LOCAL).json()['items']
+        assert {item['mistake_id'] for item in items} == {q['mistake_id'] for q in page['questions']}
+        assert all(item['review_due'] and item['original_review']['status'] == 'not_started' for item in items)
+        assert all(item['source']['parent_assistance']['helper'] == 'mother' and
+                   item['source']['parent_assistance']['requested_review'] == 'independent_retest' for item in items)
+        from home_study_agent.mistake_learning_privacy import export_learning, purge_learning
+        with restarted.app.state.document_monitoring.database.connect() as c:
+            assert len(export_learning(c, CHILD)['parent_assisted_page']) == 2
+            purge_learning(c, CHILD)
+            c.commit()
+        assert restarted.get(path, headers=headers).json()['items'] == []
+
+
+def test_explicit_parent_same_page_groups_only_exact_continuous_source_and_amends_saved_page(tmp_path, monkeypatch):
+    from uuid import uuid4
+    settings = Settings(data_dir=tmp_path, database_path=tmp_path/'app.db',
+                        maintenance_enabled=False, session_token=LOCAL['X-HSC-Session'])
+    with TestClient(create_app(settings), client=('127.0.0.1', 4130)) as client:
+        client.headers.update(LOCAL)
+        route, db, generation = start_homework(client)
+        headers = unlock(client, setup=True)
+        token = str(uuid4())
+        p1 = create_reading(client, monkeypatch, route, generation, 'first-parent-verified-paper',
+                            items=[('question', '1. '+A, False)], page_token=token)
+        p2 = create_reading(client, monkeypatch, route, generation, 'second-parent-verified-paper', diagonal=True,
+                            items=[('question', '2. '+B, False)], page_token=token)
+        foreign = create_reading(client, monkeypatch, route, generation, 'parent-verified-new-source',
+                                 items=[('question', '1. '+A, False)], page_token=str(uuid4()))
+        path = BASE+'/assisted-pages'
+        data = {'session_id': route.split('/')[3], 'preview_ids': [p1], 'subject': '数学', 'expected_question_numbers': [1, 2],
+                'helper': 'mother', 'whole_page_assisted': True, 'client_action_id': 'parent-single-first'}
+        one = client.post(path, json=data, headers=headers).json()
+        assert one['recognized_count'] == 1
+        combined = {**data, 'preview_ids': [p1, p2], 'client_action_id': 'parent-group-agreement'}
+        assert client.post(path, json=combined, headers=headers).status_code == 409
+        combined['parent_confirms_same_page'] = True
+        assert client.post(
+            path, json={**combined, 'preview_ids': [p1, foreign]}, headers=headers).status_code == 409
+        response = client.post(path, json=combined, headers=headers)
+        assert response.status_code == 200, response.text
+        two = response.json()
+        assert two['complete'] and two['recognized_count'] == 2 and two['parent_confirms_same_page']
+        assert two['page_id'] == one['page_id']
+        assert [q['source_ids'] for q in two['questions']] == [[p1], [p2]]
+        assert {s['source_id'] for s in two['sources']} == {p1, p2}
+        assert two['questions'][0]['mistake_id'] == one['questions'][0]['mistake_id']
+        assert client.post(path, json=combined, headers=headers).json() == two
+
+
+def test_disputed_number_after_supplement_is_held_without_a_false_mastery_or_an_active_bad_card(tmp_path, monkeypatch):
+    from uuid import uuid4
+    settings = Settings(data_dir=tmp_path, database_path=tmp_path/'app.db',
+                        maintenance_enabled=False, session_token=LOCAL['X-HSC-Session'])
+    with TestClient(create_app(settings), client=('127.0.0.1', 4160)) as client:
+        client.headers.update(LOCAL)
+        route, db, generation = start_homework(client)
+        headers = unlock(client, setup=True)
+        token = str(uuid4())
+        first = create_reading(client, monkeypatch, route, generation, 'first-clear-question',
+                               items=[('question', '1. '+A, False)], page_token=token)
+        changed = create_reading(client, monkeypatch, route, generation, 'new-conflicting-reading', diagonal=True,
+                                 items=[('question', '1. '+A.replace('24', '28'), False)], page_token=token)
+        path = BASE+'/assisted-pages'
+        data = {'session_id': route.split('/')[3], 'preview_ids': [first], 'expected_count': 1, 'whole_page_assisted': True,
+                'helper': 'mother', 'client_action_id': 'assistance-before-conflict'}
+        page = client.post(path, json=data, headers=headers).json()
+        assert page['recognized_count'] == 1 and page['complete']
+        disputed = client.post(path, json={**data, 'client_action_id': 'assistance-with-conflict',
+                                           'preview_ids': [first, changed], 'parent_confirms_same_page': True}, headers=headers)
+        assert disputed.status_code == 200, disputed.text
+        assert not disputed.json()['complete'] and disputed.json()['questions'] == []
+        assert any(p['reason'] == 'conflicting_readings' for p in disputed.json()['pending'])
+        assert not client.get(f'/v1/children/{CHILD}/mistake-learning').json()['items']
+        with db.connect() as c:
+            assert c.execute('SELECT COUNT(*) FROM mistake_learning_original_review').fetchone()[0] == 0
+
+
+def test_formal_artifact_reads_its_own_completed_job_and_requires_same_image_for_preview_join(tmp_path, monkeypatch):
+    from test_visual_capture_producer import configure, capture
+    settings = Settings(data_dir=tmp_path, database_path=tmp_path/'app.db',
+                        maintenance_enabled=False, session_token=LOCAL['X-HSC-Session'])
+    with TestClient(create_app(settings), client=('127.0.0.1', 4170)) as client:
+        client.headers.update(LOCAL)
+        configure(client)
+        route, db, generation = start_homework(client)
+        headers = unlock(client, setup=True)
+        sid = route.split('/')[3]
+        original = client.app.state.local_ocr._process
+
+        def recognize(image, *args, **kwargs):
+            result = original(image, *args, **kwargs)
+            reading = source('printed', [('question', '1. '+A, False)])['result']
+            # The text and orientation in this synthesized receipt are known.
+            return {**result, 'quality': {**result['quality'], 'issues': [], 'messages': []},
+                    'lines': reading['lines'], 'question_blocks': reading['question_blocks']}
+        monkeypatch.setattr(client.app.state.local_ocr, '_process', recognize)
+        artifact, _ = capture(client, sid, key='assisted-formal-source')
+        path = BASE+'/assisted-pages'
+        data = {'session_id': sid, 'artifact_id': artifact['artifact_id'], 'expected_count': 1,
+                'helper': 'mother', 'whole_page_assisted': True, 'client_action_id': 'record-formal-page'}
+        saved = client.post(path, json=data, headers=headers)
+        assert saved.status_code == 200, saved.text
+        first = saved.json()
+        assert first['recognized_count'] == 1 and first['complete']
+        different = create_reading(client, monkeypatch, route, generation, 'another-camera-picture', diagonal=True)
+        assert client.post(path, json={**data, 'preview_ids': [different], 'parent_confirms_same_page': True,
+                                       'client_action_id': 'different-source-denied'}, headers=headers).status_code == 409
+        same = create_reading(client, monkeypatch, route, generation, 'another-capture-same-image',
+                              items=[('question', '1. '+A, False)])
+        joined = client.post(path, json={**data, 'preview_ids': [same],
+                                         'client_action_id': 'same-source-joined'}, headers=headers)
+        assert joined.status_code == 200, joined.text
+        assert joined.json()['page_id'] == first['page_id']
+        assert joined.json()['questions'][0]['mistake_id'] == first['questions'][0]['mistake_id']

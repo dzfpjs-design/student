@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react'
-import katex from 'katex'
-import 'katex/dist/katex.min.css'
+import { SubjectFormula, SubjectText } from './SubjectNotation'
 import { ArrowRight } from 'lucide-react'
 import type { TutorBlackboardBlock, TutorBlackboardPresentation, TutorTurn } from './types'
 
@@ -36,32 +35,23 @@ function estimatedNarrationDuration(text: string): number {
 }
 
 function Formula({ latex, label }: { latex: string; label?: string }): React.JSX.Element {
-  const ref = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (!ref.current) return
-    try {
-      katex.render(latex, ref.current, { displayMode: true, throwOnError: false, strict: 'ignore', trust: false })
-    } catch {
-      ref.current.textContent = label || latex
-    }
-  }, [label, latex])
-  return <div className="blackboard-formula" ref={ref} aria-label={label || latex} />
+  return <div className="blackboard-formula"><SubjectFormula latex={latex} label={label} display /></div>
 }
 
 function BoardBlock({ block }: { block: TutorBlackboardBlock }): React.JSX.Element {
   const className = `blackboard-block is-${block.kind} tone-${block.tone}`
-  if (block.kind === 'formula') return <div className={className}>{block.text && <span>{block.text}</span>}<Formula latex={block.latex ?? ''} label={block.text} /></div>
-  if (block.kind === 'steps') return <ol className={className}>{(block.items ?? []).map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ol>
+  if (block.kind === 'formula') return <div className={className}>{block.text && <span><SubjectText text={block.text ?? ''} /></span>}<Formula latex={block.latex ?? ''} label={block.text} /></div>
+  if (block.kind === 'steps') return <ol className={className}>{(block.items ?? []).map((item, index) => <li key={`${index}-${item}`}><SubjectText text={item} /></li>)}</ol>
   if (block.kind === 'table') return (
     <div className={`${className} blackboard-table-wrap`}>
-      <table><thead><tr>{(block.columns ?? []).map((column) => <th key={column}>{column}</th>)}</tr></thead><tbody>{(block.rows ?? []).map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => <td key={`${cellIndex}-${cell}`}>{cell}</td>)}</tr>)}</tbody></table>
+      <table><thead><tr>{(block.columns ?? []).map((column) => <th key={column}><SubjectText text={column} /></th>)}</tr></thead><tbody>{(block.rows ?? []).map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => <td key={`${cellIndex}-${cell}`}><SubjectText text={cell} /></td>)}</tr>)}</tbody></table>
     </div>
   )
   if (block.kind === 'relation') return (
-    <div className={className}>{(block.nodes ?? []).map((node, index) => <span className="blackboard-relation-node" key={`${index}-${node}`}>{node}{index < (block.nodes?.length ?? 0) - 1 && <ArrowRight aria-hidden="true" size={22} />}</span>)}</div>
+    <div className={className}>{(block.nodes ?? []).map((node, index) => <span className="blackboard-relation-node" key={`${index}-${node}`}><SubjectText text={node} />{index < (block.nodes?.length ?? 0) - 1 && <ArrowRight aria-hidden="true" size={22} />}</span>)}</div>
   )
-  if (block.kind === 'heading') return <h3 className={className}>{block.text}</h3>
-  return <div className={className}>{block.text}</div>
+  if (block.kind === 'heading') return <h3 className={className}><SubjectText text={block.text ?? ''} /></h3>
+  return <div className={className}><SubjectText text={block.text ?? ''} /></div>
 }
 
 export function TutorBlackboard({ presentation, revealedSegments }: {

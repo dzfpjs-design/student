@@ -76,6 +76,31 @@ def test_unmapped_text_cannot_supply_missing_independent_body_agreement():
     assert diagnostics['agreement_groups'] < 6
 
 
+def test_repeated_conflicts_in_one_reobserved_region_do_not_stop_a_long_capture():
+    original = ('First reading of the answer', .70, .80)
+    partial = ('Paper text still partly covered', .665, .80)
+    fixed = frame('anchor-sha', ANCHORS + [HIDDEN_LEFT, partial, original])
+    first = accumulator.build_page_draft(PAGE, 'anchor', fixed, visual_anchor=True)
+    first_snapshot = copy.deepcopy(first)
+    draft = first
+    for index in range(45):
+        writing = (f'Current answer reading {index}', .70, .80)
+        incoming = frame(f'sha-{index}', ANCHORS + [writing])
+        draft = accumulator.build_page_draft(
+            PAGE, f'preview-{index}', incoming, anchor_id='anchor', anchor=fixed, previous=draft,
+            visual_matrix=np.eye(2, 3), registration={'method': visual.METHOD, 'status': 'verified'},
+        )
+        assert draft['merged'] and draft['anchor_preview_id'] == 'anchor'
+    readings = {line['text']: line for line in draft['lines']}
+    assert draft['frame_count'] == 46 and draft['has_archived_alternatives']
+    assert readings['Current answer reading 44']['status'] == 'current'
+    assert readings['Current answer reading 43']['status'] == 'historical'
+    assert readings['Current answer reading 43']['conflict']
+    assert 'Current answer reading 42' not in readings
+    assert readings[HIDDEN_LEFT[0]]['preview_id'] == readings[partial[0]]['preview_id'] == 'anchor'
+    assert first == first_snapshot
+
+
 def test_degenerate_projection_retains_only_original_source_and_cannot_prove_identity():
     fixed, incoming, _ = unit_pair()
     before = copy.deepcopy(incoming)
@@ -94,7 +119,7 @@ def test_limit_retains_history_without_stale_unmapped_or_claiming_current_merge(
     fixed, incoming, matrix = unit_pair()
     first = accumulator.build_page_draft(PAGE, 'first', fixed, visual_anchor=True)
     first['unmapped_lines'] = [{'text': 'old marginal note', 'status': 'current'}]
-    monkeypatch.setattr(accumulator, '_merge', lambda *_a, **_k: (None, limit))
+    monkeypatch.setattr(accumulator, '_merge', lambda *_a, **_k: (None, limit, False))
     result = accumulator.build_page_draft(PAGE, 'second', incoming, anchor_id='first', anchor=fixed,
         previous=first, visual_matrix=matrix, registration={'method': visual.METHOD, 'status': 'verified'})
     assert result['reason'] == limit and not result['merged']

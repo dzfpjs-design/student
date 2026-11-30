@@ -27,16 +27,21 @@ def tutor_blackboard_prompt_contract() -> str:
         "table使用columns字符串数组和rows二维字符串数组；relation使用nodes字符串数组。"
         "每个块可选tone，值为chalk、yellow、cyan、coral或green。"
         "板书只写关键词、条件、公式、推导骨架和检查问题，不复制整段口语。"
+        r"数学用 \frac、上下标和根式；物理量标注单位，向量用 \vec；化学反应式和离子用 \ce{2H2 + O2 -> 2H2O}、\ce{SO4^2-} 等 mhchem 记法。"
+        r"表格和步骤中可用 \(…\) 标记行内公式。外语保留原句、音标和重音。符号写在板书上，朗读用自然语言。"
         "公式latex不包含美元符号、HTML或自定义宏。关系图只表达节点的先后或因果顺序。"
     )
 
 
 def parse_tutor_blackboard_response(content: str, subject: str, hint_level: int) -> tuple[str, dict[str, Any]]:
     raw = _strip_json_fence(content)
+    # A private teaching note is a sibling of the board. Never turn the raw
+    # object (including a truncated one) into speech when board parsing fails.
+    fallback = "这次讲解没有生成可朗读的板书，请重试。" if '"teaching_note"' in raw else content.strip()
     try:
         payload, json_repaired = _decode_json_object(raw)
     except json.JSONDecodeError:
-        answer = content.strip()
+        answer = fallback
         return answer, build_degraded_presentation(answer, subject, hint_level, "invalid_json")
     try:
         presentation = _validate_presentation(payload, subject, hint_level)
@@ -54,8 +59,22 @@ def parse_tutor_blackboard_response(content: str, subject: str, hint_level: int)
                 repaired.setdefault("repair_warnings", []).insert(0, "json_wrapper_removed")
             answer = "".join(segment["narration"] for segment in repaired["segments"]).strip()
             return answer, repaired
-        answer = _extract_narration(payload) or content.strip()
+        answer = _extract_narration(payload) or fallback
         return answer, build_degraded_presentation(answer, subject, hint_level, "invalid_schema")
+
+
+def teaching_note_from_presentation(content: str, child_words: str, previous_notes: list[dict]) -> dict[str, str] | None:
+    from .teaching_notes import is_observed_clause, parse_note
+    try:
+        payload, _ = _decode_json_object(_strip_json_fence(content))
+    except json.JSONDecodeError:
+        return None
+    note = parse_note(payload.get("teaching_note")) if isinstance(payload, dict) else None
+    if note:
+        observed = note["observed"]
+        if not is_observed_clause(observed, child_words) and not any(row["observed"] == observed for row in previous_notes):
+            note["observed"] = "本轮尚无可核对的独立作答。"
+    return note
 
 
 def _decode_json_object(raw: str) -> tuple[Any, bool]:
@@ -338,7 +357,9 @@ def _clean_text(value: Any, limit: int) -> str:
 
 def _clean_latex(value: Any) -> str:
     text = _clean_text(value, 240)
-    if not text or any(token in text.lower() for token in ("<", ">", "\\html", "\\href", "\\includegraphics", "\\def", "\\newcommand")):
+    if not text or any(token in text.lower() for token in ("\\html", "\\href", "\\includegraphics", "\\def", "\\newcommand")):
+        return ""
+    if re.search(r"<\s*/?\s*(?:script|style|img|svg|html|iframe|math|a|span|div)\b", text, re.I):
         return ""
     return text.replace("$", "")
 

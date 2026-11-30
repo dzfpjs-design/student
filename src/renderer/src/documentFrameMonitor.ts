@@ -6,6 +6,7 @@ export type DocumentFrameFeatures = {
   brightness: number
   contrast: number
   paperRatio: number
+  dimPaperWithInk?: boolean
   skinRatio: number
   fingerprint: Uint8Array
   contentFingerprint?: DocumentContentFingerprint
@@ -19,6 +20,8 @@ export type DocumentFrameDecision = {
   motionScore: number
   contentMotion: 'changed' | 'unchanged' | 'unavailable'
 }
+
+export const PAGE_MOVEMENT_THRESHOLD = 11
 
 type Options = {
   stableSamples: number
@@ -79,7 +82,7 @@ export class DocumentFrameMonitor {
     const contentMoving = contentChanged(features.contentFingerprint, this.previous?.contentFingerprint)
     let next: DocumentFrameState
     if (features.paperRatio < 0.1 || features.brightness < 28
-      || (features.contrast < 7 && !hasLocalInk(features.contentFingerprint))) {
+      || !hasVisibleDocumentInkOrContrast(features)) {
       next = 'no_page'
       this.stableCount = 0
     } else if (features.skinRatio >= 0.22) {
@@ -88,7 +91,7 @@ export class DocumentFrameMonitor {
     } else if (motionScore >= 7 && features.skinRatio >= 0.025) {
       next = 'writing'
       this.stableCount = 0
-    } else if (motionScore >= 11) {
+    } else if (motionScore >= PAGE_MOVEMENT_THRESHOLD) {
       next = this.lastCapturedFingerprint ? 'page_changed' : 'stabilizing'
       this.stableCount = 1
     } else if (contentMoving) {
@@ -137,7 +140,7 @@ export class DocumentFrameMonitor {
     // Compare a fresh sample without consuming the next sampling event/change.
     if (this.state !== 'stable' || !this.lastCapturedFingerprint
       || features.paperRatio < .1 || features.brightness < 28 || features.skinRatio >= .1
-      || (features.contrast < 7 && !hasLocalInk(features.contentFingerprint))) return false
+      || !hasVisibleDocumentInkOrContrast(features)) return false
     if (Boolean(features.contentFingerprint) !== Boolean(this.lastCapturedContent)) return false
     return features.contentFingerprint && this.lastCapturedContent
       ? !contentChanged(features.contentFingerprint, this.lastCapturedContent)
@@ -155,7 +158,7 @@ export class DocumentFrameMonitor {
       || this.previousFrameToken === null || frameToken < this.previousFrameToken
       || (!allowCurrentFrame && frameToken === this.previousFrameToken)
       || features.paperRatio < .1 || features.brightness < 28 || features.skinRatio >= .1
-      || (features.contrast < 7 && !hasLocalInk(features.contentFingerprint))
+      || !hasVisibleDocumentInkOrContrast(features)
       || !features.contentFingerprint || !previous.contentFingerprint) return false
     return fingerprintDistance(features.fingerprint, previous.fingerprint) <= this.options.stableMotionThreshold
       && !contentChanged(features.contentFingerprint, previous.contentFingerprint)
@@ -214,7 +217,7 @@ export function documentFrameDiagnosticBands(decision: DocumentFrameDecision, fe
     frame_skin_band: skin < .025 ? 'lt_025' : skin < .1 ? '025_to_10' : skin < .22 ? '10_to_22' : 'ge_22',
     frame_content_motion: decision.contentMotion,
     frame_paper_band: features.paperRatio < .1 ? 'lt_10' : 'ge_10',
-    frame_light_band: features.brightness < 28 ? 'dark' : 'usable',
+    frame_light_band: features.dimPaperWithInk ? 'dim_with_ink' : features.brightness < 28 ? 'dark' : 'usable',
   }
 }
 
@@ -228,6 +231,7 @@ export function extractDocumentFrameFeatures(image: Pick<ImageData, 'data' | 'wi
   let luminanceSum = 0
   let luminanceSquared = 0
   let paper = 0
+  let dimNeutral = 0
   let skin = 0
   let samples = 0
   // Cell centers can all land between lines of handwriting. Measure each
@@ -244,7 +248,9 @@ export function extractDocumentFrameFeatures(image: Pick<ImageData, 'data' | 'wi
     contentPixels[y * image.width + x] = Math.round(luminance)
     luminanceSum += luminance
     luminanceSquared += luminance * luminance
-    if (luminance >= 135 && Math.max(red, green, blue) - Math.min(red, green, blue) <= 70) paper += 1
+    const colorSpread = Math.max(red, green, blue) - Math.min(red, green, blue)
+    if (luminance >= 135 && colorSpread <= 70) paper += 1
+    else if (luminance >= 45 && luminance < 135 && colorSpread <= luminance * .38) dimNeutral += 1
     if (red > 70 && green > 35 && blue > 20 && red > green * 1.08 && red > blue * 1.18 && Math.max(red, green, blue) - Math.min(red, green, blue) > 18) skin += 1
     samples += 1
   }
@@ -252,6 +258,12 @@ export function extractDocumentFrameFeatures(image: Pick<ImageData, 'data' | 'wi
     fingerprint[cell] = cellSamples[cell] ? Math.round(cellLuminance[cell] / cellSamples[cell]) : 0
   }
   const brightness = luminanceSum / samples
+  // A grey sheet under a desk lamp may contain no bright white pixels. Only
+  // count its neutral midtones if narrow, two-sided ink edges survive in
+  // several regions. A single shadow edge or uniform dark background is
+  // insufficient evidence to send a frame for recognition.
+  const dimPaperWithInk = paper < .1 * samples && dimNeutral >= .2 * samples && brightness >= 28
+    && hasDimPaperStrokes(contentPixels, image.width, image.height)
   // Keep pixel positions: a minus sign or a 2-to-5 correction can have the
   // same regional mean. This normalized map stays in RAM, never in events.
   for (let pixel = 0; pixel < contentPixels.length; pixel += 1) {
@@ -270,11 +282,34 @@ export function extractDocumentFrameFeatures(image: Pick<ImageData, 'data' | 'wi
   return {
     brightness: Math.round(brightness * 10) / 10,
     contrast: Math.round(Math.sqrt(Math.max(0, luminanceSquared / samples - brightness * brightness)) * 10) / 10,
-    paperRatio: paper / samples,
+    paperRatio: (paper + (dimPaperWithInk ? dimNeutral : 0)) / samples,
+    dimPaperWithInk,
     skinRatio: skin / samples,
     fingerprint,
     contentFingerprint: { width: image.width, height: image.height, pixels: smoothedContent }
   }
+}
+
+function hasDimPaperStrokes(pixels: Uint8Array, width: number, height: number): boolean {
+  const regions = new Uint16Array(48)
+  let supported = 0
+  for (let y = 3; y < height - 4; y += 2) for (let x = 3; x < width - 4; x += 2) {
+    const i = y * width + x
+    // Require a short connected stroke. Isolated sensor noise in a dim
+    // frame can also be much darker than its immediate neighbours.
+    if (!darkStrokeAt(pixels, i, width, 3) && !darkStrokeAt(pixels, i, 1, 3 * width)) continue
+    const cell = Math.floor(y * 6 / height) * 8 + Math.floor(x * 8 / width)
+    if (++regions[cell] === 4 && ++supported >= 3) return true
+  }
+  return false
+}
+
+function darkStrokeAt(pixels: Uint8Array, center: number, along: number, across: number): boolean {
+  for (let position = -1; position <= 1; position++) {
+    const i = center + position * along
+    if (Math.min(pixels[i - across], pixels[i + across]) - pixels[i] < 15) return false
+  }
+  return true
 }
 
 export function fingerprintSignature(fingerprint: Uint8Array): string {
@@ -291,6 +326,10 @@ function fingerprintDistance(left: Uint8Array, right: Uint8Array): number {
 
 function copyContent(value?: DocumentContentFingerprint): DocumentContentFingerprint | undefined {
   return value ? { ...value, pixels: value.pixels.slice() } : undefined
+}
+
+function hasVisibleDocumentInkOrContrast(features: DocumentFrameFeatures): boolean {
+  return features.contrast >= 7 || Boolean(features.dimPaperWithInk) || hasLocalInk(features.contentFingerprint)
 }
 
 function hasLocalInk(value?: DocumentContentFingerprint): boolean {

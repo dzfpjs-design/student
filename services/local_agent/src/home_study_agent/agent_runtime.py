@@ -68,7 +68,7 @@ PLANNER_POLICY_VERSION = "agent_runtime_policy_v1"
 
 # Parameter vocabulary belongs to the tool contract, never to the child's speech.
 CAPABILITY_ENUM_ARGUMENTS = {
-    "learning.explain": {"question_relation": ("new", "followup")},
+    "learning.explain": {"question_relation": ("new", "followup", "next_lesson")},
     "system.inspect_learning": {
         "scope": ("resources", "plan", "memory", "progress", "requests", "all"),
         "track": ("pet", "competition_math", "school", "all"),
@@ -997,7 +997,10 @@ def build_planner_messages(context: dict[str, Any], transcript: str, registry: C
         "孩子纠正你时优先修正。学习目标必须把独立回答或迁移检查写进成功标准。"
         "先按本轮请求选择能力，再从该能力声明的objective_types选择目标类型，不能为了沿用旧目标而改选能力。"
         "请求给一道题、自测或考考我用diagnostic.start及learning目标；要求启动已有日计划待办才用task.start及execution目标。"
+        "孩子只提出开始某科课程或承接上次那科的待查问题时，用learning.explain，subject为明确科目，"
+        "保留原话，support_level为6，question_relation为next_lesson，本机从该科可用的教学记录续课；有具体新任务时以新任务为先。同题明确要求下次取消或恢复这一步的提醒走learning.explain followup，保留原话，不把该偏好解释为掌握。"
         "使用learning.explain时，明确追问刚讲过的同一道题或例题，arguments.question_relation设为followup；"
+        "问具体题为什么这样列式、一个量在式子中的角色或自己卡住的一步时，使用learning.explain；若刚从Tutor补问了必要条件，孩子补充该条件也沿用同题。"
         "明确提出新题或新主题设为new。拿不准关系时先澄清，不得猜测沿用旧题；不要输出讲解记录ID。"
         "例如正在做作业时说来一道校内题，应diagnostic.start(arguments.track=school)，不是task.start，也不暂停或完成当前任务。"
         "若conversation_state.mistake_revision_readback.status为awaiting_confirmation，回应正在核对的两项记录必须先走mistake.dialogue的revision_confirmation。"
@@ -6045,9 +6048,10 @@ class AgentRuntimeStore:
             return
         if action_type == 'control_document_monitor' and action.get('command') in {'inspect', 'review'}:
             from .document_monitoring import DocumentMonitoringService
+            review_page_blocked=None
             output = receipt.get('output')
             if (not isinstance(output, dict)
-                    or set(output) != {'artifact_id', 'revision_id', 'page_status', 'response_text'}
+                    or set(output)-{'observed_question_selection'} != {'artifact_id', 'revision_id', 'page_status', 'response_text'}
                     or any(not isinstance(output.get(key), str) or not output[key].strip()
                            for key in ('artifact_id', 'revision_id', 'response_text'))
                     or output.get('page_status') not in {'text_available', 'empty', 'blocked'}
@@ -6065,7 +6069,10 @@ class AgentRuntimeStore:
             if not page:
                 raise InvalidDeviceReceiptError('DEVICE_RECEIPT_DOCUMENT_INSPECTION_SOURCE_CHANGED')
             reference = (action.get('voice_input_binding') or {}).get('question_reference')
-            if action.get('command') == 'review' and (reference or {}).get('kind') == 'document':
+            is_frozen_review=action.get('command')=='review' and (reference or {}).get('kind')=='document'
+            if 'observed_question_selection' in output and not is_frozen_review:
+                raise InvalidDeviceReceiptError('DEVICE_RECEIPT_DOCUMENT_INSPECTION_SOURCE_CHANGED')
+            if is_frozen_review:
                 from .voice_capture_binding import resolve_voice_capture, VoiceCaptureBindingError
                 try:
                     if page_source_store is None:
@@ -6083,13 +6090,36 @@ class AgentRuntimeStore:
                                                (turn['session_id'],)).fetchone()
                     draft = json.loads(saved['payload_json']) if saved else {}
                     review = draft.get('tutor_ocr_review') or {}
-                    normalized = DocumentMonitoringService._normalized_text(page['extracted_text'] or '')
-                    if (review.get('artifactId') != output['artifact_id']
-                            or review.get('createdAt') != page['revision_created_at']
-                            or review.get('status') not in {'uncertain', 'needs_confirmation'}
-                            or DocumentMonitoringService._normalized_text(review.get('text') or '') != normalized
-                            or DocumentMonitoringService._normalized_text(draft.get('tutor_ocr_review_text') or '') != normalized):
-                        raise ValueError('original_review_not_saved')
+                    from .observed_question_regions import cloud_blocks_selected_review, select_for_review
+                    selection,selected=select_for_review(connection,turn['child_id'],output['revision_id'],output['artifact_id'],turn['transcript'])
+                    fallback=json.loads(page['details_json']).get('cloud_vision_fallback') or {}
+                    blocked=cloud_blocks_selected_review(connection,fallback,selected,turn['child_id'],turn['session_id'])
+                    review_page_blocked=blocked
+                    supplied=output.get('observed_question_selection')
+                    if blocked and selection=='selected':
+                        # Older clients persisted the exact whole page before
+                        # acknowledging an explicitly blocked review. This
+                        # remains safe when the only question IS that page.
+                        old_blocked_page=(supplied is None and output['page_status']=='blocked'
+                                          and selected['question_text']==page['extracted_text'])
+                        selection,selected=('page' if old_blocked_page else 'unavailable'),None
+                    if 'observed_question_selection' in output and supplied!=selection:
+                        raise ValueError('original_question_selection_changed')
+                    if selection in ('ambiguous','unavailable'):
+                        if supplied!=selection:
+                            raise ValueError('original_question_clarification_required')
+                    else:
+                        text=selected['question_text'] if selected else page['extracted_text'] or ''
+                        normalized=DocumentMonitoringService._normalized_text(text)
+                        old_whole_question=(selected and supplied is None and 'observedQuestionId' not in review
+                                            and normalized==DocumentMonitoringService._normalized_text(page['extracted_text'] or ''))
+                        if (review.get('artifactId') != output['artifact_id']
+                                or (not old_whole_question and review.get('observedQuestionId') != (selected['occurrence_id'] if selected else None))
+                                or review.get('createdAt') != page['revision_created_at']
+                                or review.get('status') not in {'uncertain', 'needs_confirmation'}
+                                or DocumentMonitoringService._normalized_text(review.get('text') or '') != normalized
+                                or DocumentMonitoringService._normalized_text(draft.get('tutor_ocr_review_text') or '') != normalized):
+                            raise ValueError('original_review_not_saved')
                 except (ValueError, KeyError, TypeError, AttributeError):
                     raise InvalidDeviceReceiptError('DEVICE_RECEIPT_DOCUMENT_REVIEW_NOT_SAVED') from None
             try:
@@ -6109,6 +6139,8 @@ class AgentRuntimeStore:
                 fallback = details.get('cloud_vision_fallback') or {}
                 fallback_status = fallback.get('status')
                 blocked = (fallback.get('state') if fallback_status is None else fallback_status) == 'blocked'
+                if review_page_blocked is not None:
+                    blocked=review_page_blocked
                 expected = 'blocked' if blocked else 'text_available' if text.strip() else 'empty'
                 if output['page_status'] != expected:
                     raise ValueError('unproven page status')
@@ -6464,8 +6496,8 @@ def action_from_plan(decision: AgentPlanDecision, transcript: str, active_object
             "subject": str(arguments["subject"])[:40],
             "hint_level": min(6, max(1, int(arguments.get("support_level", 6)))),
         })
-        if arguments.get("question_relation") == "followup":
-            action.update(question=transcript[:2000], question_relation="followup")
+        if arguments.get("question_relation") in {"followup", "next_lesson"}:
+            action.update(question=transcript[:2000], question_relation=arguments["question_relation"])
     elif capability.name == "learning.evaluate_response":
         objective_summary = (active_objective or {}).get("summary") or decision.objective.summary or "当前知识目标"
         response = str(arguments["response"])[:1200]

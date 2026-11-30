@@ -33,6 +33,10 @@ def compose(c,session,voice,capture,capability,args,runtime,*,arrival_id,turn_id
   else:_fail('REALTIME_QUESTION_SOURCE_REQUIRED')
  if capability=='learning.explain':
   if not 2<=len(args.get('question',''))<=2000:_fail('REALTIME_QUESTION_TOO_LONG')
+  if args.get('question_relation')=='next_lesson':
+   if args.get('question_source')!='spoken_request' or args.get('material_scope')=='prepared_material':
+    _fail('REALTIME_CAPABILITY_ARGUMENTS_INVALID')
+   action['question_relation']='next_lesson'
   if args.get('question_relation')=='followup':
    from .tutor_followup_binding import latest_binding
    binding=latest_binding(c,session_id=sid,child_id=child)

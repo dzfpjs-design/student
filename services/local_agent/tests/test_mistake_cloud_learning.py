@@ -94,6 +94,149 @@ def post(w, op, key, **kw):
     return client.post(f'/v1/mistakes/{mid}/learning/{op}',json={'child_id':CHILD,'session_id':sid,'client_action_id':key,**kw})
 
 
+def test_circle_calculation_resume_adapts_to_new_reply_across_lessons(world):
+    """Synthetic contrast from the reports: proof succeeds, calculation remains open."""
+    from home_study_agent import teaching_notes
+    db, _, client, mid, sid, calls, controls, _ = world
+    with db.connect() as c:
+        c.execute('UPDATE mistake_case SET title=?, prompt_summary=?, submitted_answer=? WHERE mistake_id=?',
+                  ('圆综合题', '圆综合题中，证明两边相等后怎样求半径？', '证明写完了，计算还没列式。', mid))
+        c.commit()
+    note = {'topic': '圆综合题求半径', 'observed': '证明写完了',
+            'uncertainty': '独立列式还需观察。', 'move': '从证明结束后的第一行计算入手。',
+            'next_check': '请独立标出求半径用到的两条线段。'}
+    controls['coach_response'] = {'phase': 'question', 'text': '你打算先用哪两条线段的长度？',
+                                  'teaching_note': note}
+    body = {'original_review': True, 'utterance': '证明写完了，但算不出半径。'}
+    first = post(world, 'coach', 'circle-calculation-open', **body)
+    assert first.status_code == 200 and first.json()['action_status'] == 'completed', first.text
+    call_count = len(calls)
+    assert post(world, 'coach', 'circle-calculation-open', **body).json() == first.json()
+    assert len(calls) == call_count
+    with db.connect() as c:
+        count = c.execute('SELECT COUNT(*) FROM lesson_teaching_note').fetchone()[0]
+        assert count == 1
+        c.execute('UPDATE daily_session SET status="completed" WHERE session_id=?', (sid,))
+        c.commit()
+    next_session = StudyRepository(db).start_session(CHILD, 'circle-next-lesson')['session_id']
+    with db.connect() as c:
+        assert teaching_notes.cloud_notes(teaching_notes.relevant_notes(c, child_id=CHILD,
+            session_id=next_session, subject='数学', question='我们继续复习圆综合题求半径。')) == [note]
+        assert not teaching_notes.relevant_notes(c, child_id=CHILD, session_id=next_session,
+            subject='化学', question='实验室制取二氧化碳需要什么？')
+    new_note = {**note, 'observed': '两条线段找到了',
+                'uncertainty': '相应的计算关系能否独立列出仍待检查。'}
+    controls['coach_response'] = {'phase': 'explain_step', 'text': '先看谁是直角边。勾股关系把这两条边与半径联系起来。',
+                                  'teaching_note': new_note}
+    next_reply = '两条线段找到了，但它们和半径怎么连起来？'
+    resumed = client.post(f'/v1/mistakes/{mid}/learning/coach', json={'child_id': CHILD,
+        'session_id': next_session, 'client_action_id': 'circle-calculation-resumed',
+        'original_review': True, 'utterance': next_reply})
+    assert resumed.status_code == 200 and resumed.json()['action_status'] == 'completed', resumed.text
+    request = json.loads(calls[-2]['messages'][1]['content'])
+    assert request['coaching_step'] == 'opening' and request['history'] == []
+    assert request['teaching_notes'] == [note] and request['utterance'] == next_reply
+    assert not any(value in json.dumps(request) for value in (sid, CHILD, mid))
+    with db.connect() as c:
+        recovered = teaching_notes.relevant_notes(c, child_id=CHILD, session_id=next_session,
+            subject='数学', question='继续学圆综合题求半径')
+        assert teaching_notes.cloud_notes(recovered) == [new_note]
+        c.execute('UPDATE mistake_case SET prompt_summary=? WHERE mistake_id=?', ('更正后的另一道圆综合题。', mid))
+        c.commit()
+        assert not teaching_notes.relevant_notes(c, child_id=CHILD, session_id=next_session,
+            subject='数学', question='继续学圆综合题求半径')
+
+
+def test_graph_grounded_note_carries_only_selected_material_and_observed_move():
+    note = {'topic': '图谱私有词', 'observed': '图谱私有词', 'move': '图谱私有词',
+            'uncertainty': '图谱私有词', 'next_check': '图谱私有词'}
+    source = {'question': '解释二次函数的图像与系数的关系。', 'title': '二次函数图像',
+              'original_answer': '还没练过。'}
+    projected = _main_learning._source_only_coaching_note({'phase': 'explain_step', 'teaching_note': note},
+                       source, '我的图像还没有画好。', graph_material=True)
+    assert projected['topic'] == source['title'] and '示范' in projected['move']
+    assert '独立' in projected['next_check'] and '图谱私有词' not in str(projected)
+
+
+def test_revised_prior_case_blocks_stale_shared_note_between_coach_calls(world):
+    from home_study_agent.mistake_learning_intake import MistakeLearningIntake
+    db, _, client, original, sid, calls, controls, _ = world
+    note = {'topic': '判别式平方项', 'observed': '抄出了负系数。',
+            'uncertainty': '平方项的符号能否独立检查还有待核对。',
+            'move': '只追问平方对应的乘法。', 'next_check': '用另一组系数独立列出平方项。'}
+    controls['coach_response'] = {'phase': 'question', 'text': '这一项是哪两个数在相乘？', 'teaching_note': note}
+    assert post(world, 'coach', 'signed-square-source', original_review=True,
+                utterance='我能看出系数，但平方之后拿不准符号。').json()['action_status'] == 'completed'
+    with db.connect() as c:
+        saved = c.execute('SELECT content_json FROM lesson_teaching_note WHERE source_id=?',
+                          ('signed-square-source',)).fetchone()
+        assert saved and json.loads(saved[0])['observed'] == '本轮已提供辅导，独立完成到哪一步仍待核对。'
+    mid = MistakeLearningIntake(db).create(child_id=CHILD, session_id=sid, subject='数学',
+        question='另一个方程的判别式平方项应当如何列出？', submitted_answer='直接写成负数。',
+        client_action_id='signed-square-second-case')['mistake_id']
+
+    def revise_prior_source():
+        controls['hook'] = None
+        with db.connect() as c:
+            c.execute('UPDATE mistake_case SET prompt_summary=? WHERE mistake_id=?',
+                      ('题目已经订正，重新核对前请勿继续旧推测。', original))
+            c.commit()
+
+    controls['hook'] = revise_prior_source
+    before = len(calls)
+    response = client.post(f'/v1/mistakes/{mid}/learning/coach', json={'child_id': CHILD,
+        'session_id': sid, 'original_review': True, 'client_action_id': 'signed-square-new-case',
+        'utterance': '这一题还是看平方项吗？'})
+    assert response.status_code == 200 and response.json()['action_status'] == 'failed', response.text
+    assert response.json()['error_code'] == 'MISTAKE_LEARNING_SOURCE_CHANGED'
+    assert len(calls) == before + 1 and '中立事实核查员' in calls[-1]['messages'][0]['content']
+    assert note['next_check'] not in calls[-1]['messages'][1]['content']
+    with db.connect() as c:
+        assert c.execute('SELECT COUNT(*) FROM lesson_teaching_note WHERE source_id=?',
+                         ('signed-square-new-case',)).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('received_help', [False, True])
+@pytest.mark.parametrize('with_updated_note', [False, True])
+def test_checked_variant_only_retires_matching_concern_after_independent_work(world, received_help, with_updated_note):
+    from home_study_agent import teaching_notes
+    db, _, _, _, sid, _, controls, _ = world
+    note = {'topic': '判别式', 'observed': '已认出系数。',
+            'uncertainty': '要核对独立计算。', 'move': '确认列式的依据。',
+            'next_check': '换一道方程，请独立算判别式。'}
+    controls['coach_response'] = {'phase': 'question', 'text': '你会如何把系数代进去？', 'teaching_note': note}
+    assert post(world, 'coach', 'variant-open', original_review=True,
+                utterance='判别式该怎么列？').json()['action_status'] == 'completed'
+    with db.connect() as c:
+        original_id = c.execute('SELECT note_id FROM lesson_teaching_note WHERE source_id=?', ('variant-open',)).fetchone()[0]
+    controls['coach_response'] = {'phase': 'independent_practice', 'focus_step': '判别式'}
+    if with_updated_note:
+        controls['coach_response']['teaching_note'] = {**note, 'observed': '我明白平方项了',
+                                                      'move': '现在请学生独立做一道变式。'}
+    controls['coach_check_response'] = {'claim_status': 'correct', 'facts': '平方项用系数乘自身。'}
+    variant = post(world, 'coach', 'issue-variant', original_review=True,
+                   utterance='我明白平方项了，我想自己计算判别式。').json()['coach_variant']
+    with db.connect() as c:
+        active = teaching_notes.relevant_notes(c, child_id=CHILD, session_id=sid, subject='数学', question='判别式')
+        assert len(active) == 1
+        meta = json.loads(c.execute('SELECT provider_json FROM mistake_learning_action WHERE client_action_id=?',
+                                    ('issue-variant',)).fetchone()[0])
+        assert meta['teaching_note_practice_target'] == original_id
+        assert active[0]['source_id'] == ('issue-variant' if with_updated_note else 'variant-open')
+        assert bool(meta.get('teaching_note_practice_matches_source')) == with_updated_note
+        assert meta['teaching_note_practice_item_id'] == variant['practice_item_id']
+    if received_help:
+        controls['coach_response'] = {'phase': 'question', 'text': '你先看哪个系数？'}
+        assert post(world, 'coach', 'hint-for-variant', practice_item_id=variant['practice_item_id'],
+                    utterance='想先听点提示。').json()['action_status'] == 'completed'
+    result = post(world, 'answer', 'answer-variant', practice_item_id=variant['practice_item_id'],
+                  utterance='判别式是十六，有两个不同实根。').json()
+    assert result['action_status'] == 'completed'
+    with db.connect() as c:
+        remaining = teaching_notes.relevant_notes(c, child_id=CHILD, session_id=sid, subject='数学', question='判别式')
+        assert bool(remaining) == received_help
+
+
 def native_onset(db, sid, key, utterance, visible_practice_id, *, expected_validation='current', full_witness=False, current_graph_version=None):
     from home_study_agent.realtime_native_mistake_onset import BOUND, record
     from home_study_agent.voice_capture_binding import VoiceCaptureBindingService
@@ -1495,7 +1638,7 @@ def test_revoked_label_right_blocks_old_graph_practice_from_cloud_and_native(wor
 
 
 def test_revoked_label_right_does_not_resend_prior_graph_coaching_history(world):
-    _,service,_,_,_,calls,controls,_=world
+    db,service,_,_,_,calls,controls,_=world
     class Matcher:
         allowed=True
         def cache_version(self,*,connection=None):return 'coach-right-v1'
@@ -1507,13 +1650,18 @@ def test_revoked_label_right_does_not_resend_prior_graph_coaching_history(world)
             if not self.allowed:return [],{}
             item=graph['alternatives'][0];return [{'ref':'C1','label':item['title']}],{'C1':item['key']}
     matcher=Matcher();service.graph_matcher=matcher
-    controls['coach_response']={'phase':'question','text':'撤销讲解标签哨兵是什么？'}
+    controls['coach_response']={'phase':'question','text':'撤销讲解标签哨兵是什么？',
+        'teaching_note': {key:'撤销讲解标签哨兵' for key in ('topic','observed','uncertainty','move','next_check')}}
     assert post(world,'coach','rights-history-first',original_review=True,utterance='请讲解。').json()['action_status']=='completed'
+    with db.connect() as c:
+        saved = c.execute('SELECT content_json FROM lesson_teaching_note WHERE source_id=?', ('rights-history-first',)).fetchone()
+        assert saved and '撤销讲解标签哨兵' not in json.dumps(json.loads(saved[0]), ensure_ascii=False)
     matcher.allowed=False
     controls['coach_response']={'phase':'question','text':'你准备先看哪一步？'}
     before=len(calls)
     result=post(world,'coach','rights-history-second',original_review=True,utterance='继续讲。').json()
     assert result['action_status']=='completed'
+    assert json.loads(calls[-1]['messages'][1]['content'])['teaching_notes'][0]['topic'] == '判别式复习'
     assert '撤销讲解标签哨兵' not in json.dumps(calls[before:],ensure_ascii=False)
 
 

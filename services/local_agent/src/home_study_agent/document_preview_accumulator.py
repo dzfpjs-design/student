@@ -8,12 +8,14 @@ import cv2
 import numpy as np
 
 from .local_ocr.text_geometry import validate as validate_geometry
+from .local_ocr.arithmetic_ink import valid_division_reading
 from .document_text_overlap import compare as compare_text_overlap
 
 MAX_SOURCE_FRAMES = 32
 MAX_LINES = 300
 _ANCHOR_CONFIDENCE = .9
 _RESIDUAL = .006
+_SAME_REGION_COVERAGE = .85
 _TEMPLATE = re.compile(
     r"^(?:[【〔\[(]?\s*(?:姓名|班级|年级|日期|学号|考号|学校|座号|成绩|得分|满分|考试时间|注意事项|答题要求)"
     r"|(?:name|class|grade|date|school|student|score|instructions)\b)", re.IGNORECASE,
@@ -40,7 +42,10 @@ def verified_frame(result, frame_sha256):
                 return None
             # Store normalized locations from the original decoded frame.
             points = (np.asarray(span['frame_polygon']) / size).clip(0, 1)
-            entries.append({'text': line['text'], 'confidence': confidence, 'original_polygon': points.tolist()})
+            entry = {'text': line['text'], 'confidence': confidence, 'original_polygon': points.tolist()}
+            if valid_division_reading(line['text'], line.get('ink_reading')):
+                entry['ink_reading'] = line['ink_reading']
+            entries.append(entry)
     except (ValueError, TypeError, KeyError, IndexError, OverflowError):
         return None
     return {'frame_sha256': frame_sha256, 'frame_size': size.tolist(), 'geometry_sha256': geometry['geometry_sha256'],
@@ -171,12 +176,34 @@ def _boxes(lines):
     return polygons.min(axis=1), polygons.max(axis=1)
 
 
-def _merge(previous, incoming, anchor_id, *, allow_page_reset=True):
+def _redundant_alternatives(previous, incoming, old_indices, new_indices):
+    if len(old_indices) < 2 or not new_indices:
+        return set()
+    old_indices, new_indices = sorted(old_indices), sorted(new_indices)
+    old_low, old_high = _boxes([previous[index] for index in old_indices])
+    new_low, new_high = _boxes([incoming[index] for index in new_indices])
+    intersection = np.prod(np.maximum(
+        np.minimum(old_high[:, None], new_high) - np.maximum(old_low[:, None], new_low), 0), axis=2)
+    larger = np.maximum(np.prod(old_high - old_low, axis=1)[:, None], np.prod(new_high - new_low, axis=1))
+    same_region = (larger > 0) & (intersection >= _SAME_REGION_COVERAGE * larger)
+    regions = {}
+    for row in np.flatnonzero(same_region.sum(axis=1) == 1):
+        region = int(np.flatnonzero(same_region[row])[0])
+        regions.setdefault(region, []).append(old_indices[row])
+    discarded = set()
+    for alternatives in regions.values():
+        comparison = max(alternatives, key=lambda index: (
+            previous[index]['status'] == 'current', previous[index]['confidence']))
+        discarded.update(index for index in alternatives if index != comparison)
+    return discarded
+
+
+def _merge(previous, incoming, anchor_id, *, allow_page_reset=True, compact_alternatives=False):
     # Compare placement in the fixed original coordinate system. A repeat at
     # another location is a different line. An overlapped contradictory line
     # remains visible as a competing reading.
     if not previous or not incoming:
-        return None, 'insufficient_anchors'
+        return None, 'insufficient_anchors', False
     replaced = set()
     older_conflicts = set()
     broad_conflicts = []
@@ -191,18 +218,20 @@ def _merge(previous, incoming, anchor_id, *, allow_page_reset=True):
         points = np.asarray(broad_conflicts)
         quadrants = {tuple(point > .5) for point in points}
         if len(quadrants) >= 2 and np.ptp(points, axis=0).max() >= .22:
-            return None, 'conflicting_page'
+            return None, 'conflicting_page', False
+    discarded = _redundant_alternatives(
+        previous, incoming, older_conflicts - replaced,
+        [index for index, line in enumerate(incoming) if line['conflict']],
+    ) if compact_alternatives else set()
     retained = [{**line, 'status': 'historical', 'conflict': line['conflict'] or index in older_conflicts}
-                for index, line in enumerate(previous) if index not in replaced]
+                for index, line in enumerate(previous) if index not in replaced and index not in discarded]
     combined = incoming + retained
     if len(combined) > MAX_LINES:
-        return None, 'line_limit'
-    # Repeated capture of identical readable regions does not increase the
-    # number of sources. Never evict a unique historical reading silently.
+        return None, 'line_limit', False
     sources = {anchor_id, *(line['preview_id'] for line in combined)}
     if len(sources) > MAX_SOURCE_FRAMES:
-        return None, 'source_limit'
-    return combined, 'merged'
+        return None, 'source_limit', False
+    return combined, 'merged', bool(discarded)
 
 
 def build_page_draft(page_token, preview_id, frame, *, anchor_id=None, anchor=None, previous=None, duplicate=False,
@@ -235,7 +264,10 @@ def build_page_draft(page_token, preview_id, frame, *, anchor_id=None, anchor=No
         return {**draft, 'reason': 'geometry_outside_anchor'}
     # On a strongly registered source, several corrections are revisions of
     # this reading, not proof that the child physically turned the page.
-    lines, reason = _merge(previous['lines'], aligned, anchor_id, allow_page_reset=visual_matrix is None)
+    lines, reason, compacted = _merge(
+        previous['lines'], aligned, anchor_id, allow_page_reset=visual_matrix is None,
+        compact_alternatives=visual_matrix is not None and (registration or {}).get('status') == 'verified',
+    )
     if lines is not None and len(lines) + len(unmapped) > MAX_LINES:
         lines, reason = None, 'line_limit'
     if reason in {'line_limit', 'source_limit'}:
@@ -258,6 +290,8 @@ def build_page_draft(page_token, preview_id, frame, *, anchor_id=None, anchor=No
         min(point[0] for point in line['canonical_polygon']),
     ))
     result = {**draft, 'lines': lines, 'frame_count': previous['frame_count'] + 1, 'merged': True, 'reason': reason}
+    if compacted or previous.get('has_archived_alternatives'):
+        result['has_archived_alternatives'] = True
     if unmapped:
         result['unmapped_lines'] = unmapped
     if visual_matrix is not None:

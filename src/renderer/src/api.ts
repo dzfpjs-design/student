@@ -1683,6 +1683,8 @@ export const localApi = {
     request(`/v1/sessions/${encodeURIComponent(sessionId)}/document-monitor/receipts`, { signal: AbortSignal.timeout(5_000) }),
   originalDocumentVoiceSource: (sessionId: string, turnId: string, signal?: AbortSignal): Promise<DocumentPageRevision & {
     source_voice_input_id: string; local_only: true; cloud_transmission_allowed: false; mastery_update_allowed: false;
+    observed_question_selection?: 'page' | 'selected' | 'ambiguous' | 'unavailable'
+    selected_observed_question?: { number: number | null; question_text: string; occurrence_id: string }
     page_status: 'text_available' | 'empty' | 'blocked'
   }> => request(`/v1/sessions/${encodeURIComponent(sessionId)}/agent-turns/${encodeURIComponent(turnId)}/document-source`, { signal }),
   acknowledgeDocumentReceipt: (sessionId: string, operation: 'ocr' | 'revision', actionId: string): Promise<import('./documentOperationRecovery').DocumentDeliveryReceipt> =>

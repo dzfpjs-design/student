@@ -149,7 +149,19 @@ function submitToDefaultPrinter(window: BrowserWindow, report: ReportStage): Pro
       window.webContents.print({ silent: true, printBackground: true, pageSize: 'A4', margins: { marginType: 'none' } }, (success, reason) => {
         if (success) { finish({ status: 'submitted' }); return }
         if (/cancel/i.test(reason)) { finish({ status: 'cancelled' }); return }
-        const failure = reason === 'Invalid printer settings' ? 'printer_settings' : reason === 'Print job failed' ? 'printer_failed' : 'printer_callback'
+        if (reason === 'No printers available on the network') {
+          finish({ status: 'failed', error: '系统未找到可用打印机。请连接打印机，在系统设置中将它设为默认打印机，然后重新打印。' }, 'printer_settings')
+          return
+        }
+        if (reason === 'Failed to enumerate printers') {
+          finish({ status: 'failed', error: '无法读取系统打印机列表。请在系统设置中确认能看到默认打印机，再点打印输出。' }, 'printer_settings')
+          return
+        }
+        if (reason === 'Invalid printer settings' || reason === 'Invalid printer name') {
+          finish({ status: 'failed', error: '请在系统设置中确认默认打印机和驱动可用，然后重新打印。' }, 'printer_settings')
+          return
+        }
+        const failure = reason === 'Print job failed' ? 'printer_failed' : 'printer_callback'
         finish({ status: 'failed', error: '系统未能提交打印，请检查默认打印机和连接后重试。' }, failure)
       })
     } catch { finish({ status: 'failed', error: '系统未能启动默认打印，请检查打印机设置或保存为 PDF。' }, 'native_exception') }
@@ -170,7 +182,7 @@ export function createMistakeBookPrintHandler(getPrimaryWindow: () => BrowserWin
     const owner = getPrimaryWindow()
     if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) {
       report('admission', 'failed', 'owner')
-      return { status: 'failed', error: '请从当前错题本窗口发起打印。' }
+      return { status: 'failed', error: '请从当前学习伙伴窗口发起打印。' }
     }
     const frame = event.senderFrame
     const ownerUrl = owner.webContents.getURL()
@@ -179,7 +191,7 @@ export function createMistakeBookPrintHandler(getPrimaryWindow: () => BrowserWin
       && frame === owner.webContents.mainFrame && owner.webContents.getURL() === ownerUrl)
     if (!currentOwner()) {
       report('admission', 'failed', 'owner')
-      return { status: 'failed', error: '请从当前错题本窗口发起打印。' }
+      return { status: 'failed', error: '请从当前学习伙伴窗口发起打印。' }
     }
     if (busy) {
       report('admission', 'failed', 'busy')
@@ -196,7 +208,7 @@ export function createMistakeBookPrintHandler(getPrimaryWindow: () => BrowserWin
       if (input.action === 'pdf') {
         stage = 'save_dialog'
         const chosen = await dialog.showSaveDialog(owner!, {
-          title: '保存错题本 PDF',
+          title: '保存学习资料 PDF',
           defaultPath: `${input.title.replace(/[<>:"/\\|?*]/g, '_')}.pdf`,
           filters: [{ name: 'PDF 文档', extensions: ['pdf'] }],
           properties: ['showOverwriteConfirmation'],

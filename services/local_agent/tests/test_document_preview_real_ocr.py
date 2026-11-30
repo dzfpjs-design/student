@@ -5,6 +5,8 @@ import sys
 from uuid import uuid4
 
 import pytest
+import numpy as np
+import cv2
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -12,7 +14,7 @@ from test_app import client_for
 from test_document_ocr_preview import start_homework
 
 
-def paper(*, first):
+def paper(*, first, desk_lamp=False):
     image = Image.new('RGB', (1600, 1600), (48, 48, 48))
     draw = ImageDraw.Draw(image)
     draw.rectangle((90, 65, 1510, 1535), fill='white')
@@ -25,23 +27,51 @@ def paper(*, first):
         ('Rectangle with equal diagonals', 870, 1065),
         ('Estimate kilograms and ounces', 190, 1285),
     ]
-    observations.append(('Identify the equivalent fractions.', 190, 525) if first
-                        else ('Calculate the change in volume.', 870, 825))
+    observations.extend([('Identify the equivalent fractions.', 190, 525),
+                         ('Calculate the change in volume.', 870, 825)])
     for text, x, y in observations:
         draw.text((x, y), text, fill='black', font=font)
+    covered = (850, 807, 1400, 875) if first else (165, 495, 715, 575)
+    draw.rectangle(covered, fill=(174, 125, 93) if desk_lamp else 'white')
+    if desk_lamp:
+        # White paper peaks below the old browser threshold on both sides.
+        # Otsu sees only the brighter half as a page; text spans the shadow.
+        exposure = .20 + .29 * np.clip((np.arange(image.width) - 710) / 120, 0, 1)
+        if not first:
+            exposure = exposure[::-1]
+        image = Image.fromarray((np.asarray(image) * exposure[None, :, None]).astype(np.uint8))
     data = io.BytesIO()
     image.save(data, format='PNG')
     return base64.b64encode(data.getvalue()).decode()
 
 
-def test_real_detector_merges_complementary_paper_and_reads_it_after_restart(tmp_path):
+def test_dim_light_correction_preserves_original_coordinates_and_unreadable_frames():
+    from home_study_agent.local_ocr.service import _prepare_page
+    raw = base64.b64decode(paper(first=True, desk_lamp=True))
+    frame = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    prepared, quality, color = _prepare_page(frame)
+    assert frame.max() < 135
+    assert prepared.shape == color.shape == frame.shape
+    assert np.array_equal(color, frame)
+    assert quality['transforms']['illumination_compensated']
+    assert quality['transforms']['crop_skipped_shadow_ink']
+    assert quality['transforms']['frame_to_prepared'] == np.eye(3).tolist()
+    assert 'page_boundary_uncertain' in quality['issues']
+    for value in (3, 75):
+        _, quality, _ = _prepare_page(np.full((240, 320, 3), value, np.uint8))
+        assert not quality['transforms']['illumination_compensated']
+        assert not quality['passed'] and 'content_unverifiable' in quality['issues']
+
+
+@pytest.mark.parametrize('desk_lamp', [False, True], ids=['even-light', 'dim-side-shadow'])
+def test_real_detector_merges_complementary_paper_and_reads_it_after_restart(tmp_path, desk_lamp):
     token = str(uuid4())
     with client_for(tmp_path) as client:
         monitor_route, _, generation = start_homework(client)
         route = monitor_route + '/previews'
         def read(first):
             response = client.post(route, json={
-                'image_base64': paper(first=first), 'client_action_id': str(uuid4()),
+                'image_base64': paper(first=first, desk_lamp=desk_lamp), 'client_action_id': str(uuid4()),
                 'expected_generation': generation, 'expected_lease_id': 'preview-lease',
                 'expected_phase': 'homework_capture', 'page_token': token,
             })

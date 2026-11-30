@@ -1,0 +1,73 @@
+from ipaddress import ip_address
+from typing import Annotated, Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
+
+from .parent_assisted_pages import AssistedPageError, ParentAssistedPages
+from .parent_auth import ParentSessionRequiredError
+
+
+class AssistedPageInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    session_id: str = Field(min_length=1, max_length=160)
+    preview_ids: list[Annotated[str, Field(min_length=1, max_length=160)]
+                      ] = Field(default_factory=list, max_length=32)
+    artifact_id: Optional[str] = Field(default=None, min_length=1, max_length=160)
+    expected_count: Optional[Annotated[StrictInt, Field(ge=1, le=100)]] = None
+    expected_question_numbers: list[Annotated[StrictInt, Field(ge=1, le=100)]] = Field(
+        default_factory=list, max_length=100)
+    whole_page_assisted: Literal[True]
+    parent_confirms_same_page: bool = Field(default=False, strict=True)
+    helper: Literal['mother', 'father', 'guardian'] = 'guardian'
+    subject: str = Field(default='', max_length=40)
+    client_action_id: str = Field(min_length=8, max_length=200)
+
+
+def create_router(database, parent_auth, require_local_session):
+    pages = ParentAssistedPages(database)
+
+    def guard(request: Request):
+        require_local_session(request)
+        try:
+            local = request.client and ip_address(request.client.host).is_loopback
+        except ValueError:
+            local = False
+        if not local:
+            raise HTTPException(403, detail={'code': 'LOCAL_ONLY'})
+        try:
+            parent_auth.require(request.headers.get('X-HSC-Parent'))
+        except ParentSessionRequiredError:
+            raise HTTPException(401, detail={'code': 'PARENT_SESSION_REQUIRED'}) from None
+
+    def authorize(request: Request, response: Response):
+        guard(request)
+        response.headers['Cache-Control'] = 'no-store'
+
+    def call(function, *args):
+        try:
+            return function(*args)
+        except AssistedPageError as error:
+            code = str(error)
+            status = 404 if code.endswith('NOT_FOUND') else 422 if code.endswith(('INVALID', 'REQUIRED')) else 409
+            raise HTTPException(status, detail={'code': code}) from None
+
+    router = APIRouter(prefix='/v1/parent/children/{child_id}/mistake-learning', dependencies=[Depends(authorize)])
+
+    @router.get('/assisted-page-previews')
+    def previews(child_id: str, session_id: Optional[str] = None, offset: int = Query(default=0, ge=0)):
+        return call(pages.previews, child_id, session_id, offset)
+
+    @router.get('/assisted-pages')
+    def history(child_id: str):
+        return call(pages.read, child_id)
+
+    @router.get('/assisted-pages/{page_id}')
+    def detail(child_id: str, page_id: str):
+        return call(pages.read, child_id, page_id)
+
+    @router.post('/assisted-pages')
+    def save(child_id: str, payload: AssistedPageInput, request: Request):
+        return call(pages.save, child_id, payload.model_dump(), lambda: guard(request))
+
+    return router

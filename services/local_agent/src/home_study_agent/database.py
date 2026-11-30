@@ -646,6 +646,29 @@ CREATE TABLE IF NOT EXISTS tutor_turn (
   client_action_id TEXT NOT NULL UNIQUE
 );
 
+CREATE TABLE IF NOT EXISTS lesson_teaching_note (
+  note_id TEXT PRIMARY KEY,
+  child_id TEXT NOT NULL REFERENCES child_profile(child_id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES daily_session(session_id) ON DELETE CASCADE,
+  subject TEXT NOT NULL,
+  source_kind TEXT NOT NULL CHECK(source_kind IN ('tutor','mistake')),
+  source_id TEXT NOT NULL,
+  source_hash TEXT NOT NULL,
+  tutor_turn_id TEXT REFERENCES tutor_turn(turn_id) ON DELETE CASCADE,
+  content_json TEXT NOT NULL,
+  consent_hash TEXT NOT NULL,
+  consulted_json TEXT NOT NULL,
+  is_pending INTEGER NOT NULL CHECK(is_pending IN (0,1)),
+  superseded_by TEXT,
+  UNIQUE(source_kind, source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lesson_teaching_note_scope ON lesson_teaching_note(child_id,subject,is_pending,superseded_by);
+CREATE TABLE IF NOT EXISTS lesson_teaching_note_disposition (
+  note_id TEXT NOT NULL REFERENCES lesson_teaching_note(note_id) ON DELETE CASCADE,
+  turn_id TEXT PRIMARY KEY REFERENCES tutor_turn(turn_id) ON DELETE CASCADE,
+  action TEXT NOT NULL CHECK(action IN ('dismiss','reopen'))
+);
+
 CREATE TABLE IF NOT EXISTS strategy_experiment (
   experiment_id TEXT PRIMARY KEY,
   child_id TEXT NOT NULL REFERENCES child_profile(child_id),

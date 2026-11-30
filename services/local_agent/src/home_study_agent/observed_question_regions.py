@@ -1,0 +1,224 @@
+"""Same-frame evidence for observed, ungraded questions in stable document revisions."""
+import json
+import re
+from hashlib import sha256
+
+from .document_page_question_inventory import inventory_page_questions
+from .local_ocr.text_geometry import validate
+
+
+def ensure_schema(c):
+    c.executescript('''
+        CREATE TABLE IF NOT EXISTS observed_question_source_region(
+            occurrence_id TEXT PRIMARY KEY REFERENCES observed_question_occurrence(occurrence_id) ON DELETE CASCADE,
+            receipt_json TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS observed_page_inventory_revision(
+            revision_id TEXT PRIMARY KEY REFERENCES document_page_revision(revision_id) ON DELETE CASCADE);
+    ''')
+
+
+def _local_source(c, revision_id, artifact_id, child_id):
+    row=c.execute('''SELECT r.content_sha256,a.session_id,a.client_action_id,a.extracted_text,a.details_json
+        FROM document_page_revision r JOIN capture_artifact a ON a.artifact_id=r.artifact_id
+          AND a.child_id=r.child_id AND a.session_id=r.session_id
+        JOIN document_monitor_session m ON m.monitor_id=r.monitor_id AND m.child_id=r.child_id AND m.session_id=r.session_id
+        WHERE r.revision_id=? AND r.child_id=? AND a.artifact_id=? AND a.artifact_type='document_ocr'
+          AND a.status IN ('completed','quality_warning')''',(revision_id,child_id,artifact_id)).fetchone()
+    if not row:
+        return None
+    details=json.loads(row['details_json'] or '{}')
+    if not isinstance(details,dict) or details.get('monitor_capture_kind','single_frame')!='single_frame':
+        return None
+    pipeline=details.get('local_pipeline') or {}
+    frame=details.get('monitor_frame_sha256')
+    if not isinstance(pipeline,dict) or not isinstance(frame,str) or not re.fullmatch('[0-9a-f]{64}',frame) or pipeline.get('image_sha256')!=frame:
+        return None
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ocr_job'").fetchone():
+        return None
+    required={'request_id','artifact_id','child_id','session_id','status','owner_key','parent_artifact_id',
+              'publication_started','monitor_generation','image_hash','result_json'}
+    if not required<={r[1] for r in c.execute('PRAGMA table_info(ocr_job)')}:
+        return None
+    jobs=c.execute('''SELECT result_json FROM ocr_job WHERE request_id=? AND artifact_id=? AND child_id=?
+        AND session_id=? AND status='completed' AND owner_key!='isolated' AND parent_artifact_id IS NULL
+        AND publication_started=1 AND monitor_generation=? AND image_hash=?''',
+        ('pipeline:'+row['client_action_id'],artifact_id,child_id,row['session_id'],details.get('monitor_generation'),frame)).fetchall()
+    if len(jobs)!=1:
+        return None
+    result=json.loads(jobs[0]['result_json'] or '{}')
+    if not isinstance(result,dict) or result.get('question_blocks')!=pipeline.get('question_blocks'):
+        return None
+    lines=result.get('lines')
+    geometry=result.get('text_geometry')
+    if not isinstance(lines,list) or not lines or lines!=details.get('lines') or geometry!=pipeline.get('text_geometry'):
+        return None
+    text=row['extracted_text']
+    if not isinstance(text,str) or text!='\n'.join(x['text'] for x in lines):
+        return None
+    normalized='\n'.join(line.strip() for line in text.splitlines() if line.strip())[:12000]
+    if sha256(normalized.encode()).hexdigest()!=row['content_sha256']:
+        return None
+    validate(geometry,lines,frame_sha256=frame,text=text)
+    return dict(result=result,source_id=artifact_id,frame_sha256=frame)
+
+
+def _question_receipts(source):
+    result=source['result']
+    lines=result['lines']
+    geometry=result['text_geometry']
+    found={}
+    for question in inventory_page_questions([source])['questions']:
+        region=question.get('region')
+        if not region:
+            continue
+        left,top,width,height=(region[k] for k in ('x','y','width','height'))
+        indices=[]
+        for original in question['question_text'].splitlines():
+            hits=[i for i,line in enumerate(lines) if line['text'].strip()==original.strip()
+                  and all(left<=x<=left+width and top<=y<=top+height for x,y in line['box'])]
+            if len(hits)!=1 or hits[0] in indices:
+                break
+            indices.append(hits[0])
+        else:
+            polygons=[geometry['lines'][i]['frame_polygon'] for i in indices]
+            if not polygons:
+                continue
+            xs,ys=zip(*(p for polygon in polygons for p in polygon))
+            text='\n'.join(lines[i]['text'].strip() for i in indices)
+            found[text]=dict(number=question['number'],section=question['section'],
+                line_indices=indices,confidence=min(float(lines[i]['confidence']) for i in indices),
+                region=dict(coordinate_space='original_frame_pixels',frame_size=geometry['frame_size'],
+                            frame_sha256=source['frame_sha256'],geometry_sha256=geometry['geometry_sha256'],
+                            xyxy=[min(xs),min(ys),max(xs),max(ys)],line_polygons=polygons))
+    return found
+
+
+def projected_questions(c, revision_id, artifact_id, child_id):
+    try:
+        source=_local_source(c,revision_id,artifact_id,child_id)
+        return _question_receipts(source) if source else {}
+    except (TypeError,ValueError,KeyError,IndexError,OverflowError):
+        # Malformed/legacy receipts cannot grant a new projection. Existing
+        # independently observed blocks retain their original read rules.
+        return {}
+
+
+def _same_wrapped_words(text):
+    # Chinese headings may have a layout space (例 2), and line endings
+    # change between photographs. Retain case and spaces inside Latin
+    # identifiers/numbers, e.g. '1 2' cannot turn into '12'.
+    return re.sub(r'(?<![A-Za-z0-9])[ \t]+|[ \t]+(?![A-Za-z0-9])','',text.replace('\n',''))
+
+
+def verified_occurrences(c, revision_id, artifact_id, child_id):
+    """Return bound IDs and independently valid same-revision observations."""
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observed_question_source_region'").fetchone():
+        return set(),{}
+    rows=c.execute('''SELECT o.occurrence_id,q.canonical_text,q.question_fingerprint,s.receipt_json
+        FROM observed_question_occurrence o JOIN observed_question q ON q.question_id=o.question_id AND q.child_id=o.child_id
+        JOIN observed_question_source_region s ON s.occurrence_id=o.occurrence_id
+        WHERE o.revision_id=? AND o.artifact_id=? AND o.child_id=?''',(revision_id,artifact_id,child_id)).fetchall()
+    expected=projected_questions(c,revision_id,artifact_id,child_id) if rows else {}
+    valid={}
+    for row in rows:
+        text=row['canonical_text']
+        # Different observations of the same wording can wrap the printed
+        # lines differently. Match only soft line breaks; number, units,
+        # negations, case and punctuation remain significant.
+        candidates=[(raw,proof) for raw,proof in expected.items()
+                    if _same_wrapped_words(raw)==_same_wrapped_words(text)]
+        if len(candidates)!=1:
+            continue
+        raw,proof=candidates[0]
+        try:
+            recorded=json.loads(row['receipt_json'])
+        except (TypeError,ValueError):
+            continue
+        if (proof and proof==recorded and sha256(re.sub(r'\s+','',text).casefold().encode()).hexdigest()==row['question_fingerprint']):
+            valid[row['occurrence_id']]=dict(number=proof['number'],question_text=raw,
+                occurrence_id=row['occurrence_id'],region=proof['region'])
+    return {row['occurrence_id'] for row in rows},valid
+
+
+def occurrence_supported(c, cache, child_id, revision_id, artifact_id, occurrence_id, question, page_text):
+    """Modern region proofs must still verify; legacy contiguous evidence keeps its original rule."""
+    key=(child_id,revision_id,artifact_id)
+    if key not in cache:
+        cache[key]=verified_occurrences(c,revision_id,artifact_id,child_id)
+    bound,valid=cache[key]
+    if occurrence_id in bound:
+        return occurrence_id in valid and _same_wrapped_words(valid[occurrence_id]['question_text'])==_same_wrapped_words(question)
+    return re.sub(r'\s+','',question).casefold() in re.sub(r'\s+','',page_text).casefold()
+
+
+def select_for_review(c, child_id, revision_id, artifact_id, transcript):
+    from .document_page_question_inventory import printed_example_heading
+    from unicodedata import normalize
+    speech=normalize('NFKC',transcript or '')
+    numerals='0-9零〇一二两三四五六七八九十百'
+    digits=rf'[{numerals}]+'
+    pattern=rf'第\s*({digits})\s*(?:道|个)?\s*题|(?<!举)例\s*(?:题)?\s*({digits})(?![{numerals}])'
+    mentioned=[m[1] or m[2] for m in re.finditer(pattern,speech)]
+    points=bool(re.search(r'这(?:一)?(?:道|个)?题|那(?:一)?(?:道|个)题',speech))
+    if re.search(rf'第\s*{digits}\s*(?:小题|小问|问)',speech):
+        return 'ambiguous',None
+    if not mentioned and not points:
+        return 'page',None
+    if re.search(rf'{digits}\s*(?:、|和|与|到|至|及|跟|或)\s*(?:第|例)?\s*{digits}\s*(?:道)?题',speech):
+        return 'ambiguous',None
+    numbers=set()
+    for token in mentioned:
+        label=printed_example_heading('例'+token.replace('两','二'))
+        if not label:
+            return 'unavailable',None
+        numbers.add(label[0])
+    if len(numbers)>1:
+        return 'ambiguous',None
+    _,valid=verified_occurrences(c,revision_id,artifact_id,child_id)
+    rows=[row for row in valid.values() if not numbers or row['number'] in numbers]
+    if not numbers:
+        # "This question" cannot choose a surviving fragment on a mixed page.
+        if len(rows)==1:
+            source=_local_source(c,revision_id,artifact_id,child_id)
+            if not source:
+                return 'unavailable',None
+            observed=inventory_page_questions([source])
+            if observed['partial_questions'] or any(p['reason']!='question_total_unconfirmed' for p in observed['pending']):
+                return 'ambiguous',None
+            located=set(verified_line for proof in _question_receipts(source).values() for verified_line in proof['line_indices'])
+            for index,line in enumerate(source['result']['lines']):
+                other=line['text'].strip()
+                if index not in located and (printed_example_heading(other) or re.search(r'[？?]|^第.{1,4}题|^\d+[.、）)]',other)):
+                    return 'ambiguous',None
+    if len(rows)!=1:
+        return ('ambiguous' if rows else 'unavailable'),None
+    return 'selected',{k:rows[0][k] for k in ('number','question_text','occurrence_id')}
+
+
+def cloud_blocks_selected_review(c, fallback, selected, child_id, session_id):
+    """A transport failure alone need not hide an already proved local question."""
+    if not isinstance(fallback,dict):
+        return True
+    status=fallback.get('status') or fallback.get('state')
+    if status!='blocked':
+        return bool(fallback and status not in {'not_needed','completed','skipped','needs_review'})
+    if not selected or fallback.get('reason') not in {
+            'DOCUMENT_VISION_NETWORK_ERROR','DOCUMENT_VISION_TIMEOUT','DOCUMENT_VISION_RATE_LIMITED'}:
+        return True
+    from .document_vision import PRIVACY_GATE_VERSION
+    privacy=fallback.get('privacy')
+    provenance=fallback.get('provenance')
+    if (not isinstance(privacy,dict) or set(privacy)!={
+            'gate_version','original_frame_uploaded','raw_image_stored','video_uploaded',
+            'transmission_attempted','provider_response_received','uploaded'}
+            or privacy.get('gate_version')!=PRIVACY_GATE_VERSION
+            or any(privacy.get(k) is not False for k in ('original_frame_uploaded','raw_image_stored','video_uploaded'))
+            or any(type(privacy.get(k)) is not bool for k in ('transmission_attempted','provider_response_received'))
+            or privacy['uploaded']!=('page_region_binary_ink' if privacy['provider_response_received'] else None)
+            or not isinstance(provenance,dict) or provenance.get('source')!='qwen_vl'
+            or provenance.get('local_text_preserved') is not True):
+        return True
+    authorized=c.execute("""SELECT 1 FROM daily_session ds JOIN privacy_preference p ON p.singleton_id=1
+        WHERE ds.session_id=? AND ds.child_id=? AND ds.status='active' AND ds.state='study'
+        AND ds.ended_at IS NULL AND p.cloud_model_text_allowed=1""",(session_id,child_id)).fetchone()
+    return not bool(authorized)

@@ -119,6 +119,20 @@ describe('native print and PDF lifecycle', () => {
     expect((await handler(event, request)).status).toBe('failed')
     expect(native.printing).not.toHaveBeenCalled();expect(native.windows[0].destroyed).toBe(true)
   })
+  it('explains how to set up the default printer and accepts a manual retry', async () => {
+    const { handler, event } = setup()
+    native.printing.mockImplementationOnce((_options, callback) => callback(false, 'No printers available on the network'))
+    expect(await handler(event, request)).toEqual({ status: 'failed', error: expect.stringContaining('设为默认打印机') })
+    expect(native.printing).toHaveBeenCalledTimes(1)
+    expect(await handler(event, request)).toEqual({ status: 'submitted' })
+    expect(native.printing).toHaveBeenCalledTimes(2)
+  })
+  it('reports a system printer enumeration failure without claiming a queued job', async () => {
+    const { handler, event } = setup()
+    native.printing.mockImplementationOnce((_options, callback) => callback(false, 'Failed to enumerate printers'))
+    expect(await handler(event, request)).toMatchObject({status:'failed',error:expect.stringContaining('无法读取系统打印机列表')})
+    expect(native.printing).toHaveBeenCalledTimes(1)
+  })
   it('reports scope, layout and spool failures without recording document or printer text', async () => {
     const observe = vi.fn()
     const { handler, event } = setup(observe)

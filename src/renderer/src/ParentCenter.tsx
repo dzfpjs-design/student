@@ -1,3 +1,5 @@
+import { ParentReviewCourse } from './ParentReviewCourse'
+import { ParentAssistedPage } from './ParentAssistedPage'
 import { TutorExplanationSettingsPanel } from './TutorExplanationSettingsPanel'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { COSYVOICE_DEFAULT_MODEL, supportsCompanionVoice } from '../../shared/cosyvoice-catalog'
@@ -302,6 +304,7 @@ export function ParentCenter({ children, model, onClose, draftHost: externalDraf
           {error && <div className="tutor-error">{error}</div>}
           <nav className="parent-section-nav" aria-label="家长中心分区">
             <a href="#parent-overview">学习概览</a>
+            <a href="#parent-review-courses">课程管理</a>
             <a href="#parent-reports">报告与日志</a>
             <a href="#parent-settings" onClick={() => { if (advancedSettings.current) advancedSettings.current.open = true }}>设备与设置</a>
           </nav>
@@ -312,9 +315,12 @@ export function ParentCenter({ children, model, onClose, draftHost: externalDraf
               </button>
             ))}
           </div>
+          {selectedChildId && <div id="parent-review-courses"><ParentReviewCourse key={selectedChildId} childId={selectedChildId}/></div>}
           {selectedChild && <button type="button" className="secondary-button" onClick={() => {
             if (requestParentDraftNavigation()) setPrintChildId(selectedChild.child_id)
           }}>打印错题本</button>}
+          {selectedChild && <ParentAssistedPage key={selectedChild.child_id} child={selectedChild}
+            today={view.today.items.find(item => item.child.child_id === selectedChild.child_id)?.session ?? undefined} />}
           <ParentFamilyWorkQueue audience="parent-decisions" children={profiles} request={requestParentLocal} onOpen={openWork} refreshToken={reportDeliveryRefresh}
             onAuthNeeded={requireParentAuth} />
           <TodayOverview today={view.today} selectedChildId={selectedChildId} busy={busy} onSelectChild={setSelectedChildId} onRetryReport={retryReport} />

@@ -924,7 +924,9 @@ class LocalMediaAI:
         merged["messages"] = list(dict.fromkeys(merged.get("messages", [])))
         for issue in pipeline.get("issues", []):
             if issue not in capture_quality.get("issues", []):
-                merged["messages"].append(f"OCR预处理提示：{issue}。请人工确认页面。")
+                message = ("阴影影响了页边定位，已保留完整画面识别，请对照原页核对。"
+                           if issue == "page_boundary_uncertain" else f"OCR预处理提示：{issue}。请人工确认页面。")
+                merged["messages"].append(message)
         merged["passed"] = not merged["issues"]
         merged["pipeline_metrics"] = pipeline.get("metrics", {})
         merged["pipeline_transforms"] = pipeline.get("transforms", {})

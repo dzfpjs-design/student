@@ -123,6 +123,7 @@ def source_pipeline(client,g,db):
 def client_fixture(env,tmp_path,monkeypatch):
     db,_=env;monkeypatch.setenv('HSC_DATA_DIR',str(tmp_path));monkeypatch.setenv('HSC_DATABASE_PATH',str(db.path))
     settings=Settings(data_dir=tmp_path,database_path=db.path,maintenance_enabled=False,
+        tutor_explanation_api_key='SYNTHETIC_TUTOR_ONLY',tutor_explanation_base_url='https://synthetic.invalid/v1',
         model_api_key='SYNTHETIC_NO_REAL_ACCOUNT',model_base_url='https://synthetic.invalid',fallback_model_api_key=None)
     g=PrivacyGateway(settings)
     return db,g,TestClient(create_app(settings,model_gateway=g))

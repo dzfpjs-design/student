@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from home_study_agent.app import create_app
 from home_study_agent.config import Settings
 from home_study_agent.model_gateway import ModelResult
-from test_realtime_native_curriculum import CHILD, KEY, TOKEN, native_voice, propose, signed_post
+from test_realtime_native_curriculum import CHILD, KEY, TOKEN, native_voice, propose, signed_post, teach
 
 
 class Gateway:
@@ -48,6 +48,7 @@ def test_native_followup_requires_claim_and_frozen_source(tmp_path, monkeypatch)
                    'client_action_id': action['tutor_request_action_id']}
         before = len(gateway.requests)
         assert client.post(root + '/tutor-followup', json=payload).status_code == 409
+
         assert len(gateway.requests) == before
         claimed = signed_post(client, root, 'client', {**identity, 'phase': 'claim', 'dispatch_id': dispatch['dispatch_id']})
         assert claimed['status'] == 'claimed'
@@ -96,3 +97,95 @@ def test_native_followup_requires_claim_and_frozen_source(tmp_path, monkeypatch)
         assert client.put('/v1/parent/privacy', headers={'X-HSC-Parent': parent['parent_token']},
                           json={'cloud_model_text_allowed': False}).status_code == 200
         assert client.post(root + '/tutor-followup', json=payload).status_code == 409
+
+
+def test_grade_four_quantity_clarification_and_same_problem_followup(tmp_path):
+    child = 'child-primary-4'
+    question = '求速度的话，1000米除什么？'
+    clarification = '如果这一千米是总路程，还要知道走了多长时间。题目给的时间是多少？'
+    supplement = '五分钟。我还是不知道谁是被除数。'
+    coaching = '一千米是五分钟合起来走的路程。把五分钟看成五份，每份是一分钟。总路程分成五份，所以一千是被除数，五是除数。'
+
+    class QuantityGateway(Gateway):
+        def independent_provider(self, excluded_provider):
+            assert excluded_provider == 'deepseek'
+            return 'qwen', 'mock-verifier'
+
+        async def complete_on_provider(self, provider, request):
+            assert provider == 'qwen'
+            self.requests.append(request)
+            assert 'METHOD_ONLY' in request[0]['content']
+            assert '可见板书' in request[1]['content']
+            return ModelResult(content='METHOD_ONLY', provider=provider, model='mock-verifier', latency_ms=1)
+
+        async def complete(self, request):
+            self.requests.append(request)
+            if request.request_type == 'tutor_whole_explanation_check':
+                assert '等待孩子补充必要条件时也不要求例题' in request[0]['content']
+                content = {'applicability': 'not_needed', 'reason': 'missing_information'}
+            else:
+                assert '被除数、谁是除数' in request[0]['content']
+                assert '不猜数值' in request[0]['content']
+                if len(request.messages) == 3:
+                    assert question in request[2]['content'] and supplement in request[1]['content']
+                    narration = coaching
+                    block = {'kind': 'table', 'columns': ['量', '角色'],
+                             'rows': [['1000米', '总路程'], ['5分钟', '5份']]}
+                else:
+                    assert question in request[1]['content']
+                    narration = clarification
+                    block = {'kind': 'question', 'text': '题目给的时间是多少？'}
+                content = {'blackboard': {'title': '题目中的量', 'segments': [{'narration': narration, 'blocks': [block]}]}}
+            return ModelResult(content=json.dumps(content, ensure_ascii=False), provider='deepseek',
+                               model='mock-deepseek-tutor', latency_ms=1)
+
+    gateway = QuantityGateway()
+    settings = Settings(data_dir=tmp_path, database_path=tmp_path / 'quantity.db', session_token=TOKEN,
+                        native_launch_attestation_key=KEY, maintenance_enabled=False, agent_runtime_enabled=True)
+    app = create_app(settings, model_gateway=gateway)
+    headers = {'X-HSC-Session': TOKEN}
+    with TestClient(app, client=('127.0.0.1', 50000), headers=headers) as client:
+        parent = client.post('/v1/parent/setup', json={'pin': '8264'}).json()
+        assert client.put('/v1/parent/privacy', headers={'X-HSC-Parent': parent['parent_token']},
+                          json={'cloud_model_text_allowed': True, 'cloud_audio_allowed': True}).status_code == 200
+        session = client.post('/v1/sessions', json={'child_id': child, 'client_action_id': 'quantity-session'}).json()
+        root = '/v1/sessions/' + session['session_id']
+
+        def claim(key, words, relation):
+            identity = native_voice(client, root, key, words, child=child)
+            dispatch = propose(client, root, identity, 'learning.explain', {
+                'subject': '数学', 'question_source': 'spoken_request', 'question_relation': relation,
+                'support_level': 6})['client_dispatch']
+            assert signed_post(client, root, 'client', {**identity, 'phase': 'claim',
+                               'dispatch_id': dispatch['dispatch_id']})['status'] == 'claimed'
+            return identity, dispatch
+
+        identity, dispatch = claim('quantity', question, 'new')
+        first = teach(client, root, identity, dispatch)
+        assert first['answer'] == clarification and first['verification_status'] == 'cross_provider_method_agreed'
+        assert first['output_envelope']['result']['blackboard']['source'] == 'model_structured'
+        assert first['output_envelope']['example_quality']['status'] == 'not_needed'
+
+        identity, dispatch = claim('quantity-supplement', supplement, 'followup')
+        action = dispatch['turn']['action']
+        assert action['tutor_followup_binding']['turn_id'] == first['turn_id']
+        payload = {'source_turn_id': first['turn_id'], 'question': supplement,
+                   'client_action_id': action['tutor_request_action_id']}
+        result = client.post(root + '/tutor-followup', json=payload)
+        assert result.status_code == 200, result.text
+        followup = result.json()
+        assert followup['answer'] == coaching
+        assert followup['output_envelope']['ordinary_followup_source']['turn_id'] == first['turn_id']
+        assert gateway.requests[-1][1]['content'].count(question) == 1
+        receipt = {'capability': 'learning.explain', 'execution_location': 'local_model', 'action_type': 'ask_tutor',
+                   'status': 'completed', 'completed_at': datetime.now(timezone.utc).isoformat(),
+                   'output': {'tutor_turn_id': followup['turn_id'], 'blackboard_present': True}}
+        completed = signed_post(client, root, 'client', {**identity, 'phase': 'complete', 'dispatch_id': dispatch['dispatch_id'],
+            'final_response': followup['answer'], 'tool_status': 'completed', 'result': {'execution_receipt': receipt}})
+        assert completed['execution']['status'] == 'completed'
+
+    calls = len(gateway.requests)
+    with TestClient(create_app(settings, model_gateway=gateway), client=('127.0.0.1', 50000), headers=headers) as client:
+        replay = client.post(root + '/tutor-followup', json=payload)
+        assert replay.status_code == 200 and replay.json()['turn_id'] == followup['turn_id'], replay.text
+        assert len(gateway.requests) == calls

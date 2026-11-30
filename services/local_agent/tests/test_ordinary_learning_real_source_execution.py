@@ -65,6 +65,7 @@ def real_source(env,tmp_path,monkeypatch):
     monkeypatch.setenv('HSC_DATA_DIR',str(tmp_path));monkeypatch.setenv('HSC_DATABASE_PATH',str(db.path))
     settings=Settings(data_dir=tmp_path,database_path=db.path,maintenance_enabled=False,
         model_api_key='SYNTHETIC_NO_REAL_ACCOUNT',model_base_url='https://synthetic.invalid',
+        tutor_explanation_api_key='SYNTHETIC_TUTOR_ONLY',tutor_explanation_base_url='https://synthetic.invalid/v1',
         fallback_model_api_key=None)
     gateway=OriginalGatewayWithControlledTransport(settings)
     app=create_app(settings,model_gateway=gateway)

@@ -110,7 +110,7 @@ export class TutorPlaybackController {
     // A reload never starts speech or retries a write automatically.
   }
 
-  present(turnId: string, presentation: TutorBlackboardPresentation, policy: CompanionSpeechOptions): Promise<void> {
+  present(turnId: string, presentation: TutorBlackboardPresentation, policy: CompanionSpeechOptions, replayFinished = false): Promise<void> {
     this.stopAudio()
     this.textOnlyDisplay = null
     const lease = this.lease
@@ -131,7 +131,11 @@ export class TutorPlaybackController {
       }
       if (!this.valid(lease)) return
       this.publish(state)
-      if (state.status === 'playback_finished') return
+      if (state.status === 'playback_finished') {
+        if (!replayFinished) return
+        state = await this.write('control', { ...this.binding(state), command: 'restart' })
+        if (!this.valid(lease)) return
+      }
       state = await this.write('control', { ...this.binding(state), command: 'resume' })
       if (this.valid(lease)) this.play(state, lease)
     }).catch(error => { if (this.valid(lease)) this.fail(); throw error })
@@ -156,6 +160,10 @@ export class TutorPlaybackController {
       if (command === 'resume' && this.valid(lease) && state.status === 'playing') this.play(state, lease)
       return state
     }).catch(error => { if (this.valid(lease)) this.fail(); throw error })
+  }
+
+  isPlaying(turnId: string): boolean {
+    return this.checkpoint?.turn_id === turnId && this.checkpoint.status === 'playing'
   }
 
   interrupt(): void {

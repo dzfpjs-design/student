@@ -549,6 +549,12 @@ class PrivacyLifecycleService:
             payload["cloud_transmission_allowed"] = False
             from .mistake_learning_privacy import export_learning
             payload['mistake_learning'] = export_learning(connection, child_id)
+            from .proactive_plan import export_course_data
+            payload['proactive_courses'] = export_course_data(connection, child_id)
+            payload['lesson_teaching_notes'] = self._optional_rows(connection, 'lesson_teaching_note', child_id)
+            if self._table_exists(connection, 'lesson_teaching_note_disposition'):
+                payload['lesson_teaching_preferences'] = self._rows(connection, '''SELECT d.* FROM lesson_teaching_note_disposition d
+                    JOIN lesson_teaching_note n USING(note_id) WHERE n.child_id=?''', (child_id,))
             if self._table_exists(connection, 'kg_parent_textbook_form_draft'):
                 from .knowledge_graph.parent_textbook_drafts import ParentTextbookDraftService
                 payload['parent_textbook_drafts'] = ParentTextbookDraftService(self.database).export(connection, child_id)
@@ -643,6 +649,8 @@ class PrivacyLifecycleService:
                     WHERE child_id=? AND request_id LIKE 'document-preview:%'""", (child_id,)).fetchone()[0]
                     if self._table_exists(connection, "ocr_job") else 0,
                 "learning_session_closure": self._optional_count(connection, "learning_session_closure", child_id),
+                "proactive_courses": self._optional_count(connection, "proactive_plan", child_id),
+                "proactive_practice_items": self._optional_count(connection, "proactive_practice_item", child_id),
                 "agent_proactive_prompts": self._optional_count(connection, "agent_proactive_prompt", child_id),
                 "safety_events": self._count(connection, "child_safety_event", child_id),
                 "state_events": self._count(connection, "child_state_event", child_id),
@@ -841,6 +849,8 @@ class PrivacyLifecycleService:
                 review_counts['mistake_source_revision'] = connection.execute(
                     'DELETE FROM mistake_source_revision WHERE artifact_id=? AND child_id=?',
                     (artifact_id, artifact['child_id'])).rowcount
+            from .proactive_plan import purge_course_data
+            review_counts.update(purge_course_data(connection, artifact['child_id'], 'media', artifact_id))
             connection.execute("DELETE FROM capture_artifact WHERE artifact_id = ?", (artifact_id,))
             counts = {
                 **review_counts,
@@ -1033,7 +1043,8 @@ class PrivacyLifecycleService:
                 from .parent_restore_assets import prepare_original_privacy_erasures
                 owned_privacy_preimages=prepare_original_privacy_erasures(self.database,connection,job)
                 rotate_child(connection, child_id)
-            counts: dict[str, int] = {}
+            from .proactive_plan import purge_course_data
+            counts: dict[str, int] = purge_course_data(connection, child_id, scope)
             if scope in {'media', 'all_history'} and self._table_exists(connection, 'mistake_question_crop'):
                 counts['mistake_question_crop'] = self._delete(
                     connection, 'DELETE FROM mistake_question_crop WHERE child_id=?', child_id)
@@ -1043,6 +1054,19 @@ class PrivacyLifecycleService:
             if scope == 'reports':
                 from .knowledge_source_deletion import export_copies
                 managed_export_hashes = export_copies(self.data_dir, child_id, connection=connection, include_hashes=True)
+            if scope in {'learning','knowledge','media','tutor','all_history'} and self._table_exists(connection, 'lesson_teaching_note'):
+                # Knowledge deletion removes notebook source cases. Independent ordinary-text lessons
+                # survive unless they consulted one of those cases directly or through another note.
+                if scope == 'knowledge':
+                    counts['lesson_teaching_note'] = connection.execute('''DELETE FROM lesson_teaching_note
+                        WHERE note_id IN (WITH RECURSIVE retired(note_id) AS (
+                            SELECT note_id FROM lesson_teaching_note WHERE child_id=? AND source_kind='mistake'
+                            UNION SELECT n.note_id FROM lesson_teaching_note n JOIN json_each(n.consulted_json) p
+                                JOIN retired ON p.value=retired.note_id WHERE n.child_id=?
+                        ) SELECT note_id FROM retired)''', (child_id, child_id)).rowcount
+                else:
+                    counts['lesson_teaching_note'] = self._delete(connection,
+                        "DELETE FROM lesson_teaching_note WHERE child_id=?", child_id)
             if scope in {'learning', 'knowledge', 'media', 'tutor', 'all_history'}:
                 from .knowledge_source_deletion import export_copies
                 managed_export_hashes = export_copies(self.data_dir, child_id, connection=connection, include_hashes=True)
@@ -1966,6 +1990,8 @@ class PrivacyLifecycleService:
             "knowledge": ("pet_multipa_execution_receipts", "pet_speaking_candidate_jobs", "pet_speaking_model_candidates", "knowledge_sources", "knowledge_source_revisions", "curriculum_supply"),
             "all_history": tuple(preview.keys()),
         }[job["scope"]]
+        if job['scope'] in {'learning','knowledge'}:
+            keys += ('proactive_courses','proactive_practice_items')
         if job["scope"] in {"learning", "media"}:
             keys += ("companion_activity_outcomes", "learning_input_revisions", "ocr_reviews",
                      "document_ocr_previews", "document_ocr_preview_jobs")

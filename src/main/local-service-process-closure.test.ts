@@ -9,10 +9,13 @@ const f=vi.hoisted(()=>({children:[]as any[],ports:[]as number[],starts:0,root:'
 vi.mock('electron',()=>({app:{getVersion:()=> '0.1.4',isPackaged:false,getAppPath:()=>process.cwd(),getPath:()=>f.root}}))
 vi.mock('node:child_process',async()=>{const actual=await vi.importActual<any>('node:child_process');return{...actual,spawn:(_exe:string,args:string[],options:any)=>{
  const port=Number(args[args.indexOf('--port')+1]);f.ports.push(port);f.starts++
- const first=f.starts===1,late=f.mode==='startup'&&first,forced=f.mode==='forced'&&first,normalDelay=f.mode==='normal-delay'&&first,durable=f.mode==='durable-finalizer'&&first
+ const first=f.starts===1,late=f.mode==='startup'&&first,forced=f.mode==='forced'&&first,normalDelay=f.mode==='normal-delay'&&first
+ const durableDelay = first ? f.mode === 'application-tail' ? LOCAL_SERVICE_GRACEFUL_SHUTDOWN_TIMEOUT_MS + 1500
+   : f.mode === 'durable-finalizer' ? 3300 : 0 : 0
  const marker=JSON.stringify(join(f.root,'committed-finalizer.txt')),requests=JSON.stringify(join(f.root,'shutdown-count.txt'))
- const script=`const http=require('node:http'),fs=require('node:fs'),{spawn}=require('node:child_process');let held=false;const server=http.createServer((req,res)=>{res.writeHead(req.url==='/v1/runtime/shutdown'?202:200);res.end('{"build_component":"home-study-local-agent","build_version":"0.1.4"}');if(req.url==='/crash'){spawn(process.execPath,['-e','setTimeout(()=>{},1800)'],{stdio:['ignore','inherit','inherit']});setTimeout(()=>process.exit(7),15)}else if(req.url==='/v1/runtime/shutdown'){if(${durable}){fs.appendFileSync(${requests},'1');setTimeout(()=>{fs.writeFileSync(${marker},'committed');server.closeAllConnections();server.close(()=>process.exit(0))},3300)}else if(${late}){if(!held){held=true;spawn(process.execPath,['-e','setTimeout(()=>{},${LOCAL_SERVICE_GRACEFUL_SHUTDOWN_TIMEOUT_MS+3000})'],{stdio:['ignore','inherit','inherit']})}}else if(${durable}){}else if(${normalDelay}){spawn(process.execPath,['-e','setTimeout(()=>{},450)'],{stdio:['ignore','inherit','inherit']});setTimeout(()=>process.exit(0),20)}else if(!${forced})setTimeout(()=>process.exit(0),10)}}).listen(${port},'127.0.0.1');`
- const child=actual.spawn(process.execPath,['-e',script],options)
+ const script=`const http=require('node:http'),fs=require('node:fs'),{spawn}=require('node:child_process');let held=false;const server=http.createServer((req,res)=>{res.writeHead(req.url==='/v1/runtime/shutdown'?202:200);res.end('{"build_component":"home-study-local-agent","build_version":"0.1.4"}');if(req.url==='/crash'){spawn(process.execPath,['-e','setTimeout(()=>{},1800)'],{stdio:['ignore','inherit','inherit']});setTimeout(()=>process.exit(7),15)}else if(req.url==='/v1/runtime/shutdown'){if(${durableDelay}){fs.appendFileSync(${requests},'1');setTimeout(()=>{fs.writeFileSync(${marker},'committed');server.closeAllConnections();server.close(()=>process.exit(0))},${durableDelay})}else if(${late}){if(!held){held=true;spawn(process.execPath,['-e','setTimeout(()=>{},${LOCAL_SERVICE_GRACEFUL_SHUTDOWN_TIMEOUT_MS+3000})'],{stdio:['ignore','inherit','inherit']})}}else if(${normalDelay}){spawn(process.execPath,['-e','setTimeout(()=>{},450)'],{stdio:['ignore','inherit','inherit']});setTimeout(()=>process.exit(0),20)}else if(!${forced})setTimeout(()=>process.exit(0),10)}}).listen(${port},'127.0.0.1');`
+ const earlyExit = f.mode === 'early-exit' && first
+ const child=actual.spawn(process.execPath,['-e',earlyExit ? 'process.exit(7)' : script],options)
  child.once('exit',(code:number|null,signal:string|null)=>{child.__testExit={code,signal}})
  child.once('close',(code:number|null,signal:string|null)=>{child.__testClose={code,signal}})
  f.children.push(child);return child
@@ -23,6 +26,29 @@ const closed=(c:any)=>new Promise<void>(r=>{if(c.__testClose)r();else c.once('cl
 beforeEach(()=>{f.children=[];f.ports=[];f.starts=0;f.root=mkdtempSync(join(tmpdir(),'synthetic-original-child-'));vi.stubEnv('HSC_LOCAL_AGENT_PYTHON',process.execPath);vi.stubEnv('HSC_LOCAL_API_URL','');vi.stubEnv('HSC_RUNTIME_MODE','formal')})
 afterEach(async()=>{if(manager)await manager.stop().catch((error:any)=>{if(!['LOCAL_SERVICE_SHUTDOWN_PENDING','LOCAL_SERVICE_SHUTDOWN_ABNORMAL'].includes(error?.code))throw error});for(const c of f.children)if(!c.__testClose){if(c.exitCode===null&&c.signalCode===null)c.kill('SIGKILL');await closed(c)}manager=null;vi.restoreAllMocks();vi.unstubAllEnvs();rmSync(f.root,{recursive:true,force:true})})
 function fresh(){manager=new LocalServiceManager();manager.setDataEncryptionKey(Buffer.alloc(32,5).toString('base64'));return manager}
+it('initial protected launch recovers after a real pre-ready exit and the replacement stops cleanly',async()=>{
+ f.mode='early-exit';const m=fresh()
+ await m.start({retryClosedStartup:true})
+ expect(f.starts).toBe(2)
+ expect(f.children[0].__testClose).toEqual({code:7,signal:null})
+ expect(m.getRuntime().status).toBe('ready')
+ await m.stop()
+ expect(f.children[1].__testClose).toEqual({code:0,signal:null})
+ expect(m.captureAbnormalShutdownAcknowledgement()).toBeNull()
+ expect(f.starts).toBe(2)
+},9000)
+it('an application quit accepts the original durable finalizer after the shorter service stop deadline',async()=>{
+ f.mode='application-tail'
+ const diagnostics:any[]=[];manager=new LocalServiceManager(event=>diagnostics.push(event))
+ manager.setDataEncryptionKey(Buffer.alloc(32,5).toString('base64'))
+ await manager.start()
+ await manager.stop({applicationQuit:true})
+ expect(readFileSync(join(f.root,'committed-finalizer.txt'),'utf8')).toBe('committed')
+ expect(readFileSync(join(f.root,'shutdown-count.txt'),'utf8')).toBe('1')
+ expect(f.children[0].__testClose).toEqual({code:0,signal:null})
+ expect(diagnostics.filter(event=>event.event==='force_stop')).toHaveLength(0)
+ expect(f.starts).toBe(1)
+},LOCAL_SERVICE_GRACEFUL_SHUTDOWN_TIMEOUT_MS+8000)
 it('quit metadata process_closed follows the real original stdio close rather than exit',async()=>{
  f.mode='normal-delay';const events:any[]=[];manager=new LocalServiceManager(event=>events.push(event));manager.setDataEncryptionKey(Buffer.alloc(32,5).toString('base64'));await manager.start();const child=f.children[0]
  const exited=new Promise<void>(resolve=>child.once('exit',()=>resolve())),stopping=manager.stop();await exited

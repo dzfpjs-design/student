@@ -209,3 +209,19 @@
 .tutor-explanation-settings label:not(.tutor-explanation-confirm) { display: grid; gap: .3rem; }
 .tutor-explanation-settings input:not([type="checkbox"]) { width: 100%; min-width: 0; }
 .tutor-explanation-confirm { display: flex; align-items: flex-start; gap: .5rem; }
+
+.assisted-page-panel { display: grid; justify-items: start; gap: .75rem; }
+.assisted-page-panel h2, .assisted-page-panel h4 { margin: 0; }
+.assisted-page-desk, .assisted-page-desk form { display: grid; gap: 1rem; width: 100%; min-width: 0; }
+.assisted-page-desk fieldset, .assisted-page-receipt { min-width: 0; margin: 0; padding: .9rem; border: 1px solid #d9e4df; border-radius: .75rem; }
+.assisted-page-desk legend { padding-inline: .3rem; font-weight: 650; }
+.assisted-page-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .8rem; }
+.assisted-page-fields label, .assisted-page-desk > label { display: grid; gap: .35rem; }
+.assisted-page-fields input, .assisted-page-desk select { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+.assisted-page-frames { display: grid; max-height: 22rem; overflow: auto; }
+.assisted-page-frame, .assisted-page-attest { display: flex; align-items: baseline; gap: .6rem; padding-block: .6rem; }
+.assisted-page-frame { border-bottom: 1px solid #d9e4df; }
+.assisted-page-excerpt { display: block; white-space: pre-line; overflow-wrap: anywhere; margin-top: .3rem; }
+.assisted-page-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .6rem; }
+.assisted-page-receipt li { margin-block: .35rem; white-space: pre-line; overflow-wrap: anywhere; }
+.assisted-page-source { display: block; margin-block: .25rem; }

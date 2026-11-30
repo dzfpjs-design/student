@@ -294,3 +294,56 @@ def test_document_content_hash_is_exact_not_an_arbitrary_version(bad):
         'content_sha256':bad, 'page_sha256':'0' * 64}}
     with pytest.raises(VoiceCaptureBindingError, match='VOICE_CAPTURE_QUESTION_INVALID'):
         normalize_question_reference(source)
+
+
+def test_selected_local_question_is_read_and_receipted_after_cloud_transport_timeout(page_context):
+    j=page_context; sid=j['sid']; client=j['client']
+    from home_study_agent.document_vision import PRIVACY_GATE_VERSION
+    # Inject only a synthetic transport-failure receipt. The OCR job, encrypted
+    # original, child, page binding, ASR turn, durable draft and outcome are real.
+    with j['db'].connect() as c:
+        artifact=j['original']['artifact_id']
+        details=json.loads(c.execute('SELECT details_json FROM capture_artifact WHERE artifact_id=?',(artifact,)).fetchone()[0])
+        details['cloud_vision_fallback']=dict(status='blocked',reason='DOCUMENT_VISION_TIMEOUT',
+            privacy=dict(gate_version=PRIVACY_GATE_VERSION,original_frame_uploaded=False,
+                raw_image_stored=False,video_uploaded=False,transmission_attempted=True,
+                provider_response_received=False,uploaded=None),
+            provenance=dict(source='qwen_vl',local_text_preserved=True))
+        c.execute('UPDATE capture_artifact SET details_json=? WHERE artifact_id=?',(json.dumps(details),artifact))
+        c.execute('UPDATE privacy_preference SET cloud_model_text_allowed=1 WHERE singleton_id=1')
+        c.commit()
+    quote='帮我读第一题，我卡在这一步'
+    j['gateway'].configured=True
+    j['gateway'].output={'role':'control','control':'document.review','quote':quote,'confidence':.95}
+    assert begin(j).status_code==200
+    voice=complete(j,text=quote)
+    reply=client.post(f'/v1/sessions/{sid}/agent-turn',json=dict(transcript=quote,
+        voice_input_id=voice['voice_input_id'],client_action_id='selected-local-question',cloud_text_allowed=True))
+    assert reply.status_code==200,reply.text
+    turn=reply.json(); tid=turn['agent_turn_id']
+    assert turn['action'].get('command')=='review'
+    page=client.get(f'/v1/sessions/{sid}/agent-turns/{tid}/document-source').json()
+    assert page['observed_question_selection']=='selected' and page['page_status']=='text_available'
+    selected=page['selected_observed_question']
+    assert selected['number']==1 and not page['cloud_transmission_allowed'] and not page['mastery_update_allowed']
+    assert client.post(f'/v1/sessions/{sid}/agent-turns/{tid}/control-admission').json()['status']=='admitted'
+    msg='已读回你开口时选的题。'
+    output=dict(artifact_id=artifact,revision_id=j['original']['revision_id'],
+                page_status='text_available',response_text=msg,observed_question_selection='selected')
+    receipt=dict(capability='document.monitor_control',execution_location='client_device_bridge',
+        action_type='control_document_monitor',status='completed',completed_at=datetime.now(timezone.utc).isoformat(),output=output)
+    body=dict(final_response=msg,tool_status='completed',result=dict(execution_receipt=receipt,client_bridge_receipt=deepcopy(receipt)))
+    review=dict(artifactId=artifact,text=selected['question_text'],createdAt=j['original']['created_at'],
+                status='needs_confirmation',observedQuestionId='not-this-occurrence')
+    for observed_id,expected in [('not-this-occurrence',409),(selected['occurrence_id'],200)]:
+        review['observedQuestionId']=observed_id
+        assert client.put(f'/v1/sessions/{sid}/drafts/study',json={'payload':{
+            'question':'','tutor_ocr_review':review,'tutor_ocr_review_text':review['text']}}).status_code==200
+        actual=client.put(f'/v1/agent-turns/{tid}/outcome',json=body)
+        assert actual.status_code==expected,actual.text
+    # Changing the permission must hide the question on subsequent reads.
+    with j['db'].connect() as c:
+        c.execute('UPDATE privacy_preference SET cloud_model_text_allowed=0 WHERE singleton_id=1')
+        c.commit()
+    again=client.get(f'/v1/sessions/{sid}/agent-turns/{tid}/document-source').json()
+    assert again['page_status']=='blocked' and 'selected_observed_question' not in again

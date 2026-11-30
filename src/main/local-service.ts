@@ -31,6 +31,7 @@ export const LOCAL_SERVICE_HEALTH_TIMEOUT_MS = 60_000
 const WINDOWS_PACKAGED_HEALTH_TIMEOUT_MS = 240_000
 const LOCAL_SERVICE_HEALTH_REQUEST_TIMEOUT_MS = 5_000
 export const LOCAL_SERVICE_GRACEFUL_SHUTDOWN_TIMEOUT_MS = 15_000
+const LOCAL_SERVICE_APPLICATION_QUIT_TIMEOUT_MS = 45_000
 const LOCAL_SERVICE_CLOSE_ACK_TIMEOUT_MS = 1_000
 export const LOCAL_SERVICE_RECOVERY_BASE_DELAY_MS = 1_000
 export const LOCAL_SERVICE_RECOVERY_MAX_DELAY_MS = 30_000
@@ -475,7 +476,18 @@ export class LocalServiceManager {
     return this.restartPromise
   }
 
-  async start(): Promise<void> {
+  async start({ retryClosedStartup = false }: { retryClosedStartup?: boolean } = {}): Promise<void> {
+    try { await this.startOnce() }
+    catch (error) {
+      const state = this.childClosure
+      if (!retryClosedStartup || !this.desiredRunning || this.protectedStartupFailure || !this.recoveryTimer
+          || !state || state.shutdownRequested || state.forceRequested || !this.childClosureConfirmed(state)
+          || this.childGracefulClosureConfirmed(state)) throw error
+      await this.startOnce()
+    }
+  }
+
+  private async startOnce(): Promise<void> {
     if (this.protectedStartupFailure) throw new Error(this.runtime.error)
     if (this.startPromise) return this.startPromise
     if (this.childClosure && !this.childClosureConfirmed(this.childClosure)) {
@@ -618,15 +630,16 @@ export class LocalServiceManager {
     }
   }
 
-  async stop(): Promise<void> {
+  async stop({ applicationQuit = false }: { applicationQuit?: boolean } = {}): Promise<void> {
     if (this.stopPromise) return this.stopPromise
-    const request = this.stopInternal()
+    const request = this.stopInternal(applicationQuit
+      ? LOCAL_SERVICE_APPLICATION_QUIT_TIMEOUT_MS : LOCAL_SERVICE_GRACEFUL_SHUTDOWN_TIMEOUT_MS)
     this.stopPromise = request
     try { await request }
     finally { if (this.stopPromise === request) this.stopPromise = null }
   }
 
-  private async stopInternal(): Promise<void> {
+  private async stopInternal(gracefulTimeout: number): Promise<void> {
     this.cloudProviderStops += 1
     try {
       const starting = this.healthAbort ? this.startPromise : null
@@ -634,7 +647,7 @@ export class LocalServiceManager {
       this.invalidateStartup()
       this.cancelRecoveryTimer()
       this.emitDiagnostic('stop_requested')
-      await this.stopChild(false)
+      await this.stopChild(false, gracefulTimeout)
       await starting?.catch(() => undefined)
     } finally { this.cloudProviderStops -= 1 }
   }
@@ -732,7 +745,7 @@ export class LocalServiceManager {
     return cancel
   }
 
-  private async stopChild(preserveDesiredState: boolean): Promise<void> {
+  private async stopChild(preserveDesiredState: boolean, gracefulTimeout = LOCAL_SERVICE_GRACEFUL_SHUTDOWN_TIMEOUT_MS): Promise<void> {
     this.stopping = true
     const state = this.childClosure
     const epoch = this.startupEpoch
@@ -753,7 +766,7 @@ export class LocalServiceManager {
           this.emitDiagnostic('graceful_shutdown_failed', undefined, 'warn')
         }
       }
-      let confirmed = await this.waitForChildClosure(state, state.forceRequested ? LOCAL_SERVICE_CLOSE_ACK_TIMEOUT_MS : LOCAL_SERVICE_GRACEFUL_SHUTDOWN_TIMEOUT_MS)
+      let confirmed = await this.waitForChildClosure(state, state.forceRequested ? LOCAL_SERVICE_CLOSE_ACK_TIMEOUT_MS : gracefulTimeout)
       // A normal stop cancels startup recovery while both wait on this owner.
       // Recheck authority after the await; captured policy alone cannot kill it.
       if (!confirmed && preserveDesiredState && this.desiredRunning

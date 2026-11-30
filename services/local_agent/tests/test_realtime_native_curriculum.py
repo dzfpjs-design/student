@@ -43,11 +43,11 @@ def signed_post(client, root, operation, body):
     return response.json()
 
 
-def native_voice(client, root, key, transcript, reference=None, *, captured_ms=None, with_receipt=False):
+def native_voice(client, root, key, transcript, reference=None, *, captured_ms=None, with_receipt=False, child=CHILD):
     voice = signed_post(client, root, 'input', {
         'version': 1, 'local_input_id': 'input-' + key, 'transcript': transcript,
         'captured_at_ms': captured_ms if captured_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000),
-        'capture_reference': {'child_id': CHILD, 'question_reference': reference},
+        'capture_reference': {'child_id': child, 'question_reference': reference},
     })
     assert voice['status'] == 'completed' and 'local_control' not in voice
     identity = {'version': 1, 'voice_input_id': voice['voice_input_id'], 'supplier_session_id': 'public-session',

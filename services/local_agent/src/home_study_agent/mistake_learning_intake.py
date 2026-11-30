@@ -65,6 +65,24 @@ def _fingerprint(question, answer):
     return _digest([' '.join(question.split()), ' '.join(answer.split())])
 
 
+def insert_intake_card(c, *, child_id, session_id, subject, question, answer, source_type, source_ref,
+                       fingerprint, now):
+    mid = 'mlc-' + str(uuid4())
+    revision = _digest([question, answer, subject, 1])
+    c.execute('''INSERT INTO mistake_learning_card(
+        mistake_id,child_id,session_id,subject,title,prompt_summary,submitted_answer,
+        source_type,source_ref,revision,source_revision,status,fingerprint,created_at,updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+        (mid, child_id, session_id, subject, question[:80], question, answer, source_type,
+         source_ref, 1, revision, 'active', fingerprint, now, now))
+    source = {'question': question, 'original_answer': answer, 'subject': subject, 'source_type': source_type}
+    if source_ref is not None:
+        source['source_ref'] = source_ref
+    c.execute('INSERT INTO mistake_learning_card_revision VALUES(?,?,?,?)',
+              (mid, 1, json.dumps(source, ensure_ascii=False), now))
+    return mid
+
+
 class MistakeLearningIntake:
     def __init__(self, database):
         self.database = database
@@ -151,17 +169,8 @@ class MistakeLearningIntake:
                 mid = row['mistake_id'] if row else None
             now = _now()
             if not mid:
-                mid = 'mlc-' + str(uuid4())
-                revision = _digest([question, answer, subject, 1])
-                c.execute('''INSERT INTO mistake_learning_card(
-                    mistake_id,child_id,session_id,subject,title,prompt_summary,submitted_answer,
-                    source_type,source_ref,revision,source_revision,status,fingerprint,created_at,updated_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                          (mid, child_id, session_id, subject, question[:80], question, answer, source_type,
-                           None, 1, revision, 'active', fingerprint, now, now))
-                source = {'question': question, 'original_answer': answer, 'subject': subject, 'source_type': source_type}
-                c.execute('INSERT INTO mistake_learning_card_revision VALUES(?,?,?,?)',
-                          (mid, 1, json.dumps(source, ensure_ascii=False), now))
+                mid = insert_intake_card(c, child_id=child_id, session_id=session_id, subject=subject, question=question,
+                                         answer=answer, source_type=source_type, source_ref=None, fingerprint=fingerprint, now=now)
             c.execute('INSERT INTO mistake_learning_intake_action VALUES(?,?,?,?,?)',
                       (action, child_id, request_hash, mid, now))
             self._owner(c, child_id, session_id, guard)

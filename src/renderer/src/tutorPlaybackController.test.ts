@@ -85,6 +85,14 @@ it('advances only after actual segment completion has been durably acknowledged'
   expect(state?.status).toBe('playback_finished')
   expect(vi.mocked(ports.localNarration!).mock.calls).toEqual([[true],[false]])
   expect(state?.evidence_kind).toBe('playback_only')
+  await controller.present('turn', board, {localOnly:true})
+  expect(ports.speak).toHaveBeenCalledTimes(2)
+  await controller.present('turn', board, {localOnly:true}, true)
+  expect(ports.speak).toHaveBeenCalledTimes(3)
+  expect(state?.status).toBe('playing')
+  expect(state?.segment_index).toBe(0)
+  expect(controller.isPlaying('turn')).toBe(true)
+  expect(controller.isPlaying('other-turn')).toBe(false)
 })
 
 it('restores without speaking and ignores callbacks after interruption', async () => {

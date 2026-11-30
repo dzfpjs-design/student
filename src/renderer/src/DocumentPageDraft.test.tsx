@@ -41,4 +41,14 @@ describe('accumulated paper text', () => {
     expect(screen.queryByText(/尚未确认与先前画面是同一页/)).toBeNull()
     expect(screen.queryByText('本次纸面文字，待核对')).toBeNull()
   })
+  it('explains that the draft shows only selected alternatives when original reads are retained', () => {
+    render(<DocumentPageDraft draft={{ ...draft, has_archived_alternatives: true }} />)
+    expect(screen.getByText(/更早的原始识别仍单独保存/)).toBeTruthy()
+  })
+  it('shows a source-backed ink reading as a draft alongside the original OCR text', () => {
+    render(<DocumentPageDraft draft={{ ...draft, lines: [{ ...draft.lines[1],
+      text: '24682=1234', ink_reading: '2468÷2=1234' }] }} />)
+    expect(screen.getByText('2468÷2=1234')).toBeTruthy()
+    expect(screen.getByText('墨迹复读，待核对 · 原识别：24682=1234')).toBeTruthy()
+  })
 })

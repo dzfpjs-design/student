@@ -520,6 +520,7 @@ export type ReportDelivery = {
 }
 
 export type ModelOutputEnvelope = {
+  review_course_lesson?: { plan_id:string; day_number:number; source_key:string }
   request_id: string
   output_type: 'daily_plan' | 'tutoring' | 'diagnosis' | 'report' | 'dialogue'
   result: Record<string, unknown>
@@ -1426,6 +1427,7 @@ export type DocumentOcrPreviewPhase = 'homework_capture' | 'plan_review' | 'stud
 
 type DocumentPreviewObservation = {
   text: string
+  ink_reading?: string
   status: 'current' | 'historical'
   conflict: boolean
   frame_sha256: string
@@ -1440,6 +1442,7 @@ export type DocumentPreviewPageDraft = {
   frame_count: number
   merged: boolean
   reason: string
+  has_archived_alternatives?: boolean
   alignment_method?: string
   registration?: { method: string; status: string; mapped_line_count?: number; unmapped_line_count?: number }
   lines: (DocumentPreviewObservation & {
@@ -1634,7 +1637,7 @@ export type AgentTurn = {
     vocabulary_card_version?: string | null
     tutor_playback_id?: string | null
     tutor_source_version?: string | null
-    question_relation?: 'followup'
+    question_relation?: 'followup' | 'next_lesson'
     tutor_followup_binding?: { turn_id: string; source_sha256: string } | null
     candidate?: string
     observation_only?: boolean

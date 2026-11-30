@@ -49,10 +49,10 @@ _TASK = '''SELECT i.plan_item_id,i.subject,i.title,i.status,i.started_at,i.compl
  p.child_id,p.session_id FROM plan_item i JOIN daily_plan p ON p.plan_id=i.plan_id
  JOIN daily_session s ON s.session_id=p.session_id AND s.child_id=p.child_id
  WHERE p.child_id=? AND i.plan_item_id=?'''
-_QUERIES = {'page':_PAGE, 'cloud_page':_CLOUD_PAGE, 'question':_QUESTION, 'segment':_SEGMENT, 'cloud_segment':_CLOUD_SEGMENT, 'document_event':_EVENT, 'camera_event':_CAMERA, 'task':_TASK}
+_QUERIES = {'page':_PAGE, 'cloud_page':_CLOUD_PAGE, 'question':_QUESTION, 'question_region':_QUESTION, 'segment':_SEGMENT, 'cloud_segment':_CLOUD_SEGMENT, 'document_event':_EVENT, 'camera_event':_CAMERA, 'task':_TASK}
 
 
-def _hash(c, child_id, kind, identifier):
+def _hash(c, child_id, kind, identifier, region_cache=None):
     if kind == 'camera_event':
         # The read-only sample projection does not yet exclude later family
         # corrections/retractions; never freeze or reuse such a source.
@@ -64,6 +64,16 @@ def _hash(c, child_id, kind, identifier):
     if len(rows) != 1:
         raise ValueError('FROZEN_SOURCE_MISSING_OR_AMBIGUOUS')
     values = list(rows[0])
+    if kind == 'question_region':
+        from .observed_question_regions import verified_occurrences
+        original=rows[0]
+        scope=(original['revision_id'],original['artifact_id'],child_id)
+        cache=region_cache if region_cache is not None else {}
+        if scope not in cache:
+            cache[scope]=verified_occurrences(c,*scope)[1]
+        if identifier not in cache[scope]:
+            raise ValueError('FROZEN_SOURCE_WITHDRAWN')
+        values.append(cache[scope][identifier])
     if kind == 'task':
         from .report_task_provenance import task_source_state
         sources = task_source_state(c, child_id, identifier)
@@ -99,8 +109,14 @@ def build(connection, child_id, projection):
         for page in actual['visual']['pages']:
             kind = 'cloud_page' if page.get('source') == 'cloud_page' else 'page'
             refs.update((kind, obs['revision_id']) for obs in page['observations'])
+        has_regions=connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observed_question_source_region'").fetchone()
         for question in actual['visual']['questions']:
-            refs.update(('question', obs['occurrence_id']) for obs in question['observations'])
+            for obs in question['observations']:
+                occurrence_id=obs['occurrence_id']
+                refs.add(('question',occurrence_id))
+                if has_regions and connection.execute('SELECT 1 FROM observed_question_source_region WHERE occurrence_id=?',
+                                                      (occurrence_id,)).fetchone():
+                    refs.add(('question_region',occurrence_id))
         for page in actual['timing'].get('pages', []):
             kind = 'cloud_segment' if page.get('source') == 'cloud_page' else 'segment'
             refs.update((kind, segment['segment_id']) for segment in page['segments'])
@@ -113,7 +129,8 @@ def build(connection, child_id, projection):
             refs.update((kind, identifier) for identifier in ids)
         if any(not isinstance(i, str) or not i for _, i in refs):
             raise ValueError('FROZEN_SOURCE_ID_INVALID')
-        return [(kind, identifier, _hash(connection, child_id, kind, identifier)) for kind, identifier in sorted(refs)]
+        region_cache={}
+        return [(kind, identifier, _hash(connection, child_id, kind, identifier,region_cache)) for kind, identifier in sorted(refs)]
     except (KeyError, TypeError, sqlite3.Error) as error:
         raise ValueError('FROZEN_PROJECTION_INVALID') from error
 
@@ -122,6 +139,7 @@ def valid(connection, child_id, entries):
     if not connection.in_transaction or not isinstance(child_id, str) or not child_id or not isinstance(entries, list):
         return False
     seen = set()
+    region_cache={}
     try:
         if connection.execute('SELECT 1 FROM child_profile WHERE child_id=?', (child_id,)).fetchone() is None:
             return False
@@ -133,7 +151,7 @@ def valid(connection, child_id, entries):
             kind, identifier, digest = entry
             if kind not in _QUERIES or not isinstance(identifier, str) or not identifier or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
                 return False
-            if (kind,identifier) in seen or _hash(connection, child_id, kind, identifier) != digest:
+            if (kind,identifier) in seen or _hash(connection, child_id, kind, identifier,region_cache) != digest:
                 return False
             seen.add((kind,identifier))
         return True

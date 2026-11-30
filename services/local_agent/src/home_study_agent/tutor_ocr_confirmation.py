@@ -47,6 +47,7 @@ class OcrTutorConfirmation:
     expires_at: str
     client_action_id: str
     formula_review_json: str | None = None
+    observed_question_id: str | None = None
 
     def public(self) -> dict:
         return {
@@ -87,10 +88,24 @@ class OcrTutorConfirmationService:
                   ON tutor_ocr_confirmation(confirmation_id, session_id, child_id, expires_at);
                 """
             )
+            connection.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in connection.execute('PRAGMA table_info(tutor_ocr_confirmation)')}
+            if 'observed_question_id' not in columns:
+                connection.execute('ALTER TABLE tutor_ocr_confirmation ADD COLUMN observed_question_id TEXT')
             if 'formula_review_json' not in columns:
                 connection.execute('ALTER TABLE tutor_ocr_confirmation ADD COLUMN formula_review_json TEXT')
             connection.commit()
+
+    @staticmethod
+    def _observed_question(connection, session_id, artifact_id, child_id, occurrence_id):
+        from .observed_question_regions import verified_occurrences
+        revision = connection.execute("""SELECT revision_id FROM document_page_revision
+            WHERE session_id=? AND artifact_id=? AND child_id=?""", (session_id, artifact_id, child_id)).fetchone()
+        if revision:
+            _, questions = verified_occurrences(connection, revision['revision_id'], artifact_id, child_id)
+            if occurrence_id in questions:
+                return normalize_confirmation_text(questions[occurrence_id]['question_text'])
+        raise OcrTutorConfirmationError('OCR_QUESTION_SOURCE_CHANGED', '这道题的纸面来源已变化，请重新核对题干。')
 
     def confirm(
         self,
@@ -99,7 +114,7 @@ class OcrTutorConfirmationService:
         confirmed_text: str,
         confirmation_kind: str,
         client_action_id: str,
-        *, expected_formula_binding: dict | None = None,
+        *, expected_formula_binding: dict | None = None, observed_question_id: str | None = None,
     ) -> dict:
         text = preserve_confirmation_text(confirmed_text)
         normalized_text = normalize_confirmation_text(text)
@@ -107,9 +122,10 @@ class OcrTutorConfirmationService:
             raise OcrTutorConfirmationError("OCR_CONFIRMATION_TEXT_REQUIRED", "请先逐字核对并补全题干，再确认。")
         now = datetime.now(timezone.utc)
         with self.database.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
             existing = connection.execute(
                 """SELECT confirmation_id, artifact_id, child_id, session_id, confirmed_text, confirmed_text_hash,
-                          confirmation_kind, confirmed_at, expires_at, client_action_id, formula_review_json
+                          confirmation_kind, confirmed_at, expires_at, client_action_id, formula_review_json, observed_question_id
                    FROM tutor_ocr_confirmation WHERE client_action_id = ?""",
                 (client_action_id,),
             ).fetchone()
@@ -118,6 +134,7 @@ class OcrTutorConfirmationService:
                 if (
                     existing_record.session_id != session_id
                     or existing_record.artifact_id != artifact_id
+                    or existing_record.observed_question_id != observed_question_id
                     or existing_record.confirmed_text != text
                     or existing_record.confirmation_kind != confirmation_kind
                     or (expected_formula_binding is not None and
@@ -127,6 +144,10 @@ class OcrTutorConfirmationService:
                         "OCR_CONFIRMATION_ACTION_CONFLICT",
                         "这次题干确认已用于另一份内容，请重新核对后再提交。",
                     )
+                if observed_question_id is not None:
+                    original = self._observed_question(connection, session_id, artifact_id, existing_record.child_id, observed_question_id)
+                    if confirmation_kind == 'ocr_verified' and original != normalized_text:
+                        raise OcrTutorConfirmationError('OCR_QUESTION_SOURCE_CHANGED', '这道题的纸面来源已变化，请重新核对题干。')
                 return existing_record.public()
             artifact = connection.execute(
                 """SELECT artifact_id, child_id, session_id, artifact_type, extracted_text, details_json
@@ -166,6 +187,8 @@ class OcrTutorConfirmationService:
             except (TypeError, ValueError, json.JSONDecodeError):
                 pass
             verified_texts.discard("")
+            if observed_question_id is not None:
+                verified_texts = {self._observed_question(connection, session_id, artifact_id, artifact["child_id"], observed_question_id)}
             if confirmation_kind == "ocr_verified" and normalized_text not in verified_texts:
                 raise OcrTutorConfirmationError(
                     "OCR_VERIFIED_TEXT_MISMATCH",
@@ -185,17 +208,17 @@ class OcrTutorConfirmationService:
                 session_id=session_id, confirmed_text=text,
                 confirmed_text_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
                 confirmation_kind=confirmation_kind, confirmed_at=confirmed_at, expires_at=expires_at,
-                client_action_id=client_action_id,
+                client_action_id=client_action_id, observed_question_id=observed_question_id,
                 formula_review_json=json.dumps(formula_binding, sort_keys=True) if formula_binding else None,
             )
             connection.execute(
                 """INSERT INTO tutor_ocr_confirmation(
                     confirmation_id, artifact_id, child_id, session_id, confirmed_text, confirmed_text_hash,
-                    confirmation_kind, confirmed_at, expires_at, client_action_id, formula_review_json, revoked_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)""",
+                    confirmation_kind, confirmed_at, expires_at, client_action_id, formula_review_json, observed_question_id, revoked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)""",
                 (record.confirmation_id, record.artifact_id, record.child_id, record.session_id,
                  record.confirmed_text, record.confirmed_text_hash, record.confirmation_kind,
-                 record.confirmed_at, record.expires_at, record.client_action_id, record.formula_review_json),
+                 record.confirmed_at, record.expires_at, record.client_action_id, record.formula_review_json, record.observed_question_id),
             )
             connection.commit()
         return record.public()
@@ -204,7 +227,7 @@ class OcrTutorConfirmationService:
         with self.database.connect() as connection:
             row = connection.execute(
                 """SELECT confirmation_id, artifact_id, child_id, session_id, confirmed_text, confirmed_text_hash,
-                          confirmation_kind, confirmed_at, expires_at, client_action_id, formula_review_json
+                          confirmation_kind, confirmed_at, expires_at, client_action_id, formula_review_json, observed_question_id
                    FROM tutor_ocr_confirmation WHERE confirmation_id = ? AND revoked_at IS NULL""",
                 (confirmation_id,),
             ).fetchone()
@@ -234,6 +257,11 @@ class OcrTutorConfirmationService:
                 raise OcrTutorConfirmationError("OCR_CONFIRMATION_CHILD_MISMATCH", "这份题干确认不属于当前孩子，请重新核对。")
             if artifact["artifact_type"] != "document_ocr":
                 raise OcrTutorConfirmationError("OCR_ARTIFACT_TYPE_DENIED", "只能使用当前高拍仪识别的题目，请重新拍题。")
+            if confirmation.observed_question_id is not None:
+                current_text = self._observed_question(connection, session_id, confirmation.artifact_id,
+                                                       confirmation.child_id, confirmation.observed_question_id)
+                if confirmation.confirmation_kind == 'ocr_verified' and current_text != normalize_confirmation_text(confirmation.confirmed_text):
+                    raise OcrTutorConfirmationError('OCR_QUESTION_SOURCE_CHANGED', '这道题的纸面来源已变化，请重新核对题干。')
             from .paper_formula_review import tutor_binding
             try:
                 current = tutor_binding(connection, artifact, confirmation.confirmed_text, session_id)

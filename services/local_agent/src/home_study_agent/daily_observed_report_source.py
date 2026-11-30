@@ -102,12 +102,14 @@ def build_daily_observed_source(connection, child_id: str, day: str) -> dict:
         WHERE o.child_id=? AND julianday(o.observed_at)>=julianday(?) AND julianday(o.observed_at)<julianday(?)
         ORDER BY o.occurrence_id''', (child_id, begin.isoformat(), end.isoformat())).fetchall()
     questions = []
+    from .observed_question_regions import occurrence_supported
+    proof_cache={}
     for q in question_rows:
         page, observed, confidence = pages.get(q['revision_id']), _time(q['observed_at']), _confidence(q['confidence'])
         text = _normalize(q['canonical_text']); compact = re.sub(r'\s+', '', text).casefold()
         if (not page or not observed or not begin <= observed < end or confidence is None or not compact
                 or sha256(compact.encode()).hexdigest()!=q['question_fingerprint']
-                or compact not in re.sub(r'\s+', '', page['text']).casefold()):
+                or not occurrence_supported(connection,proof_cache,child_id,q['revision_id'],q['artifact_id'],q['occurrence_id'],text,page['text'])):
             ignored += 1; continue
         questions.append({'occurrence_id':q['occurrence_id'],'question_id':q['question_id'],'revision_id':q['revision_id'],
                           'artifact_id':q['artifact_id'],'observed_at':observed.isoformat(),'text':text,

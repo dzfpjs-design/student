@@ -22,7 +22,7 @@ it('normal stop revokes an already waiting startup cleanup force and preserves t
  m.setDataEncryptionKey(Buffer.alloc(32,7).toString('base64'))
  const healthy=(m as any).waitUntilHealthy.bind(m)
  vi.spyOn(m as any,'waitUntilHealthy').mockImplementationOnce(async(...args:any[])=>{await healthy(...args);throw Error('PUBLIC_STARTUP_HEALTH_FAILURE')})
- const starting=m.start().then(()=>null,(error:any)=>error)
+ const starting=m.start({retryClosedStartup:true}).then(()=>null,(error:any)=>error)
  await vi.waitFor(()=>expect(existsSync(join(f.root,'shutdown-count'))).toBe(true),{timeout:3000,interval:20})
  const child=f.children[0]
  const stopping=m.stop().then(()=>null,(error:any)=>error)
