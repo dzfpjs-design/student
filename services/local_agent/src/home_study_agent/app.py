@@ -131,7 +131,7 @@ from .document_monitoring import DocumentMonitoringService
 from .answer_attempt_ledger import AnswerAttemptLedger
 from .document_operation_receipts import DocumentFrameAlreadySubmitted, DocumentOperationReceipts
 from .document_learning import DocumentLearningService
-from .document_vision import DocumentVisionService, DocumentVisionError
+from .document_vision import DocumentVisionService, DocumentVisionError, HomeworkVisionCapture, needs_document_vision
 from .pilot_test_telemetry import PilotTestTelemetryService, PilotSubmissionReplay
 from .model_gateway import (
     ModelGateway,
@@ -6456,6 +6456,7 @@ def _create_app_without_money_owner(
         # retain exactly one encrypted source only if this artifact is later
         # accepted as a document page revision.
         capture_phase = None
+        homework_capture = None
         def require_live_monitor() -> None:
             session = document_monitoring._active_study_session(session_id)
             if capture_phase is not None and session['state'] != capture_phase:
@@ -6477,6 +6478,10 @@ def _create_app_without_money_owner(
             if capture_phase != 'study' and payload.trial_frame_id:
                 raise ValueError('document trial frame not authorized for this phase')
             monitor_generation = document_monitoring.status(session_id).get("generation", 0)
+            if capture_phase == 'homework_capture':
+                with database.connect() as connection:
+                    session = document_monitoring._active_study_session(session_id, connection)
+                    homework_capture = HomeworkVisionCapture.current(connection, session_id, monitor_generation, session['child_id'])
             frame_digest = sha256(image_bytes).hexdigest()
             if payload.capture_kind == 'multiframe_candidate' and payload.trial_frame_id:
                 raise ValueError('composite candidate cannot be a retained original frame')
@@ -6539,12 +6544,8 @@ def _create_app_without_money_owner(
                 require_live_monitor()
                 if document_monitoring.status(session_id).get('generation', 0) != monitor_generation:
                     raise ValueError('document observation was superseded')
-                review = details.get("manual_review") or {}
-                needs_vision = (float(artifact.get("confidence") or 0) < .75
-                                or not str(artifact.get("extracted_text") or "").strip()
-                                or (bool(review.get("required")) if isinstance(review, dict) else bool(review))
-                                or bool(re.search(r"如图|下图|图中|看图", str(artifact.get("extracted_text") or ""))))
-                if needs_vision and capture_phase == 'study' and payload.capture_kind == 'single_frame':
+                if (capture_phase in {'study', 'homework_capture'} and payload.capture_kind == 'single_frame'
+                        and needs_document_vision(artifact)):
                     vision_request_id = "artifact:" + artifact["artifact_id"]
                     if privacy_lifecycle.preferences()["cloud_model_text_allowed"]:
                         def vision_still_allowed() -> bool:
@@ -6558,6 +6559,7 @@ def _create_app_without_money_owner(
                                 child_id=artifact["child_id"], request_id=vision_request_id,
                                 local_ocr_insufficient=True, session_id=session_id,
                                 still_allowed=vision_still_allowed,
+                                **({"homework_capture": homework_capture} if homework_capture else {}),
                                 orientation_degrees=(
                                     ((details.get("local_pipeline") or {}).get("quality") or {})
                                     .get("transforms", {}).get("orientation_degrees", 0)
@@ -6600,6 +6602,9 @@ def _create_app_without_money_owner(
                     if (monitor['generation'] != monitor_generation
                             or document_monitoring._active_study_session(session_id, connection)['state'] != capture_phase):
                         raise ValueError('document observation was superseded')
+                    if homework_capture and homework_capture != HomeworkVisionCapture.current(
+                            connection, session_id, monitor_generation, artifact['child_id']):
+                        raise ValueError('DOCUMENT_HOMEWORK_CAPTURE_SOURCE_CHANGED')
                     document_operation_receipts.record(session_id, payload.client_action_id, 'ocr',
                                                         artifact['artifact_id'], connection=connection)
                 publication = await run_local(persist_monitor_details, database, session_id, artifact["artifact_id"],

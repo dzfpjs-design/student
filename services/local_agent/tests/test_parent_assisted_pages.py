@@ -156,7 +156,7 @@ def test_disputed_number_after_supplement_is_held_without_a_false_mastery_or_an_
 
 
 def test_formal_artifact_reads_its_own_completed_job_and_requires_same_image_for_preview_join(tmp_path, monkeypatch):
-    from test_visual_capture_producer import configure, capture
+    from test_visual_capture_producer import configure, capture, revise
     settings = Settings(data_dir=tmp_path, database_path=tmp_path/'app.db',
                         maintenance_enabled=False, session_token=LOCAL['X-HSC-Session'])
     with TestClient(create_app(settings), client=('127.0.0.1', 4170)) as client:
@@ -175,6 +175,14 @@ def test_formal_artifact_reads_its_own_completed_job_and_requires_same_image_for
                     'lines': reading['lines'], 'question_blocks': reading['question_blocks']}
         monkeypatch.setattr(client.app.state.local_ocr, '_process', recognize)
         artifact, _ = capture(client, sid, key='assisted-formal-source')
+        revision = revise(client, sid, artifact)
+        assert revision.status_code == 200, revision.text
+        listing = BASE+'/assisted-page-previews'
+        assert client.get(listing, params={'session_id': sid}, headers=headers).json()['items'] == []
+        assert sid in [s['session_id'] for s in client.get(listing, params={'include_published': True}, headers=headers).json()['sessions']]
+        paper = client.get(listing, params={'session_id': sid, 'include_published': True}, headers=headers).json()['items']
+        assert [row['artifact_id'] for row in paper] == [artifact['artifact_id']]
+        assert paper[0]['text'] and 'preview_id' not in paper[0]
         path = BASE+'/assisted-pages'
         data = {'session_id': sid, 'artifact_id': artifact['artifact_id'], 'expected_count': 1,
                 'helper': 'mother', 'whole_page_assisted': True, 'client_action_id': 'record-formal-page'}
@@ -187,8 +195,13 @@ def test_formal_artifact_reads_its_own_completed_job_and_requires_same_image_for
                                        'client_action_id': 'different-source-denied'}, headers=headers).status_code == 409
         same = create_reading(client, monkeypatch, route, generation, 'another-capture-same-image',
                               items=[('question', '1. '+A, False)])
-        joined = client.post(path, json={**data, 'preview_ids': [same],
+        preview_only = {k: v for k, v in data.items() if k != 'artifact_id'}
+        joined = client.post(path, json={**preview_only, 'preview_ids': [same],
                                          'client_action_id': 'same-source-joined'}, headers=headers)
         assert joined.status_code == 200, joined.text
         assert joined.json()['page_id'] == first['page_id']
         assert joined.json()['questions'][0]['mistake_id'] == first['questions'][0]['mistake_id']
+        assert joined.json()['artifact_id'] == artifact['artifact_id']
+    with TestClient(create_app(settings), client=('127.0.0.1', 4170)) as restarted:
+        restored = restarted.get(path+'/'+first['page_id'], headers=unlock(restarted, setup=False))
+        assert restored.status_code == 200 and restored.json() == joined.json()

@@ -12,6 +12,43 @@ class PageLighting(NamedTuple):
     ink_centers: np.ndarray
 
 
+def _deep_shadow_rows(sample: np.ndarray, background: np.ndarray) -> np.ndarray:
+    """Look for actual rows of strokes beyond a bright-side page boundary."""
+    empty = np.empty((0, 2), np.float64)
+    dark_paper = (background >= 12) & (background < 35)
+    if np.count_nonzero(dark_paper) < sample.size * .05 or np.count_nonzero(background > 95) < sample.size * .10:
+        return empty
+    smooth = cv2.medianBlur(sample, 3)
+    noise = np.median(cv2.absdiff(sample, smooth)[dark_paper])
+    local_field = cv2.morphologyEx(smooth, cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8))
+    threshold = np.maximum(background * .24, max(5, 4 * noise + 3))
+    ink = dark_paper & (cv2.subtract(local_field, smooth) >= threshold)
+    if not ink.any() or np.count_nonzero(ink) > np.count_nonzero(dark_paper) * .22:
+        return empty
+    _, _, stats, centers = cv2.connectedComponentsWithStats(ink.astype('uint8'), 8)
+    x, y, w, h, area = stats[1:].T
+    glyphs = (area >= 4) & (w >= 2) & (h >= 2) & (w < sample.shape[1] * .10) & (h < sample.shape[0] * .10)
+    if not 4 <= np.count_nonzero(glyphs) <= 8000:
+        return empty
+    marks = np.zeros(sample.shape, np.uint8)
+    for left, top, width, height, _ in stats[1:][glyphs]:
+        marks[top:top + height, left:left + width] = 1
+    centers = centers[1:][glyphs]
+    cx, cy = centers.astype(int).T
+    aligned = np.zeros(len(centers), bool)
+    # Work before camera orientation is known, including a portrait worksheet.
+    for vertical in (False, True):
+        kernel = np.ones((15, 3) if vertical else (3, 15), np.uint8)
+        _, label, bands, _ = cv2.connectedComponentsWithStats(cv2.dilate(marks, kernel), 8)
+        membership = label[cy, cx]
+        counts = np.bincount(membership, minlength=len(bands))
+        width, height = bands[:, cv2.CC_STAT_WIDTH], bands[:, cv2.CC_STAT_HEIGHT]
+        along, across = (height, width) if vertical else (width, height)
+        rows = (counts >= 4) & (along >= 3 * across)
+        aligned |= rows[membership]
+    return centers[aligned]
+
+
 def estimate_page_lighting(gray: np.ndarray) -> PageLighting | None:
     """Estimate lighting only when recoverable dark-on-paper strokes are visible."""
     scale = min(1.0, 800 / max(gray.shape))
@@ -20,7 +57,8 @@ def estimate_page_lighting(gray: np.ndarray) -> PageLighting | None:
     # at bounded resolution, then apply the correction to full-resolution ink.
     background = cv2.morphologyEx(sample, cv2.MORPH_CLOSE, np.ones((17, 17), np.uint8))
     dim = (background >= 35) & (background <= 145)
-    if np.count_nonzero(dim) < sample.size * .05:
+    deep_centers = _deep_shadow_rows(sample, background)
+    if np.count_nonzero(dim) < sample.size * .05 and not len(deep_centers):
         return None
     strokes = (dim & (cv2.subtract(background, sample) >= 12)).astype(np.uint8)
     _, _, stats, centers = cv2.connectedComponentsWithStats(strokes, 8)
@@ -28,7 +66,7 @@ def estimate_page_lighting(gray: np.ndarray) -> PageLighting | None:
     letters = ((parts[:, cv2.CC_STAT_AREA] >= 4) & (parts[:, cv2.CC_STAT_WIDTH] >= 2)
                & (parts[:, cv2.CC_STAT_HEIGHT] >= 3) & (parts[:, cv2.CC_STAT_HEIGHT] <= sample.shape[0] * .13)
                & (parts[:, cv2.CC_STAT_WIDTH] <= sample.shape[1] * .20))
-    ink_centers = centers[1:][letters]
+    ink_centers = np.concatenate((centers[1:][letters], deep_centers))
     if len(ink_centers) < 3:
         return None
     # Points are in original camera coordinates so we can check whether a

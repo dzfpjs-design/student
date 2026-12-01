@@ -6,6 +6,9 @@ import type { ChildProfile } from './types'
 type Request = typeof requestParentLocal
 type Session = { session_id: string; started_at: string; status: string }
 type Preview = { preview_id: string; anchor_id: string; created_at: string; text: string; question_count: number }
+type FormalPage = { artifact_id: string; created_at: string; text: string | null }
+type PaperRecord = Preview | FormalPage
+const recordId = (record: PaperRecord) => 'artifact_id' in record ? record.artifact_id : record.preview_id
 type Helper = 'mother' | 'father' | 'guardian'
 type Page = {
   page_id: string; child_id: string; session_id: string; subject: string; helper: Helper
@@ -15,7 +18,7 @@ type Page = {
   questions: { mistake_id: string; number: number | null; section: string; question_text: string; source_ids?: string[] }[]
   pending: { reason: string; number?: number | null; section?: string }[]
   partial_questions?: { partial_id: string; observed_text: string; missing: string[]; number?: number | null }[]
-  written_response_candidates?: { text: string; basis: string; binding: string; binding_basis?: string; authorship?: string; number?: number | null; reading_conflict?: boolean }[]
+  written_response_candidates?: { text: string; basis: string; binding: string; binding_basis?: string; authorship?: string; number?: number | null; reading_conflict?: boolean; notation_uncertain?: boolean; region_question?: { number: number; section: string }; alternative_readings?: { text: string }[]; source_line_readings?: { text: string }[] }[]
 }
 const helpers = { mother: '妈妈', father: '爸爸', guardian: '家长' }
 const time = (value: string): string => new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
@@ -52,7 +55,7 @@ const pendingReasons: Record<string, string> = {
 }
 
 const missingParts: Record<string, string> = {
-  question_start_unconfirmed: '题号或题目开头待核对', missing_givens: '缺已知条件', question_end_not_seen: '缺问题末尾', layout_unresolved: '行的位置待核对',
+  question_start_unconfirmed: '请将题号和第一行题干一并拍入', missing_givens: '缺已知条件', question_end_not_seen: '缺问题末尾', layout_unresolved: '行的位置待核对',
   low_ocr_confidence: '部分字迹读不清', frame_edge: '文字在画面边缘', independent_frame_needed: '还需另一帧核对',
   ambiguous_boundary: '题目分界待核对', conflicting_readings: '不同帧的文字有出入', incomplete_question: '题干待补全',
   question_structure_unconfirmed: '数量和问句已读到，题意待核对', layout_gap_unconfirmed: '此处有较大留白，分题待核对'
@@ -70,11 +73,15 @@ function PageReceipt({ page }: { page: Page }) {
         <small className="assisted-page-source">{p.missing.map(code => missingParts[code] || '待核对原卷').join(' · ')}</small></li>)}</ul></section>}
     {!!page.written_response_candidates?.length && <section aria-label="纸面作答待核对"><h5>纸面作答待核对</h5>
       <ul>{page.written_response_candidates.map((line, index) => <li key={index}>{line.text}
-        <small className="assisted-page-source">{line.binding === 'question' && line.number != null ? `第 ${line.number} 题` : '所属题目待核对'}
+        <small className="assisted-page-source">{line.binding === 'question' && line.number != null ? `第 ${line.number} 题` : line.region_question ? `位于第 ${line.region_question.number} 题下方，读数待核对` : '所属题目待核对'}
           {line.binding === 'question' && line.binding_basis === 'same_frame_print_and_work_region' && '下方的算式'}
+          {line.binding_basis === 'corroborated_print_and_work_region' && '下方的算式（多帧核对）'}
           {line.authorship === 'unverified' && ' · 书写者待核对'}
           {' · '}{line.basis === 'separate_ink' ? '按笔迹颜色识别' : '按书写位置识别'}
-          {line.reading_conflict && ' · 同一处笔迹有不同读数'}</small></li>)}</ul></section>}
+          {line.reading_conflict && ' · 同一处笔迹有不同读数'}
+          {line.notation_uncertain && ' · 算式符号待核对'}</small>
+        {line.alternative_readings?.map(r => <small key={r.text} className="assisted-page-source">其他帧读作　{r.text}</small>)}
+        {line.source_line_readings?.map(r => <small key={r.text} className="assisted-page-source">原图整行读作　{r.text}</small>)}</li>)}</ul></section>}
     {page.complete ? <p>已核齐本页题目。</p> : <><strong>待补录</strong>
       {page.pending.length > 0 ? <ul>{page.pending.map((p, i) => <li key={i}>{p.section && `${p.section} `}{p.number != null && `第 ${p.number} 题 · `}{pendingReasons[p.reason] ?? '请核对原卷，补充能看清题干和题号的采集记录'}</li>)}</ul> : <p>请核对原卷，补充清晰的采集记录。</p>}</>}
   </article>
@@ -102,8 +109,8 @@ function PageForm({ child, session, base, request, onSaved }: {
 }) {
   const [offsets, setOffsets] = useState([0])
   const offset = offsets[offsets.length - 1]
-  const frames = useRead<{ items: Preview[]; has_more: boolean }>(request, `${base}/assisted-page-previews?session_id=${encodeURIComponent(session)}&offset=${offset}`)
-  const [selected, setSelected] = useState<Preview[]>([])
+  const frames = useRead<{ items: PaperRecord[]; has_more: boolean }>(request, `${base}/assisted-page-previews?session_id=${encodeURIComponent(session)}&offset=${offset}&include_published=true`)
+  const [selected, setSelected] = useState<PaperRecord[]>([])
   const [subject, setSubject] = useState('')
   const [helper, setHelper] = useState<Helper>('guardian')
   const [count, setCount] = useState('')
@@ -118,8 +125,8 @@ function PageForm({ child, session, base, request, onSaved }: {
   const wanted = numbered(numbers)
   const countValid = !count || (/^[1-9]\d{0,2}$/.test(count) && Number(count) <= 100 && (wanted?.length ?? 0) <= Number(count))
   const anchor = (p: Preview) => p.anchor_id || p.preview_id
-  function toggle(frame: Preview) {
-    setSelected(old => old.some(p => p.preview_id === frame.preview_id) ? old.filter(p => p.preview_id !== frame.preview_id) : [...old, frame])
+  function toggle(frame: PaperRecord) {
+    setSelected(old => old.some(p => recordId(p) === recordId(frame)) ? old.filter(p => recordId(p) !== recordId(frame)) : [...old, frame])
     setSamePage(false)
     setConfirmed(false)
     setError('')
@@ -129,7 +136,9 @@ function PageForm({ child, session, base, request, onSaved }: {
     pending.current = true
     setSaving(true)
     setError('')
-    const payload = { session_id: session, preview_ids: selected.map(p => p.preview_id).sort(), whole_page_assisted: true, parent_confirms_same_page: true,
+    const formal = selected.find((p): p is FormalPage => 'artifact_id' in p)
+    const payload = { session_id: session, preview_ids: selected.filter((p): p is Preview => 'preview_id' in p).map(p => p.preview_id).sort(),
+      ...(formal ? { artifact_id: formal.artifact_id } : {}), whole_page_assisted: true, parent_confirms_same_page: true,
       helper, ...(subject ? { subject } : {}), ...(count ? { expected_count: Number(count) } : {}), ...(wanted.length ? { expected_question_numbers: wanted } : {}) }
     try {
       const client_action_id = await actionId(child.child_id, payload)
@@ -156,9 +165,13 @@ function PageForm({ child, session, base, request, onSaved }: {
     <fieldset disabled={saving}><legend>选择同一面的纸面记录</legend>
       {frames.failed ? <Retry onClick={frames.retry}>该次作业的采集记录读取失败。</Retry> : !frames.data ? <p role="status">正在读取纸面文字…</p> :
         items.length ? <div className="assisted-page-frames">{items.map(frame => {
-          const otherAnchor = selected.length > 0 && anchor(frame) !== anchor(selected[0])
-          return <label key={frame.preview_id} className="assisted-page-frame"><input type="checkbox" checked={selected.some(p => p.preview_id === frame.preview_id)}
-            disabled={selected.length >= 32 && !selected.some(p => p.preview_id === frame.preview_id)} onChange={() => toggle(frame)} /><span><strong>{time(frame.created_at)}</strong> · 初识 {frame.question_count} 道
+          const first = selected[0]
+          const checked = selected.some(p => recordId(p) === recordId(frame))
+          const formal = 'artifact_id' in frame
+          const standalone = first && (formal || 'artifact_id' in first)
+          const otherAnchor = first && 'preview_id' in first && !formal && anchor(frame) !== anchor(first)
+          return <label key={recordId(frame)} className="assisted-page-frame"><input type="checkbox" checked={checked}
+            disabled={!checked && (selected.length >= 32 || Boolean(standalone))} onChange={() => toggle(frame)} /><span><strong>{time(frame.created_at)}</strong> · {formal ? '已保存的纸页（单独选用）' : `初识 ${frame.question_count} 道`}
             {otherAnchor && ' · 请与已选记录核对是否同一面'}<span className="assisted-page-excerpt">{frame.text?.trim() || '此记录暂无可读文字'}</span></span></label>
         })}</div> : <p>此次作业还没有纸面文字记录。</p>}
       <div className="assisted-page-actions">
@@ -188,7 +201,7 @@ function PageForm({ child, session, base, request, onSaved }: {
 function PageDesk({ child, request, today }: { child: ChildProfile; request: Request; today?: Session }) {
   const base = `/v1/parent/children/${encodeURIComponent(child.child_id)}/mistake-learning`
   const [revision, refresh] = useState(0)
-  const sessions = useRead<{ sessions: Session[] }>(request, `${base}/assisted-page-previews`, revision)
+  const sessions = useRead<{ sessions: Session[] }>(request, `${base}/assisted-page-previews?include_published=true`, revision)
   const history = useRead<{ items: Page[] }>(request, `${base}/assisted-pages`, revision)
   const [session, setSession] = useState('')
   const [page, setPage] = useState('')

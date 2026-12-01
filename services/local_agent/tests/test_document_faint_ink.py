@@ -57,6 +57,44 @@ def test_flat_light_sensor_noise_and_isolated_specks_never_supply_new_text_regio
     assert len(faint_ink_centers(gray)) == 0
 
 
+@pytest.mark.parametrize('shadow_floor', [14, 24])
+def test_deep_shadow_at_midpage_keeps_both_columns_and_their_original_positions(tmp_path, shadow_floor):
+    height, width = 720, 1080
+    ink = Image.new('L', (width, height))
+    draw = ImageDraw.Draw(ink)
+    for index, question in enumerate(QUESTIONS):
+        draw.text((58 + (index // 3) * 502, 103 + (index % 3) * 140), question,
+                  font=ImageFont.load_default(size=33), fill=230)
+    reflectance = cv2.GaussianBlur(1 - np.asarray(ink) / 255., (0, 0), .7)
+    exposure = shadow_floor + (205 - shadow_floor) * np.clip((np.arange(width) - 480) / 80, 0, 1)
+    grain = np.random.default_rng(53).normal(0, .7, (height, width))
+    page = np.uint8(np.clip(np.rint(reflectance * exposure + grain), 0, 255))
+    raw = cv2.imencode('.png', page)[1].tobytes()
+    service = LocalOcrService(tmp_path / 'ocr.sqlite', [RapidOcrEngine()])
+    result = service._process(raw, 'cpu')
+    assert result['quality']['transforms']['crop_skipped_shadow_ink']
+    assert result['text_geometry']['frame_sha256'] == sha256(raw).hexdigest()
+    normalized = lambda text: re.sub(r'\s+', '', text)
+    positions = {normalized(result['lines'][line['line_index']]['text']): np.mean(line['frame_polygon'], axis=0)
+                 for line in result['text_geometry']['lines']}
+    for index, question in enumerate(QUESTIONS):
+        cx, cy = positions[normalized(question)]
+        assert (cx < 480) == (index < 3)
+        assert abs(cy - (120 + (index % 3) * 140)) < 20
+
+
+def test_deep_shadow_does_not_amplify_flat_clipped_background_or_sensor_grain():
+    from home_study_agent.document_lighting import _deep_shadow_rows
+
+    rng = np.random.default_rng(88)
+    for level, noise in [(0, 0), (18, 0), (18, 1.6), (21, 5)]:
+        image = np.full((480, 720), 205, np.uint8)
+        image[:, :350] = np.uint8(np.clip(level + rng.normal(0, noise, (480, 350)), 0, 255))
+        cv2.circle(image, (85, 230), 2, 0, -1)
+        field = cv2.morphologyEx(image, cv2.MORPH_CLOSE, np.ones((17, 17), np.uint8))
+        assert not len(_deep_shadow_rows(image, field))
+
+
 def test_alternative_cannot_replace_changed_digit_or_add_text_over_a_blank_region():
     def row(text, x):
         return {'text': text, 'confidence': .98, 'box': [[x, 30], [x+100, 30], [x+100, 55], [x, 55]]}
@@ -80,3 +118,34 @@ def test_optional_contrast_failure_keeps_the_original_recognized_page(tmp_path, 
     assert result['quality']['faint_ink_recovery'] == {'attempted': True, 'added_lines': 0, 'unavailable': True}
     assert any('846' in line['text'] for line in result['lines'])
     assert result['text_geometry']['frame_sha256'] == sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize('dark', [True, False])
+def test_preview_preserves_clear_single_digits_and_quarantines_only_unreadable_frames(tmp_path, dark):
+    from test_local_ocr_pipeline import FakeEngine
+    from home_study_agent.document_preview_accumulator import verified_frame
+
+    class OneDigit(FakeEngine):
+        name = RapidOcrEngine.name
+
+        def recognize(self, image, route):
+            return [{'text': '7', 'confidence': .73, 'box': [[60, 60], [85, 60], [85, 87], [60, 87]]}]
+
+    image = np.full((200, 200), 20 if dark else 230, np.uint8)
+    if not dark:
+        cv2.putText(image, '7', (60, 87), cv2.FONT_HERSHEY_SIMPLEX, 1, 25, 2)
+    raw = cv2.imencode('.png', image)[1].tobytes()
+    result = LocalOcrService(tmp_path / 'ocr.sqlite', [OneDigit()])._process(raw, 'cpu')
+    digest = sha256(raw).hexdigest()
+    if dark:
+        assert result['lines'] == result['question_blocks'] == result['written_response_candidates'] == []
+        assert verified_frame(result, digest) is None
+        assert result['manual_review']['required']
+        assert 'unreadable_low_light_fragment' in result['manual_review']['reasons']
+        candidate = result['manual_review']['low_light_fragment']
+        assert (candidate['text'], candidate['confidence'], candidate['frame_sha256']) == ('7', .73, digest)
+        assert len(candidate['frame_polygon']) == 4
+    else:
+        assert [row['text'] for row in result['lines']] == ['7']
+        assert verified_frame(result, digest)
+        assert 'low_light_fragment' not in result['manual_review']

@@ -14,6 +14,8 @@ const receipt = {
   partial_questions: [{ partial_id: 'f1', observed_text: '还要走多少米？', missing: ['missing_givens'] }],
   written_response_candidates: [
     { text: '24+18=42', binding: 'page_only', basis: 'response_layout' },
+    { text: '63÷7=9', binding: 'page_only', basis: 'response_layout', reading_conflict: true,
+      region_question: { number: 12, section: '' }, alternative_readings: [{ text: '63÷7=8' }] },
     { text: '56÷8=7', number: 12, binding: 'question', basis: 'response_layout',
       binding_basis: 'same_frame_print_and_work_region', authorship: 'unverified' }
   ]
@@ -29,7 +31,7 @@ it('confirms the paper, selects complementary frames, retries the same action an
   async function request<T>(path: string, options?: RequestInit): Promise<T> {
     seen.push(path)
     if (!path.startsWith('/v1/parent/children/grade-four/')) throw Error('wrong child')
-    if (path.endsWith('/assisted-page-previews')) return { sessions: [{ session_id: 'session-1', started_at: now, status: 'completed' }] } as T
+    if (path.endsWith('/assisted-page-previews?include_published=true')) return { sessions: [{ session_id: 'session-1', started_at: now, status: 'completed' }] } as T
     if (path.includes('&offset=0')) return { items: [frame('a', '左半页题目'), frame('other', '另一组题目', 'other')], has_more: true } as T
     if (path.includes('&offset=2')) return { items: [frame('b', '右半页题目', 'independent-anchor')], has_more: false } as T
     if (options?.method === 'POST') {
@@ -64,7 +66,10 @@ it('confirms the paper, selects complementary frames, retries the same action an
   expect(within(shown).getByText('妈妈讲解后完成 · 待独立复测')).toBeInTheDocument()
   expect(within(shown).getByText(/第 13 题/)).toBeInTheDocument()
   expect(within(shown).getByRole('region', { name: '读到的题干片段' })).toHaveTextContent('还要走多少米？缺已知条件')
-  expect(within(shown).getByRole('region', { name: '纸面作答待核对' })).toHaveTextContent('24+18=42所属题目待核对')
+  const work = within(shown).getByRole('region', { name: '纸面作答待核对' })
+  expect(work).toHaveTextContent('24+18=42所属题目待核对')
+  expect(work).toHaveTextContent('63÷7=9位于第 12 题下方，读数待核对')
+  expect(work).toHaveTextContent('其他帧读作 63÷7=8')
   expect(within(shown).getByRole('region', { name: '纸面作答待核对' })).toHaveTextContent('56÷8=7第 12 题下方的算式 · 书写者待核对')
   expect(attempts).toHaveLength(2)
   expect(attempts[0]).toEqual(attempts[1])
@@ -78,13 +83,32 @@ it('confirms the paper, selects complementary frames, retries the same action an
   expect(attempts).toHaveLength(2)
 })
 
+it('records a saved page from a session without previews and reads its receipt', async () => {
+  let submitted: Record<string, unknown> | undefined
+  async function request<T>(path: string, options?: RequestInit): Promise<T> {
+    if (path.endsWith('/assisted-page-previews?include_published=true')) return { sessions: [{ session_id: 'session-1', started_at: now, status: 'completed' }] } as T
+    if (path.includes('?session_id=')) return { items: [{ artifact_id: 'saved-paper', created_at: now, text: '合成几何练习' }] } as T
+    if (options?.method === 'POST') { submitted = JSON.parse(options.body as string); return receipt as T }
+    if (path.endsWith('/sheet-1')) return receipt as T
+    return { items: [] } as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('checkbox', { name: /已保存的纸页.*合成几何练习/ }))
+  fireEvent.click(screen.getByRole('checkbox', { name: /确认来自同一张纸/ }))
+  fireEvent.click(screen.getByRole('checkbox', { name: /孩子在家长讲解后完成/ }))
+  click('录入错题本并安排复测')
+  await screen.findByRole('article', { name: '错题本入本结果' })
+  expect(submitted).toMatchObject({ session_id: 'session-1', preview_ids: [], artifact_id: 'saved-paper' })
+})
+
 it('ignores delayed results after switching children and binds the empty view to the selected child', async () => {
   let deliver!: (value: unknown) => void
   const seen: string[] = []
   function request<T>(path: string): Promise<T> {
     seen.push(path)
     if (path.includes('grade-four') && path.includes('?session_id=')) return new Promise(resolve => { deliver = value => resolve(value as T) })
-    if (path.endsWith('/assisted-page-previews')) return Promise.resolve({ sessions: path.includes('grade-four')
+    if (path.endsWith('/assisted-page-previews?include_published=true')) return Promise.resolve({ sessions: path.includes('grade-four')
       ? [{ session_id: 'session-1', started_at: now, status: 'active' }] : [] } as T)
     return Promise.resolve({ items: [] } as T)
   }

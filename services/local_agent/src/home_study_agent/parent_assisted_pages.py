@@ -9,6 +9,18 @@ class AssistedPageError(ValueError):
     pass
 
 
+# Only published page revisions can appear as standalone sources in the parent desk.
+_FORMAL_PAGES = """WITH formal AS (
+    SELECT a.artifact_id, a.child_id, a.session_id, a.created_at, a.extracted_text,
+           json_extract(a.details_json,'$.local_pipeline.image_sha256') AS image_hash,
+           json_extract(a.details_json,'$.monitor_generation') AS generation
+    FROM document_page_revision r JOIN capture_artifact a
+      ON a.artifact_id=r.artifact_id AND a.child_id=r.child_id AND a.session_id=r.session_id
+    WHERE a.child_id=:child AND a.status='completed' AND a.artifact_type='document_ocr'
+      AND coalesce(json_extract(a.details_json,'$.monitor_capture_kind'),'single_frame')='single_frame'
+      AND length(json_extract(a.details_json,'$.local_pipeline.image_sha256'))=64) """
+
+
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
@@ -60,18 +72,44 @@ class ParentAssistedPages:
               partial_questions TEXT NOT NULL, written_response_candidates TEXT NOT NULL);
             """)
 
-    def previews(self, child, session, offset):
+    def previews(self, child, session, offset, include_published=False):
         with self.database.connect() as c:
             _child(c, child)
+            params = {'child': child, 'offset': offset, 'session': session, 'include_published': include_published}
             if not session:
-                rows = c.execute("""SELECT s.session_id,s.started_at,s.status FROM daily_session s
-                    WHERE s.child_id=? AND EXISTS (SELECT 1 FROM document_ocr_preview p WHERE p.session_id=s.session_id AND p.child_id=s.child_id)
-                    ORDER BY s.started_at DESC,s.session_id LIMIT 41 OFFSET ?""", (child, offset)).fetchall()
+                rows = c.execute(_FORMAL_PAGES + """SELECT s.session_id,s.started_at,s.status FROM daily_session s
+                    WHERE s.child_id=:child AND (EXISTS (SELECT 1 FROM document_ocr_preview p
+                        WHERE p.session_id=s.session_id AND p.child_id=s.child_id)
+                        OR (:include_published AND EXISTS (SELECT 1 FROM formal f WHERE f.session_id=s.session_id)))
+                    ORDER BY s.started_at DESC,s.session_id LIMIT 41 OFFSET :offset""",
+                                 params).fetchall()
                 return {'sessions': [dict(r) for r in rows[:40]], 'has_more': len(rows) > 40}
-            rows = c.execute("""SELECT * FROM document_ocr_preview WHERE child_id=? AND session_id=?
-                ORDER BY created_at DESC,rowid DESC LIMIT 21 OFFSET ?""", (child, session, offset)).fetchall()
-            return {'items': [{**{k: r[k] for k in ('preview_id', 'created_at', 'text', 'question_count')}, 'anchor_id': _anchor(r)}
-                              for r in rows[:20]], 'has_more': len(rows) > 20}
+            rows = c.execute(_FORMAL_PAGES + """
+                SELECT p.preview_id AS id,p.created_at,p.text,p.question_count,p.page_draft_json,
+                       p.frame_sha256,p.preview_id,NULL AS artifact_id
+                FROM document_ocr_preview p WHERE p.child_id=:child AND p.session_id=:session
+                UNION ALL
+                SELECT f.artifact_id,f.created_at,substr(f.extracted_text,1,500),NULL,NULL,NULL,NULL,f.artifact_id
+                FROM formal f WHERE :include_published AND f.session_id=:session
+                ORDER BY created_at DESC,id LIMIT 21 OFFSET :offset""", params).fetchall()
+            items = []
+            for row in rows[:20]:
+                item = {k: row[k] for k in ('created_at', 'text', 'question_count')}
+                if row['artifact_id']:
+                    item['artifact_id'] = row['artifact_id']
+                else:
+                    item.update(preview_id=row['preview_id'], anchor_id=_anchor(row))
+                items.append(item)
+            return {'items': items, 'has_more': len(rows) > 20}
+
+    @staticmethod
+    def _matching_formal(c, child, session, ids):
+        rows = c.execute(_FORMAL_PAGES + """SELECT DISTINCT f.artifact_id FROM formal f
+            JOIN document_ocr_preview p ON p.session_id=f.session_id AND p.child_id=f.child_id
+            AND p.frame_sha256=f.image_hash AND p.monitor_generation=f.generation
+            WHERE f.session_id=:session AND p.preview_id IN (SELECT value FROM json_each(:ids))
+            LIMIT 2""", {'child': child, 'session': session, 'ids': _json(ids)}).fetchall()
+        return rows[0][0] if len(rows) == 1 else None
 
     @staticmethod
     def _sources(c, child, session, preview_ids, artifact, confirmed):
@@ -223,7 +261,7 @@ class ParentAssistedPages:
                 if replay['request_hash'] != signature or replay['child_id'] != child:
                     raise AssistedPageError('ASSISTED_PAGE_ACTION_CONFLICT')
                 return self._view(c, child, replay['page_id'])
-            artifact = req.get('artifact_id')
+            artifact = req.get('artifact_id') or (self._matching_formal(c, child, session, ids) if ids else None)
             confirmed = req['parent_confirms_same_page']
             key, roots, sources = self._sources(c, child, session, ids, artifact, confirmed)
             matches = c.execute("""SELECT * FROM parent_assisted_page p WHERE child_id=? AND session_id=? AND (
@@ -253,9 +291,9 @@ class ParentAssistedPages:
                         raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
                 confirmed = confirmed or old_confirmed
                 ids = sorted(set(ids+old_ids))
-                if len(ids) > 32 or artifact and existing['artifact_id'] and existing['artifact_id'] != artifact:
+                if len(ids) > 32 or req.get('artifact_id') and existing['artifact_id'] and existing['artifact_id'] != artifact:
                     raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
-                artifact = artifact or existing['artifact_id']
+                artifact = existing['artifact_id'] or artifact
                 key, roots, sources = self._sources(c, child, session, ids, artifact, confirmed)
             else:
                 page_id = str(uuid4())

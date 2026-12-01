@@ -97,7 +97,7 @@ describe('resolveServiceWorkingDirectory', () => {
     expect(child.HSC_DOCUMENT_VISION_ENABLED).toBe('1')
     expect(child.HSC_DOCUMENT_VISION_BASE_URL).toBe(asrConfig.baseUrl)
     expect(child.HSC_DOCUMENT_VISION_CREDENTIAL_SOURCE).toBe('asr_same_origin')
-    expect(child.HSC_DOCUMENT_VISION_MODEL).toBe('qwen3-vl-flash')
+    expect(child.HSC_DOCUMENT_VISION_MODEL).toBe('qwen3-vl-plus')
     expect(child.HSC_DOCUMENT_VISION_TIMEOUT_SECONDS).toBe('60')
     expect(child.HSC_DOCUMENT_VISION_MAX_OUTPUT_TOKENS).toBe('4096')
     expect(child.HSC_DOCUMENT_VISION_DAILY_REQUEST_LIMIT).toBe('0')
@@ -106,8 +106,8 @@ describe('resolveServiceWorkingDirectory', () => {
     expect(child.HSC_DOCUMENT_VISION_API_KEY).toBeUndefined()
     expect(child.HSC_ASR_API_KEY).toBe('synthetic-678021a8fe15143bcff6')
     expect(deriveDocumentVisionEnvironment(asrConfig, { enabled: false })).toEqual({ HSC_DOCUMENT_VISION_ENABLED: '0' })
-    expect(deriveDocumentVisionEnvironment(asrConfig, { model: 'qwen3-vl-flash', dailyRequestLimit: 20 })
-      .HSC_DOCUMENT_VISION_DAILY_REQUEST_LIMIT).toBe('20')
+    expect(deriveDocumentVisionEnvironment(asrConfig, { model: 'qwen3-vl-flash', dailyRequestLimit: 20 }))
+      .toMatchObject({ HSC_DOCUMENT_VISION_MODEL: 'qwen3-vl-flash', HSC_DOCUMENT_VISION_DAILY_REQUEST_LIMIT: '20' })
   })
 
   it.each([

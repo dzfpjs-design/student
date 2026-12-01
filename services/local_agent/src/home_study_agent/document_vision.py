@@ -120,6 +120,36 @@ class DocumentVisionError(RuntimeError):
         self.provider_response_received = False
 
 
+@dataclass(frozen=True)
+class HomeworkVisionCapture:
+    generation: int
+    lease_id: str
+
+    @classmethod
+    def current(cls, connection, session_id, generation, child_id):
+        from .document_ocr_preview import DocumentOcrPreviewService
+        owner, lease, _ = DocumentOcrPreviewService.active_capture_scope(
+            connection, session_id, generation, expected_phase='homework_capture')
+        if owner != child_id:
+            raise ValueError('DOCUMENT_HOMEWORK_CAPTURE_SOURCE_CHANGED')
+        return cls(generation, lease)
+
+
+def needs_document_vision(artifact: dict) -> bool:
+    text = str(artifact.get('extracted_text') or '').strip()
+    details = artifact.get('details') or {}
+    review = details.get('manual_review') or {}
+    pipeline = details.get('local_pipeline') or {}
+    return (not text or float(artifact.get('confidence') or 0) < .75
+            or (bool(review.get('required')) if isinstance(review, dict) else bool(review))
+            or (pipeline.get('quality') or {}).get('passed') is False
+            or 'low_ocr_confidence' in (pipeline.get('manual_review') or {}).get('reasons', [])
+            or any('conflicting_local_transcription' in block.get('boundary_review_reasons', [])
+                   or any(row.get('reading_conflict') is True for row in block.get('written_response_candidates', []))
+                   for block in pipeline.get('question_blocks', []))
+            or bool(re.search(r'如图|下图|图中|看图', text)))
+
+
 class _ProviderBlock(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     kind: Literal["text", "formula"]
@@ -558,7 +588,8 @@ class DocumentVisionService:
     def analyze_page(self, frame_bytes: bytes, *, child_id: str, request_id: str,
                      local_ocr_insufficient: bool, session_id: str | None = None,
                      allowed: bool | None = None, still_allowed: Callable[[], bool] | None = None,
-                     orientation_degrees: int = 0, mirror_horizontal: bool = False) -> dict:
+                     orientation_degrees: int = 0, mirror_horizontal: bool = False,
+                     homework_capture: HomeworkVisionCapture | None = None) -> dict:
         self._check_still_allowed(still_allowed)
         if local_ocr_insufficient is not True:
             raise DocumentVisionError("DOCUMENT_VISION_NOT_NEEDED")
@@ -570,14 +601,14 @@ class DocumentVisionService:
             if not db.execute("SELECT 1 FROM child_profile WHERE child_id = ? AND status = 'active'", (child_id,)).fetchone():
                 raise DocumentVisionError("DOCUMENT_VISION_CHILD_NOT_FOUND")
             names = tuple(row[0] for row in db.execute("SELECT nickname FROM child_profile").fetchall())
-        session_id = self._require_permission(child_id, session_id, allowed)
+        session_id = self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
         page = self._gate.prepare(frame_bytes, names, orientation_degrees, mirror_horizontal)
         self._check_still_allowed(still_allowed)
-        self._require_permission(child_id, session_id, allowed)
+        self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
         self._check_still_allowed(still_allowed)
         replay = self._reserve(child_id, request_id, sha256(page.png).hexdigest())
         if replay is not None:
-            self._require_permission(child_id, session_id, allowed)
+            self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
             self._check_still_allowed(still_allowed)
             return replay
         started = time.monotonic()
@@ -585,7 +616,7 @@ class DocumentVisionService:
         transmission_attempted = False
         provider_response_received = False
         try:
-            self._require_permission(child_id, session_id, allowed)
+            self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
             self._check_still_allowed(still_allowed)
             transmission_attempted = True
             body = self._request(page)
@@ -612,10 +643,10 @@ class DocumentVisionService:
                     "total_tokens": result["total_tokens"],
                 },
             )
-            self._require_permission(child_id, session_id, allowed)
+            self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
             self._check_still_allowed(still_allowed)
             self._finish(child_id, request_id, result=result, session_id=session_id,
-                         allowed=allowed, still_allowed=still_allowed)
+                         allowed=allowed, still_allowed=still_allowed, homework_capture=homework_capture)
         except DocumentVisionError as error:
             error.transmission_attempted = error.transmission_attempted or transmission_attempted
             error.provider_response_received = error.provider_response_received or provider_response_received
@@ -639,13 +670,22 @@ class DocumentVisionService:
         if not permitted:
             raise DocumentVisionError("DOCUMENT_VISION_CANCELLED")
 
-    def _require_permission(self, child_id: str, session_id: str | None, allowed: bool | None, *, connection=None) -> str:
+    def _require_permission(self, child_id: str, session_id: str | None, allowed: bool | None, *,
+                            homework_capture: HomeworkVisionCapture | None = None, connection=None) -> str:
         if connection is None:
             with self.database.connect() as db:
-                return self._require_permission(child_id, session_id, allowed, connection=db)
+                return self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture, connection=db)
         preference = connection.execute("SELECT cloud_model_text_allowed FROM privacy_preference WHERE singleton_id=1").fetchone()
         if allowed is False or not preference or preference[0] != 1:
             raise DocumentVisionError("DOCUMENT_VISION_CLOUD_NOT_ALLOWED")
+        if homework_capture is not None:
+            try:
+                current = HomeworkVisionCapture.current(connection, session_id, homework_capture.generation, child_id)
+            except ValueError:
+                raise DocumentVisionError('DOCUMENT_VISION_HOMEWORK_SOURCE_CHANGED') from None
+            if current != homework_capture:
+                raise DocumentVisionError('DOCUMENT_VISION_HOMEWORK_SOURCE_CHANGED')
+            return session_id
         session = connection.execute(
             "SELECT session_id FROM daily_session WHERE child_id=? AND status='active' AND state='study' AND ended_at IS NULL"
             + (" AND session_id=?" if session_id is not None else ""),
@@ -830,6 +870,25 @@ class DocumentVisionService:
             db.commit()
         return None
 
+    @staticmethod
+    def _not_found_code(response) -> str:
+        # Only keep a known vendor category. The payload itself can echo input.
+        body = bytearray()
+        for chunk in response.iter_bytes(chunk_size=2048):
+            if len(body) + len(chunk) > 8192:
+                return 'DOCUMENT_VISION_HTTP_404'
+            body.extend(chunk)
+        try:
+            obj = json.loads(body)
+        except (ValueError, UnicodeError):
+            return 'DOCUMENT_VISION_HTTP_404'
+        if isinstance(obj, dict):
+            error = obj.get('error')
+            code = error.get('code') if isinstance(error, dict) else obj.get('code')
+            if code in ('ModelNotFound', 'model_not_found'):
+                return 'DOCUMENT_VISION_MODEL_UNAVAILABLE'
+        return 'DOCUMENT_VISION_HTTP_404'
+
     def _request(self, page: _SafePage) -> dict:
         payload = {
             "model": self.settings.document_vision_model, "stream": False, "enable_thinking": False,
@@ -844,11 +903,15 @@ class DocumentVisionService:
         }
         from .money_egress import deny_unpriced
         deny_unpriced('document_vision.physical_post')
+        received_headers = False
         try:
             with httpx.Client(timeout=self.settings.document_vision_timeout_seconds, transport=self._transport,
                               follow_redirects=False, trust_env=False) as client:
                 with client.stream("POST", f"{self.settings.document_vision_base_url}/chat/completions",
                                    headers={"Authorization": f"Bearer {self.settings.document_vision_api_key or self.settings.cloud_asr_api_key}"}, json=payload) as response:
+                    received_headers = True
+                    if response.status_code == 404:
+                        raise DocumentVisionError(self._not_found_code(response))
                     if response.status_code == 429:
                         raise DocumentVisionError("DOCUMENT_VISION_RATE_LIMITED", self._retry_after(response.headers.get("Retry-After")))
                     if 300 <= response.status_code < 400:
@@ -861,12 +924,18 @@ class DocumentVisionService:
                         if len(chunks) > MAX_RESPONSE_BYTES:
                             raise DocumentVisionError("DOCUMENT_VISION_RESPONSE_TOO_LARGE")
                     return json.loads(chunks)
-        except httpx.TimeoutException:
-            raise DocumentVisionError("DOCUMENT_VISION_TIMEOUT", 60) from None
-        except httpx.HTTPError:
-            raise DocumentVisionError("DOCUMENT_VISION_NETWORK_ERROR", 60) from None
-        except (ValueError, UnicodeError):
-            raise DocumentVisionError("DOCUMENT_VISION_INVALID_RESPONSE") from None
+        except DocumentVisionError as error:
+            error.provider_response_received = received_headers
+            raise
+        except (httpx.HTTPError, ValueError, UnicodeError) as cause:
+            if isinstance(cause, httpx.TimeoutException):
+                error = DocumentVisionError('DOCUMENT_VISION_TIMEOUT', 60)
+            elif isinstance(cause, httpx.HTTPError):
+                error = DocumentVisionError('DOCUMENT_VISION_NETWORK_ERROR', 60)
+            else:
+                error = DocumentVisionError('DOCUMENT_VISION_INVALID_RESPONSE')
+            error.provider_response_received = received_headers
+            raise error from None
 
     @staticmethod
     def _retry_after(value: str | None) -> int:
@@ -1020,13 +1089,14 @@ class DocumentVisionService:
     def _finish(self, child_id: str, request_id: str, *, result: dict | None = None,
                 error: DocumentVisionError | None = None, observed_tokens: int = 0,
                 session_id: str | None = None, allowed: bool | None = None,
-                still_allowed: Callable[[], bool] | None = None) -> None:
+                still_allowed: Callable[[], bool] | None = None,
+                homework_capture: HomeworkVisionCapture | None = None) -> None:
         retry_at = ((datetime.now(timezone.utc) + timedelta(seconds=error.retry_after_seconds)).isoformat()
                     if error and error.retry_after_seconds else None)
         with self.database.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if result is not None:
-                self._require_permission(child_id, session_id, allowed, connection=db)
+                self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture, connection=db)
                 self._check_still_allowed(still_allowed)
             # Keep the reservation even on timeout/unknown billing. Observed usage
             # can increase it, never make failed calls free or reset after restart.

@@ -137,7 +137,7 @@ def test_single_safe_png_transmission_and_untrusted_schema(context, normal_provi
         assert str(request.url) == BASE + "/chat/completions"
         assert request.headers["Authorization"] == f"Bearer {KEY}"
         payload = json.loads(request.content)
-        assert payload["model"] == "qwen3-vl-flash"
+        assert payload["model"] == "qwen3-vl-plus"
         assert payload["enable_thinking"] is False
         assert payload["stream"] is False
         assert payload["max_tokens"] == 4096
@@ -221,14 +221,16 @@ def test_settings_environment_is_explicit_not_a_text_or_generic_key_fallback(mon
     assert settings.document_vision_daily_request_limit == 3
 
 
-def test_document_vision_environment_defaults_to_low_latency_flash(monkeypatch, tmp_path):
+def test_document_vision_environment_defaults_to_plus_and_preserves_explicit_model(monkeypatch, tmp_path):
     monkeypatch.setenv("HSC_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("HSC_DOCUMENT_VISION_MODEL", raising=False)
     monkeypatch.delenv("HSC_DOCUMENT_VISION_TIMEOUT_SECONDS", raising=False)
 
     settings = Settings.from_environment()
 
-    assert settings.document_vision_model == "qwen3-vl-flash"
+    assert settings.document_vision_model == "qwen3-vl-plus"
+    monkeypatch.setenv("HSC_DOCUMENT_VISION_MODEL", "qwen3-vl-flash")
+    assert Settings.from_environment().document_vision_model == "qwen3-vl-flash"
     assert settings.document_vision_timeout_seconds == 60
     assert settings.document_vision_max_output_tokens == 4096
 

@@ -2630,6 +2630,8 @@ describe('continuous document monitor device lifecycle', () => {
       ['DOCUMENT_VISION_CLOUD_NOT_ALLOWED', '未获授权'],
       ['DOCUMENT_VISION_RATE_LIMITED', '正在限流'],
       ['DOCUMENT_VISION_TIMEOUT', '响应超时'],
+      ['DOCUMENT_VISION_HTTP_404', '请家长核对业务空间的视觉模型和接入地址'],
+      ['DOCUMENT_VISION_MODEL_UNAVAILABLE', '请家长核对模型名称和调用权限'],
     ])('explains the cloud boundary %s without claiming success', async (code, message) => {
       vi.mocked(localApi.runDocumentMonitorOcr).mockResolvedValue({
         ...artifact, details: { lines: [], engine: 'local', cloud_vision_fallback: { status: 'blocked', error_code: code } },

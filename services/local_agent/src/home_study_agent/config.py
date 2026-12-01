@@ -103,7 +103,7 @@ class Settings:
     document_vision_enabled: bool = False
     document_vision_base_url: str | None = None
     document_vision_credential_source: str = "asr_same_origin"
-    document_vision_model: str = "qwen3-vl-flash"
+    document_vision_model: str = "qwen3-vl-plus"
     document_vision_timeout_seconds: float = 60.0
     document_vision_max_output_tokens: int = 4096
     # Zero disables the local spending ceiling. Provider throttling, one active
@@ -230,7 +230,7 @@ class Settings:
             document_vision_enabled=os.environ.get("HSC_DOCUMENT_VISION_ENABLED", "0").strip().lower() in {"1", "true", "yes"},
             document_vision_base_url=(os.environ.get("HSC_DOCUMENT_VISION_BASE_URL") or "").strip().rstrip("/") or None,
             document_vision_credential_source=os.environ.get("HSC_DOCUMENT_VISION_CREDENTIAL_SOURCE", "asr_same_origin"),
-            document_vision_model=os.environ.get("HSC_DOCUMENT_VISION_MODEL", "qwen3-vl-flash").strip(),
+            document_vision_model=os.environ.get("HSC_DOCUMENT_VISION_MODEL", "qwen3-vl-plus").strip(),
             document_vision_timeout_seconds=float(os.environ.get("HSC_DOCUMENT_VISION_TIMEOUT_SECONDS", "60")),
             document_vision_max_output_tokens=int(os.environ.get("HSC_DOCUMENT_VISION_MAX_OUTPUT_TOKENS", "4096")),
             document_vision_daily_request_limit=int(os.environ.get("HSC_DOCUMENT_VISION_DAILY_REQUEST_LIMIT", "0")),

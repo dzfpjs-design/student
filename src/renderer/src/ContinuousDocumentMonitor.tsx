@@ -64,6 +64,8 @@ function cloudPageFeedback(value: unknown): CloudPageFeedback | null {
     DOCUMENT_VISION_COOLDOWN: '云端页面解析正在冷却等待，稍后才能重试。',
     DOCUMENT_VISION_BUSY: '云端页面解析正忙，稍后才能重试。',
     DOCUMENT_VISION_TIMEOUT: '云端页面解析响应超时，尚未取得可核对结果。',
+    DOCUMENT_VISION_HTTP_404: '云端未找到视觉接口或所选模型。请家长核对业务空间的视觉模型和接入地址。本地识别结果仍可查看。',
+    DOCUMENT_VISION_MODEL_UNAVAILABLE: '当前业务空间无法调用所选视觉模型。请家长核对模型名称和调用权限。本地识别结果仍可查看。',
     DOCUMENT_VISION_NETWORK_ERROR: '云端页面解析连接失败，尚未取得可核对结果。',
     DOCUMENT_VISION_INVALID_RESPONSE: '云端返回的内容未通过校验，不能作为题干或错题事实。',
   }

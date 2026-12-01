@@ -157,7 +157,7 @@ export function deriveDocumentVisionEnvironment(
     HSC_DOCUMENT_VISION_CREDENTIAL_SOURCE: 'asr_same_origin',
     ...(asr.documentVisionApiKey ? { HSC_DOCUMENT_VISION_API_KEY: asr.documentVisionApiKey } : {}),
     HSC_DOCUMENT_VISION_BASE_URL: baseUrl,
-    HSC_DOCUMENT_VISION_MODEL: config.model ?? 'qwen3-vl-flash',
+    HSC_DOCUMENT_VISION_MODEL: config.model ?? 'qwen3-vl-plus',
     HSC_DOCUMENT_VISION_TIMEOUT_SECONDS: String(config.timeoutSeconds ?? 60),
     HSC_DOCUMENT_VISION_MAX_OUTPUT_TOKENS: String(config.maxOutputTokens ?? 4096),
     HSC_DOCUMENT_VISION_DAILY_REQUEST_LIMIT: String(config.dailyRequestLimit ?? 0),

@@ -1,5 +1,8 @@
 """Bind existing model-labelled writing to a unique printed problem on the same page."""
 import math
+import re
+from dataclasses import dataclass
+from statistics import median
 
 
 def _bounds(block):
@@ -97,44 +100,55 @@ def measure_local_ink(image, polygon):
     return [round(float(n),3) for n in np.quantile(marks,[.35,.60])] if len(marks)>=20 else None
 
 
-def locate_review_work(result, source_id, work, questions, *, confirmed_page, key, strip_heading):
+def _geometry_rows(result, key):
+    original = result.get('lines') or []
+    if not 0 < len(original) <= 300:
+        return []
+    rows = []
+    for index, item in enumerate(original):
+        quad = item.get('box') if isinstance(item, dict) else None
+        if (not isinstance(quad, (tuple, list)) or len(quad) != 4
+                or any(not isinstance(point, (tuple, list)) or len(point) != 2 or
+                       not all(type(value) in (float, int) and math.isfinite(value) for value in point)
+                       for point in quad)):
+            continue
+        top_left, top_right, _, bottom_left = quad
+        dx, dy = top_right[0] - top_left[0], top_right[1] - top_left[1]
+        if dx <= 0 or abs(dy) > .33 * dx:
+            continue
+        text = item.get('text', '')
+        score = item.get('confidence')
+        if not isinstance(text, str) or type(score) not in (int, float) or not 0 <= score <= 1:
+            continue
+        xs, ys = zip(*quad)
+        left, top = int(min(xs)), int(min(ys))
+        rows.append(dict(
+            i=index, t=key(text), raw=text, quad=quad, score=score, profile=item.get('paper_ink_contrast'),
+            orig=(left, top, int(max(xs)) - left, int(max(ys)) - top),
+            h=math.hypot(bottom_left[0] - top_left[0], bottom_left[1] - top_left[1]),
+            angle=math.degrees(math.atan2(dy, dx)), slope=dy / dx,
+        ))
+    slopes = [row['slope'] for row in rows if row['score'] >= .90 and sum(ch.isalpha() for ch in row['raw']) >= 8]
+    if not slopes:
+        return []
+    slope = median(slopes)
+    for row in rows:
+        deskewed = [(x + slope * y, y - slope * x) for x, y in row['quad']]
+        xs, ys = zip(*deskewed)
+        row['b'] = (min(xs), min(ys), max(xs), max(ys))
+    return rows
+
+
+def locate_review_work(result, source_id, work, questions, *, confirmed_page, key, strip_heading, printed_number=None):
     """Locate reviewable work on this source alone. Each question needs a later printed boundary.
 
     A parent can confirm physical sheet identity. That never supplies missing words
     or pixel coordinates. The current photo must still show the question's distinctive
     givens/ending and a separate next question in the same lane.
     """
-    import re
-    from statistics import median
-    from math import atan2, degrees, hypot
-    original=result.get('lines') or []
-    if not work or not 0<len(original)<=300 or len(questions)>100:
+    if not work or len(questions) > 100:
         return
-    rows=[]
-    for index,raw in enumerate(original):
-        quad=raw.get('box') if isinstance(raw,dict) else None
-        if (not isinstance(quad,(tuple,list)) or len(quad)!=4
-                or any(not isinstance(p,(tuple,list)) or len(p)!=2 or not all(type(v) in (float,int) and math.isfinite(v) for v in p) for p in quad)):
-            continue
-        p0,p1,_,p3=quad
-        dx,dy=p1[0]-p0[0],p1[1]-p0[1]
-        if dx<=0 or abs(dy)>.33*dx:
-            continue
-        text=raw.get('text','')
-        score=raw.get('confidence')
-        if not isinstance(text,str) or type(score) not in (int,float) or not 0<=score<=1:
-            continue
-        xs,ys=zip(*quad)
-        rows.append(dict(i=index,t=key(text),raw=text,quad=quad,
-                         score=score,profile=raw.get('paper_ink_contrast'),
-                         orig=(int(min(xs)),int(min(ys)),int(max(xs))-int(min(xs)),int(max(ys))-int(min(ys))),
-                         h=hypot(p3[0]-p0[0],p3[1]-p0[1]),angle=degrees(atan2(dy,dx)),slope=dy/dx))
-    slopes=[r['slope'] for r in rows if r['score']>=.90 and sum(c.isalpha() for c in r['raw'])>=8]
-    if not slopes: return
-    slope=median(slopes)
-    for r in rows:
-        pts=[(x+slope*y,y-slope*x) for x,y in r['quad']]
-        xs,ys=zip(*pts); r['b']=(min(xs),min(ys),max(xs),max(ys))
+    rows = _geometry_rows(result, key)
     def linguistic(row): return sum(c.isalpha() for c in row['t'])>=5
     stems=[(q,key(strip_heading(q['question_text']))) for q in questions if isinstance(q.get('number'),int)]
     witnesses={}
@@ -144,6 +158,9 @@ def locate_review_work(result, source_id, work, questions, *, confirmed_page, ke
             text=key(strip_heading(r['raw']))
             if (r['score']<.90 or len(text)<8 or not linguistic(r) or stem.count(text)!=1
                     or any(text in other for qq,other in stems if qq is not q)): continue
+            if printed_number and printed_number(r['raw']) not in (None,q['number']):
+                matches=[]
+                break
             matches.append((stem.index(text),len(text),r))
         matches.sort(key=lambda p:(p[0],p[2]['b'][0]))
         if not matches or any(a[0]+a[1]>b[0] for a,b in zip(matches,matches[1:])): continue
@@ -195,25 +212,298 @@ def locate_review_work(result, source_id, work, questions, *, confirmed_page, ke
         if any(r not in own and (linguistic(r) or re.search(r'[？?]|^\s*(?:例(?:题)?\s*\d|\d+[.、．])',r['raw'])
                     or (top < (r['b'][1]+r['b'][3])/2 < end and any(ch.isdigit() for ch in r['t']))) for r in near):
             continue
-        for idx,w in enumerate(work):
-            if (w.get('_prompt') or w['binding']!='page_only' or w.get('reading_conflict') or w.get('notation_uncertain')
-                    or w['region_scope']!='ocr_line' or w['confidence']<.80):continue
-            box=tuple(w['region'][k] for k in ('x','y','width','height'))
-            hits=[r for r in near if r['raw']==w['text'] and r['orig']==box and evidence(r)]
-            if len(hits)!=1:continue
-            line=hits[0]; b=line['b']; width=b[2]-b[0]
-            if (width<=0 or b[1]<end-.2*height or b[3]>stop+.2*height or b[1]-end>6*height
-                    or overlap(lane,b)<.85*width or overlap(below['b'],b)<.70*width):continue
+        for index, candidate in enumerate(work):
+            if candidate.get('_prompt') or candidate['binding'] != 'page_only' or candidate['confidence'] < .80:
+                continue
+            disputed = candidate.get('reading_conflict') and candidate.get('region_scope') == 'entire_ocr_line'
+            if disputed:
+                readings = {(entry['text'], entry['line_index']) for entry in candidate.get('source_line_readings', [])}
+                hits = [row for row in near if evidence(row) and (row['raw'], row['i']) in readings]
+            else:
+                if candidate.get('reading_conflict') or candidate.get('notation_uncertain') or candidate['region_scope'] != 'ocr_line':
+                    continue
+                region = tuple(candidate['region'][axis] for axis in ('x', 'y', 'width', 'height'))
+                hits = [row for row in near if row['raw'] == candidate['text'] and row['orig'] == region and evidence(row)]
+            if len(hits) != 1:
+                continue
+            line = hits[0]
+            box = line['b']
+            width = box[2] - box[0]
+            # A joined line may tilt above the prompt's last corner. Its
+            # midpoint locates a review hint only if no other column intrudes.
+            if disputed:
+                center_y = (box[1] + box[3]) / 2
+                competing_column = any(
+                    row not in own and row['b'][0] >= right - height and row['b'][1] < stop
+                    and row['b'][3] >= top and linguistic(row) and overlap(row['b'], box) > .10 * width for row in rows
+                )
+                if (not end + .5 * height < center_y < stop - .4 * height or box[1] < end - .35 * height
+                        or overlap(lane, box) < .80 * width or competing_column):
+                    continue
+            elif box[1] < end - .2 * height or overlap(lane, box) < .85 * width:
+                continue
+            if (width <= 0 or box[3] > stop + .2 * height or box[1] - end > 6 * height
+                    or overlap(below['b'], box) < .70 * width):
+                continue
             # Finely printed worked examples can be perfectly legible equations.
             # Require a separate, visibly larger, differently aligned and lighter
             # mark than the local printed witnesses (strong colour alone is insufficient).
             if (not 1.45*height<=line['h']<=3.4*height or abs(line['angle']-median(r['angle'] for r in own))<1.6
                     or any(median(r['profile'][k] for r in own)-line['profile'][k]<level
                            for k,level in enumerate((.22,.17)))): continue
-            offers.setdefault(idx,[]).append((q,own,below))
+            offers.setdefault(index, []).append((q, own, below))
     for idx,choices in offers.items():
         if len(choices)!=1:continue
         q,own,below=choices[0]
+        if work[idx].get('reading_conflict'):
+            work[idx].update(region_question=dict(number=q['number'],section=q['section']),
+                             prompt_line_indices=[r['i'] for r in own],next_prompt_line_index=below['i'])
+            continue
         work[idx].update(binding='question',number=q['number'],section=q['section'],
                          binding_basis='same_frame_print_and_work_region',authorship='unverified',
                          prompt_line_indices=[r['i'] for r in own],next_prompt_line_index=below['i'])
+
+
+def _forms_single_column(printed, height):
+    line_left, _, line_right, _ = printed[0]['b']
+    for previous, current in zip(printed, printed[1:]):
+        previous_box, box = previous['b'], current['b']
+        baseline_offset = (box[1] + box[3] - previous_box[1] - previous_box[3]) / 2
+        if not -.6 * height <= baseline_offset <= 2.6 * height:
+            return False
+        if abs(baseline_offset) < .6 * height:
+            gap = box[0] - previous_box[2]
+            if not -.8 * height < gap < 1.6 * height:
+                return False
+            line_left = min(line_left, box[0])
+            line_right = max(line_right, box[2])
+        else:
+            overlap = min(line_right, box[2]) - max(line_left, box[0])
+            if overlap < .25 * min(line_right - line_left, box[2] - box[0]):
+                return False
+            line_left, line_right = box[0], box[2]
+    return True
+
+
+@dataclass
+class _AnswerLane:
+    printed: list
+    next_prompt: dict
+    rows: list
+    height: float
+    left: float
+    right: float
+
+    def relative_position(self, row):
+        """Use the terminal printed character as origin even when a hand covers the left margin."""
+        box = row['b']
+        end = self.printed[-1]['b']
+        overlap = min(self.right, box[2]) - max(self.left, box[0])
+        if (overlap < .85 * (box[2] - box[0]) or box[1] < end[3] - .2 * self.height
+                or box[3] > self.next_prompt['b'][1] + .2 * self.height):
+            return None
+        center_x = (box[0] + box[2]) / 2
+        center_y = (box[1] + box[3]) / 2
+        return ((center_x - end[2]) / self.height, (center_y - end[3]) / self.height)
+
+
+_WORKED_EXAMPLE = re.compile(
+    r'参考|示范|示例|范例|答案|解析|例题|解题过程|解法|题解|解答|workedexample|answerkey|[？?]|^\d+[.、．]', re.I
+)
+
+
+def _printed_lane(rows, stem, following, others, key, strip_heading, *, clipped, number, printed_number):
+    """Locate both boundaries from this photograph's printed text."""
+    if not stem.endswith(('?', '？')) or not following:
+        return None
+    matches = []
+    next_rows = []
+    for row in rows:
+        text = key(strip_heading(row['raw']))
+        if len(text) < 5 or row['score'] < .90 or sum(ch.isalpha() for ch in text) < 3:
+            continue
+        observed_number = printed_number(row['raw'])
+        if stem.count(text) == 1 and all(text not in other for other in [following, *others]):
+            if observed_number not in (None, number):
+                return None
+            matches.append((stem.index(text), len(text), row))
+        # A clipped leading glyph is acceptable only for locating the next
+        # boundary. Its remaining run must be exact and unique to that prompt.
+        fragments = (text, text[1:]) if len(text) >= 20 else (text,)
+        if observed_number in (None, number + 1) and any(
+                len(part) >= 10 and following.count(part) == 1
+                and all(part not in other for other in [stem, *others]) for part in fragments):
+            next_rows.append(row)
+
+    matches.sort(key=lambda match: match[0])
+    if len(matches) < 2 or matches[-1][0] + matches[-1][1] != len(stem):
+        return None
+    if any(start + length > following_match[0]
+           for (start, length, _), following_match in zip(matches, matches[1:])):
+        return None
+    printed = [row for _, _, row in matches]
+    covered = sum(length for _, length, _ in matches)
+    if covered < max(24, len(stem) * .55):
+        return None
+    if not clipped and (covered != len(stem) or printed_number(printed[0]['raw']) != number):
+        return None
+
+    height = median(row['h'] for row in printed)
+    if height < 1 or not _forms_single_column(printed, height):
+        return None
+    top = min(row['b'][1] for row in printed)
+    end = printed[-1]['b'][3]
+    left = min(row['b'][0] for row in printed)
+    right = max(row['b'][2] for row in printed)
+    boundaries = []
+    for row in next_rows:
+        box = row['b']
+        overlap = min(right, box[2]) - max(left, box[0])
+        if (1.5 * height < box[1] - end <= 14 * height
+                and overlap >= .55 * min(right - left, box[2] - box[0])):
+            boundaries.append(row)
+    if not boundaries:
+        return None
+
+    next_prompt = min(boundaries, key=lambda row: row['b'][1])
+    inner_rows = []
+    for row in rows:
+        box = row['b']
+        center_y = (box[1] + box[3]) / 2
+        overlap = min(right, box[2]) - max(left, box[0])
+        if (row in printed or not top - .4 * height <= center_y < next_prompt['b'][1]
+                or overlap < .5 * (box[2] - box[0])):
+            continue
+        text = row['t']
+        if (_WORKED_EXAMPLE.search(text) or (center_y < end - .1 * height and re.search(r'\d', text))
+                or (sum(ch.isalpha() for ch in text) >= 5 and not re.match(r'^假?设.{0,35}\d', text))):
+            return None
+        inner_rows.append(row)
+    return _AnswerLane(printed, next_prompt, inner_rows, height, left, right)
+
+
+def _valid_profile(profile):
+    return (isinstance(profile, list) and len(profile) == 2
+            and all(type(value) in (int, float) and 0 <= value <= 1 for value in profile))
+
+
+def _lighter_than_print(row, printed_contrast, minimum_difference):
+    profile = row['profile']
+    return _valid_profile(profile) and all(
+        background - stroke >= minimum
+        for background, stroke, minimum in zip(printed_contrast, profile, minimum_difference)
+    )
+
+
+def _observed_work(lane, work):
+    region = tuple(work['region'][axis] for axis in ('x', 'y', 'width', 'height'))
+    hits = [row for row in lane.rows if row['orig'] == region and row['raw'] == work['text']]
+    if len(hits) != 1 or not 1.25 * lane.height <= hits[0]['h'] <= 3.4 * lane.height:
+        return None
+    if not all(_valid_profile(row['profile']) for row in lane.printed):
+        return None
+    printed_contrast = [median(row['profile'][i] for row in lane.printed) for i in (0, 1)]
+    if not _lighter_than_print(hits[0], printed_contrast, (.22, .17)):
+        return None
+    # A printed setup below a question may introduce a publisher's solution.
+    for row in lane.rows:
+        if sum(ch.isalpha() for ch in row['t']) >= 5 and not _lighter_than_print(row, printed_contrast, (.15, .06)):
+            return None
+    return lane.relative_position(hits[0])
+
+
+_ARITHMETIC_TYPOGRAPHY = str.maketrans({'×': '*', '（': '(', '）': ')'})
+
+
+def _formula_reading(text, key):
+    return re.sub(r'(?<=\d)[xX](?=\d)', '*', key(text)).translate(_ARITHMETIC_TYPOGRAPHY)
+
+
+def _compare_independent_frames(source_id, reading, position, reference_lanes, sources, key):
+    image_hash = sources[source_id]['frame_sha256'].lower()
+    agreeing_by_image_hash = {}
+    conflicting_by_reading = {}
+    for reference_id, lane in reference_lanes.items():
+        reference_hash = sources[reference_id]['frame_sha256'].lower()
+        if reference_hash == image_hash:
+            continue
+        nearby = []
+        for row in lane.rows:
+            if row['score'] < .80 or '=' not in row['t']:
+                continue
+            other_position = lane.relative_position(row)
+            if (other_position and abs(position[0] - other_position[0]) <= .90
+                    and abs(position[1] - other_position[1]) <= .65):
+                nearby.append(row['raw'])
+        if len(nearby) > 1:
+            return None  # Cannot tell which of the two lines is the corresponding one.
+        if nearby:
+            if _formula_reading(nearby[0], key) == reading:
+                agreeing_by_image_hash[reference_hash] = reference_id
+            else:
+                conflicting_by_reading.setdefault(nearby[0], set()).add(reference_id)
+    if len(agreeing_by_image_hash) < 2:
+        return None
+    return sorted(agreeing_by_image_hash.values()), conflicting_by_reading
+
+
+def corroborate_answer_locations(works, questions, sources, *, key, strip_heading, printed_number):
+    """Locate work against fully observed, numbered problems in two different photographs."""
+    candidates = {}
+    for index, work in enumerate(works):
+        if (work['binding'] == 'page_only' and not work.get('reading_conflict') and not work.get('notation_uncertain')
+                and work['region_scope'] == 'ocr_line' and work['confidence'] >= .80):
+            candidates.setdefault(work['source_id'], []).append((index, work))
+    if not candidates or len(questions) > 100 or not 3 <= len(sources) <= 100:
+        return
+    geometry = {
+        source_id: _geometry_rows(source['result'], key) for source_id, source in sources.items()
+        if isinstance(source.get('frame_sha256'), str) and re.fullmatch(r'[a-fA-F0-9]{64}', source['frame_sha256'])
+    }
+    stems = {(question['section'], question['number']): key(strip_heading(question['question_text']))
+             for question in questions if isinstance(question.get('number'), int)}
+    offers = {}
+    for question in questions:
+        number = question.get('number')
+        section = question.get('section')
+        if not isinstance(number, int) or (section, number + 1) not in stems:
+            continue
+        stem = stems[section, number]
+        following = stems[section, number + 1]
+        others = [text for identity, text in stems.items() if identity not in ((section, number), (section, number + 1))]
+        lane_options = dict(key=key, strip_heading=strip_heading, number=number, printed_number=printed_number)
+        references = {}
+        for source_id in question['source_ids']:
+            if source_id in geometry:
+                lane = _printed_lane(geometry[source_id], stem, following, others, clipped=False, **lane_options)
+                if lane:
+                    references[source_id] = lane
+        if len(references) < 2:
+            continue
+        for source_id in candidates.keys() & geometry.keys():
+            lane = _printed_lane(geometry[source_id], stem, following, others, clipped=True, **lane_options)
+            if not lane:
+                continue
+            for index, work in candidates[source_id]:
+                position = _observed_work(lane, work)
+                if position:
+                    reading = _formula_reading(work['text'], key)
+                    comparison = _compare_independent_frames(source_id, reading, position, references, sources, key)
+                    if comparison:
+                        offers.setdefault(index, []).append((question, lane, *comparison))
+
+    for index, placements in offers.items():
+        if len(placements) != 1:
+            continue
+        question, lane, source_ids, conflicts = placements[0]
+        work = works[index]
+        work.update(corroborating_source_ids=source_ids, prompt_line_indices=[row['i'] for row in lane.printed],
+                    next_prompt_line_index=lane.next_prompt['i'])
+        identity = dict(number=question['number'], section=question['section'])
+        if conflicts:
+            work.update(reading_conflict=True, region_question=identity, alternative_readings=[
+                dict(text=text, source_ids=sorted(frame_ids)) for text, frame_ids in sorted(conflicts.items())
+            ])
+        else:
+            work.update(binding='question', binding_basis='corroborated_print_and_work_region',
+                        authorship='unverified', **identity)

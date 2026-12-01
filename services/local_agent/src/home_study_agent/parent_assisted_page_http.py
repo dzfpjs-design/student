@@ -55,8 +55,9 @@ def create_router(database, parent_auth, require_local_session):
     router = APIRouter(prefix='/v1/parent/children/{child_id}/mistake-learning', dependencies=[Depends(authorize)])
 
     @router.get('/assisted-page-previews')
-    def previews(child_id: str, session_id: Optional[str] = None, offset: int = Query(default=0, ge=0)):
-        return call(pages.previews, child_id, session_id, offset)
+    def previews(child_id: str, session_id: Optional[str] = None, offset: int = Query(default=0, ge=0),
+                 include_published: bool = False):
+        return call(pages.previews, child_id, session_id, offset, include_published)
 
     @router.get('/assisted-pages')
     def history(child_id: str):

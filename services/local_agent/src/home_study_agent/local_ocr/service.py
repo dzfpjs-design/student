@@ -46,7 +46,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 16
+OCR_PIPELINE_VERSION = 17
 
 
 class OcrEngineUnavailable(RuntimeError):
@@ -411,6 +411,19 @@ class LocalOcrService:
         except (ValueError, TypeError, KeyError, np.linalg.LinAlgError):
             # Preserve OCR for local review, but never fabricate missing geometry.
             text_geometry = None
+        review_fragment = None
+        if (len(lines) == 1 and len(lines[0]["text"].strip()) == 1 and lines[0]["confidence"] < .78
+                and orientation_ambiguous and {"too_dark", "blurred"} <= set(quality["issues"])
+                and ("low_contrast" in quality["issues"] or "content_unverifiable" in quality["issues"])):
+            # A lone uncertain glyph from a defocused dark frame must not become
+            # ordinary preview text or enter a later page draft. Retain its
+            # original reading and position for local review.
+            review_fragment = {"text": lines[0]["text"], "confidence": lines[0]["confidence"],
+                               "frame_sha256": sha256(image_bytes).hexdigest()}
+            if text_geometry:
+                review_fragment["frame_polygon"] = text_geometry["lines"][0]["frame_polygon"]
+            quality["issues"].append("unreadable_low_light_fragment")
+            lines, text_geometry = [], None
         if engine is None:
             raise OcrEngineUnavailable("No local OCR engine is healthy")
         confidence = round(sum(line["confidence"] for line in lines) / len(lines), 3) if lines else 0.0
@@ -450,6 +463,7 @@ class LocalOcrService:
                 "manual_review": {"required": not quality["passed"] or confidence < .78 or bool(formula_manual_reasons) or bool(review_reasons),
                                   "reasons": quality["issues"] + (["low_ocr_confidence"] if confidence < .78 else []) + formula_manual_reasons + review_reasons,
                                   "correction_mark_candidates": correction_candidates,
+                                  **({"low_light_fragment": review_fragment} if review_fragment else {}),
                                   "auto_accept_allowed": False,
                                   "handwriting": "not inferred; add/edit fields manually unless a local handwriting engine is installed",
                                   "math": "formula candidates require human formula editing; no current provider may auto-apply LaTex"},

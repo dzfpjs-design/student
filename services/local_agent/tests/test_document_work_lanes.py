@@ -79,3 +79,65 @@ def test_actual_contrast_features_compare_each_stroke_to_local_paper_and_ignore_
     printed=measure_local_ink(tile,quad)
     pencil=measure_local_ink(tile,[[x,y+68] for x,y in quad])
     assert printed[0]>pencil[0]+.22 and printed[1]>pencil[1]+.17
+
+
+@pytest.mark.parametrize('change,number,disputed',[
+    ('none',1,False),('one_frame',None,False),('reused_hash',None,False),
+    ('other_page',None,False),('wrong_column',None,False),('nearby_conflict',None,True),
+    ('noisy_neighbour',1,False),('printed_setup',None,False),('unverified_notation',None,False),
+    ('another_number',None,False),('historical_unlabelled',None,False),
+])
+def test_cross_frame_flat_writing_requires_independent_registered_print_and_readings(change,number,disputed):
+    from copy import deepcopy
+    from home_study_agent.document_page_question_inventory import _printed_number, _strip_head
+    from home_study_agent.document_answer_regions import corroborate_answer_locations
+    first='校园图书角收到一批同学们自己制作的书签，'
+    last='这些书签每份装入四个，最后一共能装多少份？'
+    next_question='活动小组明天要去校外观察花草，预计需要多少人？'
+    study=[row(first[4:],80,100,310),row(last,40,132,350),
+           row('84÷4=21',140,194,160,34,profile=(.22,.42)),row(next_question,40,266,385)]
+    witnesses=[row('1.'+first,25,40,365),row(last,40,72,350),row('84÷4=21',140,134,160,34),row(next_question,40,206,385)]
+    sources={n:dict(frame_sha256=str(i+1)*64,result=dict(lines=deepcopy(lines)))
+             for i,(n,lines) in enumerate([('today',study),('a',witnesses),('b',witnesses),('c',witnesses)])}
+    q=[dict(number=1,section='',source_ids=['a','b','c'],question_text=first+last),
+       dict(number=2,section='',source_ids=['a','b','c'],question_text=next_question)]
+    work=dict(text='84÷4=21',region=dict(x=140,y=194,width=160,height=34),binding='page_only',region_scope='ocr_line',
+              confidence=.96,basis='response_layout',source_id='today',number=None,review_required=True)
+    if change=='one_frame': sources.pop('b'); sources.pop('c')
+    if change=='reused_hash':
+        for name in ('b','c'):sources[name]['frame_sha256']=sources['a']['frame_sha256']
+    if change=='other_page':sources['today']['result']['lines'][0]['text']='学校准备开展另外一项活动，'
+    if change=='wrong_column':
+        for name in ('a','b'):sources[name]['result']['lines'][2]=row('84÷4=21',650,134,160,34)
+    if change=='nearby_conflict':sources['c']['result']['lines'][2]['text']='84÷4=27'
+    if change=='noisy_neighbour':sources['c']['result']['lines'].append(row('84÷4=27',650,134,160,34))
+    if change=='printed_setup':sources['today']['result']['lines'].append(row('设这几份书签共有4组',120,160,170))
+    if change=='unverified_notation':work['notation_uncertain']=True
+    if change=='another_number':sources['today']['result']['lines'][0]['text']='3.'+first[4:]
+    if change=='historical_unlabelled':
+        for name in ('b','c'): sources[name]['result']['lines'][0]['text']=first
+    corroborate_answer_locations([work],q,sources,key=lambda t:t,strip_heading=_strip_head,printed_number=_printed_number)
+    assert work['number']==number and (work.get('reading_conflict') is True)==disputed
+    if number:
+        assert work['corroborating_source_ids']==['a','b','c'] and work['authorship']=='unverified'
+    if disputed:
+        assert work['region_question']['number']==1 and work['binding']=='page_only'
+        assert work['alternative_readings']==[dict(text='84÷4=27',source_ids=['c'])]
+
+
+@pytest.mark.parametrize('case,located',[('mixed',True),('competing_column',False),('wrong_row',False)])
+def test_joined_arithmetic_text_retains_whole_line_witness_and_only_a_location_hint(case,located):
+    rows,work,questions=setup()
+    mixed=row('28÷4=7（组）14＋2=16',120,175,330,34,angle=2.5,profile=(.20,.49))
+    rows[2]=mixed
+    work.update(text='28÷4=7',reading_conflict=True,region_scope='entire_ocr_line',
+                source_line_readings=[dict(text=mixed['text'],line_index=2)])
+    if case=='competing_column':
+        rows.append(row('第二栏的不同题目',425,170,280))
+        # The joined line reaches into the other printed column.
+        rows[2]=row(mixed['text'],120,174,411,34,angle=2.5,profile=(.20,.49))
+    if case=='wrong_row': work['source_line_readings'][0]['line_index']=3
+    locate(rows,work,questions)
+    assert work['binding']=='page_only' and work.get('number') is None
+    assert bool(work.get('region_question'))==located
+    if located: assert work['region_question']==dict(number=1,section='')

@@ -103,7 +103,7 @@ class DocumentOcrPreviewService:
         return row['child_id'], row['state']
 
     @classmethod
-    def _capture_scope(cls, connection, session_id, generation, expected_lease_id, expected_phase=None):
+    def active_capture_scope(cls, connection, session_id, generation, expected_phase=None):
         child_id, phase = cls._active_scope(connection, session_id)
         if expected_phase is not None and phase != expected_phase:
             raise ValueError('DOCUMENT_PREVIEW_SOURCE_CHANGED')
@@ -114,9 +114,16 @@ class DocumentOcrPreviewService:
             AND julianday(l.expires_at)>julianday('now')
             ORDER BY l.opened_at DESC, l.lease_id DESC LIMIT 1""",
             (session_id, child_id, generation)).fetchone()
-        if not lease or lease['lease_id'] != expected_lease_id:
+        if not lease:
             raise ValueError('DOCUMENT_PREVIEW_SOURCE_CHANGED')
         return child_id, lease['lease_id'], phase
+
+    @classmethod
+    def _capture_scope(cls, connection, session_id, generation, expected_lease_id, expected_phase=None):
+        scope = cls.active_capture_scope(connection, session_id, generation, expected_phase)
+        if scope[1] != expected_lease_id:
+            raise ValueError('DOCUMENT_PREVIEW_SOURCE_CHANGED')
+        return scope
 
     @staticmethod
     def _pending_inspection(connection, turn_id, session_id, child_id, phase, *, completing=False):

@@ -39,6 +39,13 @@ def persist_monitor_details(database, session_id, artifact_id, changes, *, basel
             merged = dict(current)
             publication = None
             for key, proposed in changes.items():
+                if (key == 'cloud_vision_fallback' and changes.get('monitor_capture_phase') == 'homework_capture'
+                        and proposed.get('status') in {'succeeded', 'needs_review'}):
+                    preference = c.execute(
+                        'SELECT cloud_model_text_allowed FROM privacy_preference WHERE singleton_id=1').fetchone()
+                    if not preference or preference[0] != 1:
+                        proposed = {'status': 'blocked', 'error_code': 'DOCUMENT_VISION_CLOUD_NOT_ALLOWED',
+                                    'request_id': proposed.get('request_id'), 'privacy': proposed.get('privacy', {})}
                 before, live = value(baseline, key), value(current, key)
                 target = value({key: proposed}, key)
                 if live != before and live != target:

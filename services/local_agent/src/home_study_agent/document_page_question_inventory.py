@@ -54,6 +54,14 @@ def printed_example_heading(text):
     return (n,match.end()) if 0<n<=999 else None
 
 
+def _printed_number(text):
+    example = printed_example_heading(text)
+    if example:
+        return example[0]
+    numbered = _MAIN.match(text)
+    return int(numbered.group(1) or numbered.group(2)) if numbered else None
+
+
 def _strip_head(text):
     heading=printed_example_heading(text)
     return text[heading[1]:] if heading else _MAIN.sub('',text,count=1)
@@ -471,6 +479,22 @@ def _work_row(source, candidate, rows, size):
                 region=dict(zip(('x','y','width','height'),box)))
 
 
+def _original_line_reading(region, lines):
+    """Find the unique original line covering the same pixels as a local prefix reread."""
+    left, top, width, height = (region[axis] for axis in ('x', 'y', 'width', 'height'))
+    matches = []
+    for index, row in enumerate(lines):
+        box = _line_box(row) if isinstance(row, dict) else None
+        if not box or not isinstance(row.get('text'), str) or not 0 < len(row['text']) <= 220:
+            continue
+        row_left, row_top, row_width, row_height = box
+        overlap_x = max(0, min(left + width, row_left + row_width) - max(left, row_left))
+        overlap_y = max(0, min(top + height, row_top + row_height) - max(top, row_top))
+        if overlap_x * overlap_y >= .80 * max(width * height, row_width * row_height):
+            matches.append(dict(text=row['text'], line_index=index))
+    return matches[0] if len(matches) == 1 else None
+
+
 def _separate_responses(source):
     """Require the actual same-frame, individually located OCR rows behind each ink claim."""
     result = source['result']
@@ -503,6 +527,10 @@ def _separate_responses(source):
     for candidate in result.get('written_response_candidates') or []:
         work = _work_row(source,candidate,page_rows,size)
         if work:
+            if work.get('reading_conflict') and work.get('region_scope') == 'entire_ocr_line':
+                witness = _original_line_reading(work['region'], result.get('lines') or [])
+                if witness:
+                    work['source_line_readings'] = [witness]
             add(work)
     blocks=[]
     for original in result.get('question_blocks') or []:
@@ -565,15 +593,19 @@ def _bind_response_rows(works, questions, sources, confirmed_page):
                    and _key(q['question_text']) == prompt]
         if len(matches)==1:
             work.update(binding='question',number=matches[0]['number'],section=matches[0]['section'])
-    from .document_answer_regions import locate_review_work
-    for sid, result in sources.items():
+    from .document_answer_regions import corroborate_answer_locations, locate_review_work
+    for sid, source in sources.items():
         local_work = [w for w in works if w['source_id']==sid]
-        locate_review_work(result, sid, local_work, questions, confirmed_page=confirmed_page,
-                           key=_key, strip_heading=_strip_head)
+        locate_review_work(source['result'], sid, local_work, questions, confirmed_page=confirmed_page,
+                           key=_key, strip_heading=_strip_head, printed_number=_printed_number)
+    if confirmed_page is True:
+        corroborate_answer_locations(works, questions, sources, key=_key, strip_heading=_strip_head, printed_number=_printed_number)
     return _group_observations(works, lambda p: (
         p['text'], p['number'], p['section'], p['basis'], p['binding'], p['region_scope'],
         p.get('binding_basis'), p.get('authorship'), p.get('reading_conflict'),
-        p.get('notation_uncertain', False),
+        p.get('notation_uncertain', False), tuple((p.get('region_question') or {}).items()),
+        tuple(e['text'] for e in p.get('source_line_readings', [])),
+        tuple(e['text'] for e in p.get('alternative_readings', [])),
     ))
 
 
@@ -975,8 +1007,7 @@ def inventory_page_questions(sources, *, expected_count=None, expected_question_
             continue
         src, source_work = _separate_responses(src)
         works.extend(source_work)
-        if source_work:
-            work_sources[src['source_id']]=src['result']
+        work_sources[src['source_id']]=src
         for item in _read_source(src,course_items or {},events,partials):
             identity=(item['section'],item['number'],_key(item['question_text']) if item['number'] is None else '')
             groups[identity].append(item)
