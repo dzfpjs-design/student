@@ -535,6 +535,86 @@ def _boundary_witnesses(work, source_id, lane, references, sources, key):
     return sorted(images.values()) if len(images) >= 2 else []
 
 
+_WRITTEN_OPERATION = re.compile(r'([0-9]+)[+*/÷−-][0-9()+*/÷−.\-]+=(\d+)\(([\u3400-\u9fff]{1,4}1?)\)')
+_ASKED_UNIT = re.compile(r'(?:多少|几)([\u3400-\u9fff]{1,4})[?？]?$')
+
+
+def _visible_chain(lane, rows, last_readings, printed_units, following, key):
+    """A boundary-crossing line must extend two aligned operations on the paper."""
+    unit, next_unit = printed_units
+    terminal = [r for r in rows if r['score'] >= .90 and len(r['t'].rstrip('?？')) >= 6
+                and r['t'].rstrip('?？').endswith(next_unit.group(0).rstrip('?？'))
+                and following.rstrip('?？').endswith(r['t'].rstrip('?？'))
+                and lane.next_prompt['b'][1] <= r['b'][1] <= lane.next_prompt['b'][3] + 3 * lane.height
+                and min(lane.right,r['b'][2])-max(lane.left,r['b'][0]) >= .7*(r['b'][2]-r['b'][0])]
+    if len(terminal) != 1 or not lane.printed[-1]['t'].rstrip('?？').endswith(unit.group(0).rstrip('?？')):
+        return None
+    observed = sorted(lane.rows, key=lambda r: (r['b'][1]+r['b'][3])/2)
+    matching = [i for i,r in enumerate(observed) if _formula_reading(r['raw'],key) in last_readings]
+    if len(matching) != 1 or matching[0] < 2:
+        return None
+    end = matching[0]
+    chain = observed[end-2:end+1]
+    forms = [_WRITTEN_OPERATION.fullmatch(_formula_reading(row['raw'],key)) for row in chain]
+    if not all(forms) or min(row['score'] for row in chain)<.80 or not _boundary_position(lane,chain[-1]):
+        return None
+    successes = [form.group(2) for form in forms[:2]]
+    if (min(map(len,successes)) < 2 or successes[0]==successes[1]
+            or successes != [form.group(1) for form in forms[1:]] or forms[-1].group(3)!=unit.group(1)
+            or any(form.group(3) not in (unit.group(1),unit.group(1)+'1') for form in forms[:2])):
+        return None
+    gaps = []
+    for a,b in zip(chain,chain[1:]):
+        first, second, h = a['b'], b['b'], lane.height
+        gap=(second[1]+second[3]-first[1]-first[3])/(2*h)
+        if (abs(first[0]-second[0])>.65*h or not .85<=gap<=2.1
+                or abs(a['angle']-b['angle'])>3 or not lane.relative_position(a)):
+            return None
+        gaps.append(gap)
+    if abs(gaps[1]-gaps[0])>.45:
+        return None
+    return chain
+
+
+def _sequence_assignment(work, observation, works, lane, references, geometry, stems, key):
+    identity = (observation['section'],observation['preceding_number'])
+    following = stems[identity[0],identity[1]+1]
+    units = [_ASKED_UNIT.search(stems[identity]), _ASKED_UNIT.search(following)]
+    if not all(units) or units[0].group(1)==units[1].group(1):
+        return False
+    readings = {_formula_reading(t,key) for t in (work['text'],work['notation_reread']['text'])}
+    sid = work['source_id']
+    chain = _visible_chain(lane,geometry[sid],readings,units,following,key)
+    if not chain:
+        return False
+    witnesses = observation['corroborating_source_ids']
+    for row in chain[:2]:
+        anchors = [other for other in works if (other['source_id'],other.get('section',''),other.get('number')) == (sid,*identity)
+                   and other.get('binding_basis')=='corroborated_print_and_work_region' and other['text']==row['raw']
+                   and tuple(other['region'][axis] for axis in ('x','y','width','height'))==row['orig']]
+        if len(anchors)!=1:
+            return False
+    for ref in witnesses:
+        other = _visible_chain(references[ref],geometry[ref],readings,units,following,key)
+        if not other or any(_formula_reading(a['raw'],key).rsplit('(',1)[0] != _formula_reading(b['raw'],key).rsplit('(',1)[0]
+                            for a,b in zip(chain[:2],other[:2])):
+            return False
+    position = _boundary_position(lane,chain[-1])
+    rivals = {r.rsplit('(',1)[0]+'('+units[1].group(1)+')' for r in readings}
+    for ref,other_lane in references.items():
+        if ref in witnesses:
+            continue
+        for row in other_lane.rows:
+            if row['score'] >= .80 and _formula_reading(row['raw'],key) in rivals:
+                other_position = _boundary_position(other_lane,row)
+                if other_position and abs(position[0]-other_position[0]) <= .90 and abs(position[1]-other_position[1]) <= .65:
+                    return False
+    work.update(binding='question',binding_basis='corroborated_work_sequence',authorship='unverified',
+                number=identity[1],section=identity[0],corroborating_source_ids=witnesses,
+                preceding_work_line_indices=[row['i'] for row in chain[:2]],next_prompt_line_index=lane.next_prompt['i'])
+    return True
+
+
 def corroborate_answer_locations(works, questions, sources, *, key, strip_heading, printed_number):
     """Locate work against fully observed, numbered problems in two different photographs."""
     candidates = {}
@@ -589,9 +669,9 @@ def corroborate_answer_locations(works, questions, sources, *, key, strip_headin
                                 boundary_references[other_id] = other
                     evidence = _boundary_witnesses(work, source_id, lane, boundary_references, sources, key)
                     if evidence:
-                        boundary_offers.setdefault(index, []).append(dict(preceding_number=number,
+                        boundary_offers.setdefault(index, []).append((dict(preceding_number=number,
                             following_number=number+1, section=section, basis='overlapping_printed_boundary',
-                            corroborating_source_ids=evidence))
+                            corroborating_source_ids=evidence),lane,boundary_references))
                     continue
                 position = _observed_work(lane, work)
                 if position:
@@ -599,10 +679,6 @@ def corroborate_answer_locations(works, questions, sources, *, key, strip_headin
                     comparison = _compare_independent_frames(source_id, reading, position, references, sources, key)
                     if comparison:
                         offers.setdefault(index, []).append((question, lane, *comparison))
-
-    for index, observations in boundary_offers.items():
-        if len(observations) == 1:
-            works[index]['boundary_review'] = observations[0]
 
     for index, placements in offers.items():
         if len(placements) != 1:
@@ -630,12 +706,22 @@ def corroborate_answer_locations(works, questions, sources, *, key, strip_headin
                     # The alternative exists on other registered ink; no
                     # numeral is supplied or removed from the source transcript.
                     focus['supported_unit'] = current[:-1]
+                    # A unit disagreement affects the transcription. The
+                    # registered arithmetic body and its question location agree.
+                    work.update(binding='question',binding_basis='corroborated_print_and_work_region',
+                                authorship='unverified',**identity)
             work.update(reading_conflict=True, region_question=identity, alternative_readings=[
                 dict(text=text, source_ids=sorted(frame_ids)) for text, frame_ids in sorted(conflicts.items())
             ])
         else:
             work.update(binding='question', binding_basis='corroborated_print_and_work_region',
                         authorship='unverified', **identity)
+
+    for index, observations in boundary_offers.items():
+        if len(observations) == 1:
+            evidence,lane,references = observations[0]
+            if not _sequence_assignment(works[index],evidence,works,lane,references,geometry,stems,key):
+                works[index]['boundary_review'] = evidence
 
 
 def verified_focus_geometry(source):
@@ -688,4 +774,8 @@ def registered_review_focus(row, component, geometry):
                     'operator':'separate_lower_mark'}
     if evidence.get('stroke_observation') == observations[component]:
         result['stroke_observation'] = observations[component]
+        from .local_ocr.arithmetic_focus import validated_pixel_reading
+        witness = validated_pixel_reading(row['text'], evidence)
+        if witness:
+            result['pixel_reading'] = witness
     return result

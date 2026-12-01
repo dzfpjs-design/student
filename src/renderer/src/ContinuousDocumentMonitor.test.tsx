@@ -330,6 +330,22 @@ describe('continuous document monitor device lifecycle', () => {
       expect(voiceCaptureReference('session', 'child').question_reference).toBeNull()
     })
 
+    it.each([['worksheet_photo_rows_v1','isolated_photo_and_local_ink',true],['worksheet_photo_rows_v1','old_mixed_sheet',false],['other_gate','isolated_photo_and_local_ink',false]] as const)(
+      'labels cloud-only candidate handwriting without assigning a question for %s', async (gate, basis, visible) => {
+        prepareWarmPreview().mockResolvedValueOnce({...warmPreview,cloud_vision_fallback:{
+          status:'needs_review',privacy:{gate_version:gate,uploaded:'worksheet_photo_regions'},
+          region_review:{rows:[{role:'unread',status:'cloud_only',reading:'14+15=30',reading_basis:basis}]},
+        }})
+        let view!: ReturnType<typeof render>
+        await act(async () => { view=render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture"/>) })
+        await advance(3000)
+        expect(!!view.queryByRole('region',{name:'云端新读到的笔迹，题号待核对'})).toBe(visible)
+        expect(!!view.queryByText('14+15=30')).toBe(visible)
+        if (basis==='old_mixed_sheet') expect(view.getByText(/检测到 1 处未读清的笔迹/)).toBeTruthy()
+        expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+        expect(voiceCaptureReference('session','child').question_reference).toBeNull()
+      })
+
     it('rejects a draft returned for a different physical page group', async () => {
       prepareWarmPreview().mockResolvedValueOnce({ ...warmPreview, text: '错误页面不可显示', page_draft: {
         page_token: 'wrong-page', anchor_preview_id: 'other', merged: false, frame_count: 1, reason: 'unmatched', lines: []
@@ -572,6 +588,87 @@ describe('continuous document monitor device lifecycle', () => {
         if (subtle) Object.defineProperty(crypto, 'subtle', subtle)
         else Reflect.deleteProperty(crypto, 'subtle')
       }
+    })
+
+    it('saves new writing during slow cloud review and attaches the late result to the original row', async () => {
+      const delayed = deferred<Awaited<ReturnType<typeof localApi.createDocumentMonitorPreview>>>()
+      const preview = prepareWarmPreview().mockReturnValueOnce(delayed.promise)
+        .mockResolvedValueOnce({ ...warmPreview, preview_id: 'new-writing', text: '新写的算式' })
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(3000)
+      const original = preview.mock.calls[0]
+      const receipt = { ...warmPreview, client_action_id: original[3], frame_signature: original[6] }
+      const history = vi.mocked(localApi.documentMonitorPreviews)
+      history.mockResolvedValue({ items: [{ ...receipt, frame_signature: 'f'.repeat(64) }] })
+      await advance(5000)
+      expect(view.queryByText(warmPreview.text)).toBeNull()
+      history.mockResolvedValue({ items: [receipt] })
+      await advance(5000)
+      expect(view.getByText(warmPreview.text)).toBeTruthy()
+      expect(localApi.resolveDocumentMonitorPreview).not.toHaveBeenCalled()
+      const pixels = new Uint8Array(64).fill(210)
+      pixels.fill(70,20,40)
+      features = { ...features, contentFingerprint: { width: 8, height: 8, pixels } }
+      await advance(21_000)
+      expect(preview).toHaveBeenCalledTimes(2)
+      expect(original[4].aborted).toBe(false)
+      const first = view.getByText(warmPreview.text).closest('details')!
+      const newest = view.getByText('新写的算式').closest('details')!
+      expect(view.getByLabelText('本机待核对预览').querySelector('details')).toBe(newest)
+      await act(async () => { delayed.resolve({ ...receipt, cloud_vision_fallback: {
+        status: 'needs_review', region_review: { rows: [{ role: 'work', local_text: '8 + 4 = 13', reading:'8 - 4 = 13',
+        status:'conflicts', local_disputed: true }] }
+      } }) })
+      expect(first.querySelector('[aria-label="本次云端复读"]')).toBeTruthy()
+      expect(newest.querySelector('[aria-label="本次云端复读"]')).toBeNull()
+      expect(view.getByLabelText('本机待核对预览').querySelector('details')).toBe(newest)
+    })
+
+    it('keeps a named inspection pending when an earlier worksheet photo finishes cloud review', async () => {
+      type Preview = Awaited<ReturnType<typeof localApi.createDocumentMonitorPreview>>
+      const automatic = deferred<Preview>(), inspection = deferred<Preview>()
+      const post = prepareWarmPreview().mockReturnValueOnce(automatic.promise).mockReturnValueOnce(inspection.promise)
+      const resolve = vi.fn(), report = vi.fn()
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(3000)
+      const original = post.mock.calls[0]
+      const receipt = { ...warmPreview, client_action_id: original[3], frame_signature: original[6] }
+      vi.mocked(localApi.documentMonitorPreviews).mockResolvedValue({ items: [receipt] })
+      await advance(5000)
+      act(() => window.dispatchEvent(new CustomEvent('hsc-document-monitor-voice-action', {
+        cancelable: true, detail: { sessionId: 'session', action: 'inspect', inspectionTurnId: 'read-the-next-question', resolve, report }
+      })))
+      await advance(3500)
+      expect(post).toHaveBeenCalledTimes(2)
+      const named = post.mock.calls[1]
+      await act(async () => { automatic.resolve({ ...receipt, cloud_vision_fallback: { status:'unchanged' } }) })
+      expect(named[4].aborted).toBe(false)
+      expect(report).not.toHaveBeenCalled()
+      await act(async () => { inspection.resolve({ ...warmPreview, preview_id:'current-inspection',
+        client_action_id:named[3], inspection_turn_id:named[7],inspection_response_text:'刚才写的第二行。' }) })
+      expect(report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({preview_id:'current-inspection'}))
+      expect(localApi.resolveDocumentMonitorPreview).not.toHaveBeenCalled()
+    })
+
+    it('saves a different settled paper during slow formal OCR without resending the stationary page', async () => {
+      const formal = deferred<typeof artifact>()
+      vi.mocked(localApi.runDocumentMonitorOcr).mockReturnValueOnce(formal.promise)
+      const local = prepareWarmPreview()
+      const pixels = new Uint8Array(64).fill(180)
+      features = { ...features, paperRatio:.72,skinRatio:.01, contentFingerprint:{width:8,height:8,pixels} }
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(16_000)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      expect(local).not.toHaveBeenCalled()
+      features = { ...features,
+        fingerprint: Uint8Array.from({length:48},(_,i) => i%2 ? 80 : 200),
+        contentFingerprint:{width:8,height:8,pixels:Uint8Array.from(pixels,(_,i) => i%2 ? 65 : 170)} }
+      await advance(8_000)
+      expect(local).toHaveBeenCalledOnce()
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      expect(localApi.resolveDocumentMonitorPreview).not.toHaveBeenCalled()
+      await act(async () => { formal.resolve(artifact) })
     })
 
     it('records a changed settled paper and new handwriting in the same observation generation', async () => {
@@ -2630,7 +2727,8 @@ describe('continuous document monitor device lifecycle', () => {
       ['DOCUMENT_VISION_CLOUD_NOT_ALLOWED', '未获授权'],
       ['DOCUMENT_VISION_RATE_LIMITED', '正在限流'],
       ['DOCUMENT_VISION_TIMEOUT', '响应超时'],
-      ['DOCUMENT_VISION_HTTP_404', '请家长核对业务空间的视觉模型和接入地址'],
+      ['DOCUMENT_VISION_HTTP_404', '视觉服务返回 404'],
+      ['DOCUMENT_VISION_UPSTREAM_REJECTED', '服务商未处理这次复读'],
       ['DOCUMENT_VISION_MODEL_UNAVAILABLE', '请家长核对模型名称和调用权限'],
     ])('explains the cloud boundary %s without claiming success', async (code, message) => {
       vi.mocked(localApi.runDocumentMonitorOcr).mockResolvedValue({

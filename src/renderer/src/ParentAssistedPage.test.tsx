@@ -3,17 +3,58 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ParentAssistedPage } from './ParentAssistedPage'
 
+it('reads the per-child photo grant, persists the selected recipient and restores its switch on reopening', async () => {
+  const recipient = '1'.repeat(64)
+  const changes: unknown[] = []
+  let enabled = false
+  let version = '0'
+  const route = '/v1/parent/children/grade-four/worksheet-photo-review'
+  async function request<T>(path: string, options?: RequestInit): Promise<T> {
+    if (path === route) {
+      if (options?.method === 'PUT') {
+        const body = JSON.parse(String(options.body))
+        changes.push(body)
+        expect(body.recipient).toBe(recipient)
+        expect(body.version).toBe(version)
+        enabled = body.enabled
+        version = enabled ? 'a'.repeat(32) : 'b'.repeat(32)
+      }
+      return {child_id:child.child_id, enabled, available:true, recipient, recipient_host:'vision.example.org',
+        model:'deepseek-test', version} as T
+    }
+    return (path.includes('assisted-page-previews') ? {sessions:[]} : {items:[]}) as T
+  }
+  const view = render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  const toggle = await screen.findByRole('checkbox',{name:/允许自动用题区照片复读/})
+  expect(toggle).not.toBeChecked()
+  expect(screen.getByText(/vision.example.org · deepseek-test/)).toBeVisible()
+  fireEvent.click(toggle)
+  await waitFor(() => expect(toggle).toBeChecked())
+  view.unmount()
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  const restored = await screen.findByRole('checkbox',{name:/允许自动用题区照片复读/})
+  expect(restored).toBeChecked()
+  fireEvent.click(restored)
+  await waitFor(() => expect(restored).not.toBeChecked())
+  expect(changes).toHaveLength(2)
+})
+
 const child = { child_id: 'grade-four', nickname: '果果', grade: '四年级', curriculum_region: '南京', status: 'active' }
 const now = '2026-11-30T11:00:07Z'
 const frame = (id: string, text: string, anchor = 'paper') => ({ preview_id: id, anchor_id: anchor, created_at: now, text, question_count: 1 })
 const receipt = {
+  unread_ink_regions: [{zone:'下部'}],
+  cloud_only_candidates: [{source_id:'photo',reading:'14+15=30',prepared_region:{x:22,y:60,width:120,height:19}}],
   page_id: 'sheet-1', session_id: 'session-1', child_id: child.child_id, subject: '数学', helper: 'mother',
   observation: 'completed_with_parent_explanation', needs_independent_retest: true, expected_count: 3, recognized_count: 1,
   complete: false, created_at: now, questions: [{ mistake_id: 'mistake-1', number: 12, section: '应用题', question_text: '服务端核对后的完整题干', corroborating_preview_ids: ['prev-1','prev-2'] }],
   pending: [{ reason: 'expected_question_unresolved', number: 13 }],
   partial_questions: [{ partial_id: 'f1', observed_text: '还要走多少米？', missing: ['missing_givens'], possible_printed_reading: {number:13, question_text:'其他拍摄记录中完整的一道题',source_ids:['prev-1','prev-2'],page_association:'unconfirmed',recapture_overlap:'还要走多少米'} }],
   written_response_candidates: [
-    { text: '24+18=42', binding: 'page_only', basis: 'response_layout', notation_reread: { text: '(24+18)=42', original_symbol:'8', alternate_symbol:')', review_required:true } },
+    { text: '24+18=42', binding: 'page_only', basis: 'response_layout', notation_reread: { text: '(24+18)=42', original_symbol:'8', alternate_symbol:')', review_required:true },
+      review_focus: {component:'closing_parenthesis', pixel_reading:{text:'(24+18)=42'}} },
     { text: '63÷7=9', binding: 'page_only', basis: 'response_layout', reading_conflict: true,
       region_question: { number: 12, section: '' }, alternative_readings: [{ text: '63÷7=8' }] },
     { text: '56÷8=7', number: 12, binding: 'question', basis: 'response_layout',
@@ -70,11 +111,15 @@ it('confirms the paper, selects complementary frames, retries the same action an
   expect(within(shown).getByText(/是否属于本页仍待核对/)).toBeInTheDocument()
   expect(within(shown).getByRole('region', { name: '读到的题干片段' })).toHaveTextContent('还要走多少米？缺已知条件')
   const work = within(shown).getByRole('region', { name: '纸面作答待核对' })
+  expect(within(shown).getByRole('region',{name:'云端新读到的笔迹，题号待核对'})).toHaveTextContent('14+15=30')
+  expect(within(shown).getByRole('region',{name:'未读清的笔迹'})).toHaveTextContent('纸面下部')
+  expect(work).not.toHaveTextContent('14+15=30')
   expect(work).toHaveTextContent('24+18=42所属题目待核对')
   expect(work).toHaveTextContent('63÷7=9位于第 12 题下方，读数待核对')
   expect(work).toHaveTextContent('其他帧读作 63÷7=8')
   expect(work).toHaveTextContent('运算符待核对，同一处笔迹读作「÷」「+」')
   expect(work).toHaveTextContent('局部复读为 (24+18)=42')
+  expect(work).toHaveTextContent('本机整行与局部笔迹复读一致 (24+18)=42')
   expect(within(shown).getByText(/从同次采集的 2 张画面找回/)).toBeTruthy()
   expect(within(shown).getByRole('region', { name: '纸面作答待核对' })).toHaveTextContent('56÷8=7第 12 题下方的算式 · 书写者待核对')
   expect(attempts).toHaveLength(2)
@@ -197,7 +242,8 @@ it('shows scoped cloud evidence and keeps parent corrections separate from machi
   let version=0, reviewed=false, cloud=false
   const row = () => ({...baseRow,parent_review_revision:version,parent_review:reviewed ?
     {text:'63÷7=8',number:12,section:'应用题',question_mistake_id:'mistake-1'} : null,
-    cloud_readings:cloud ? [{status:'conflicts',reading:'63÷7=8'}] : []})
+    cloud_readings:cloud ? [{status:'conflicts',reading:'63÷7=8'}] : [],
+    source_line_cloud_readings:cloud ? [{status:'conflicts',reading:'63÷7=8（支） 17+5=22（支）'}] : []})
   const page=()=>({...receipt,preview_ids:['one'],written_response_candidates:[row()]})
   async function request<T>(path:string,init?:RequestInit):Promise<T> {
     if (path.endsWith('/one/cloud-review')) {
@@ -228,6 +274,7 @@ it('shows scoped cloud evidence and keeps parent corrections separate from machi
   expect(cloud).toBe(false)
   fireEvent.click(screen.getByRole('button',{name:'确认发送这 2 个区域'}))
   await screen.findByText(/云端与本地读法有分歧/)
+  expect(screen.getByText(/同一原行的云端读数（含其他算式）/)).toHaveTextContent('17+5=22（支）')
   click('对照原卷核对这行')
   fireEvent.change(screen.getByLabelText('原卷上的笔迹'),{target:{value:'63÷7=8'}})
   fireEvent.change(screen.getByLabelText('这行属于哪道题'),{target:{value:'mistake-1'}})

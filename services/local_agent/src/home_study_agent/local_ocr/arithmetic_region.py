@@ -306,8 +306,10 @@ def reread_open_group(image, rows, read_line):
         left, end, past = edge(opening),edge(equals),edge(equals+1)
         if not 0 < left < end < past < width:
             continue
-        lhs = read_line(crop[:, :end])
-        group = read_line(_review_view(crop[:, left:past]))
+        # Lift the longer, more exposed-to-shadow left side. The shorter
+        # overlapping window must see the same group in the native pixels.
+        lhs = read_line(_review_view(crop[:, :end]))
+        group = read_line(crop[:, left:past])
         if not lhs or not group or min(lhs[1],group[1]) < .84:
             continue
         alternative = _form(lhs[0])

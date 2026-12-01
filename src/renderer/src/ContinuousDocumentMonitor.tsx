@@ -11,6 +11,7 @@ import { selectOcrTextCandidate } from './tutorOcrEvidence'
 import { publishVoiceDocumentCapture, releaseVoiceDocumentCapture } from './voiceCaptureContext'
 import { DocumentVisibilityChannel } from './documentVisibilityChannel'
 import { isWarmLocalPreviewCandidate, useDocumentMonitorPreviews } from './documentMonitorPreviews'
+import { broadSpatialChange } from './documentPreviewPageEpoch'
 import { DocumentPageDraft } from './DocumentPageDraft'
 import { mistakeLearningApi } from './mistakeLearningApi'
 import type { RefObject } from 'react'
@@ -30,18 +31,28 @@ function monitorDiagnostic(event: MonitorDiagnostic, details: Record<string, unk
   try { void window.desktop?.recordRendererDiagnostic?.({ event: `document.monitor.${event}`, level, details })?.catch(() => undefined) }
   catch { /* Diagnostics must never interrupt the camera or OCR. */ }
 }
-type CloudPageFeedback = { blocked: boolean; message: string; text: string; pageInkUploaded: boolean }
+type CloudPageFeedback = { blocked: boolean; message: string; text: string; pageInkUploaded: boolean; newInk?: string[] }
 
 function cloudPageFeedback(value: unknown): CloudPageFeedback | null {
   if (!value || typeof value !== 'object') return null
-  const result = value as { status?: string; state?: string; error_code?: string; reason?: string; blocks?: Array<{ text?: unknown }>; region_review?: {rows?: {reading?: string;status?: string}[]}; privacy?: { uploaded?: string } }
+  const result = value as { status?: string; state?: string; error_code?: string; reason?: string; blocks?: Array<{ text?: unknown }>; region_review?: {rows?: {reading?: string;status?: string; role?: string;reading_basis?: string}[]}; privacy?: { uploaded?: string; gate_version?: string } }
   const status = result.status ?? result.state
+  if (status === 'unchanged') return { blocked: false, message: '这次纸面与刚才一致，已跳过重复上传。', text: '', pageInkUploaded: false }
   if (status === 'needs_review' || status === 'needs_confirmation') {
     const regions = result.region_review?.rows
     if (Array.isArray(regions) && regions.length) {
-      const visible = regions.filter(row => row.status !== 'unreadable' && typeof row.reading === 'string' && row.reading.trim())
+      const visible = regions.filter(row => row.role !== 'unread' && row.status !== 'cloud_only' && row.status !== 'unreadable' && typeof row.reading === 'string' && row.reading.trim())
+      const gaps = result.privacy?.gate_version === 'worksheet_photo_rows_v1' && result.privacy.uploaded === 'worksheet_photo_regions'
+        ? regions.filter(row => row.role === 'unread') : []
+      const newInk = gaps.flatMap(row => row.status === 'cloud_only' && row.reading_basis === 'isolated_photo_and_local_ink'
+        && typeof row.reading === 'string' && row.reading.trim() ? [row.reading.trim()] : [])
+      const unreadCount = gaps.length - newInk.length
+      const unreadMessage = unreadCount ? `检测到 ${unreadCount} 处未读清的笔迹。请让笔迹完整露出，再拍一次。` : ''
       return { blocked: false, pageInkUploaded: result.privacy?.uploaded === 'selected_line_binary_ink',
-        message: `云端复读了 ${regions.length} 处局部笔迹，${visible.length} 处读到了文字。`,
+        newInk,
+        message: result.privacy?.uploaded === 'worksheet_photo_regions'
+          ? `云端查看了转正后的作业题区，${regions.length} 行中有 ${visible.length + newInk.length} 行读到了文字。${unreadMessage}`
+          : `云端复读了 ${regions.length} 处局部笔迹，${visible.length} 处读到了文字。`,
         text: visible.map(row => `${row.status === 'conflicts' ? '有分歧　' : row.status === 'partial' ? '部分可见　' : ''}${row.reading}`).join('\n') }
     }
     const text = Array.isArray(result.blocks)
@@ -71,7 +82,9 @@ function cloudPageFeedback(value: unknown): CloudPageFeedback | null {
     DOCUMENT_VISION_COOLDOWN: '云端页面解析正在冷却等待，稍后才能重试。',
     DOCUMENT_VISION_BUSY: '云端页面解析正忙，稍后才能重试。',
     DOCUMENT_VISION_TIMEOUT: '云端页面解析响应超时，尚未取得可核对结果。',
-    DOCUMENT_VISION_HTTP_404: '云端未找到视觉接口或所选模型。请家长核对业务空间的视觉模型和接入地址。本地识别结果仍可查看。',
+    DOCUMENT_VISION_HTTP_404: '视觉服务返回 404，本次没有取得读数。请稍后重试。',
+    DOCUMENT_VISION_UPSTREAM_REJECTED: '服务商未处理这次复读，已保留本地读数。可以稍后重试。',
+    DOCUMENT_VISION_SAME_WORKSHEET_READING: '这些题文和作答刚刚已提交复读，可查看上次的采集记录。',
     DOCUMENT_VISION_MODEL_UNAVAILABLE: '当前业务空间无法调用所选视觉模型。请家长核对模型名称和调用权限。本地识别结果仍可查看。',
     DOCUMENT_VISION_NETWORK_ERROR: '云端页面解析连接失败，尚未取得可核对结果。',
     DOCUMENT_VISION_RESPONSE_TRUNCATED: '云端在返回完整读数前已停止，本次笔迹仍待核对。',
@@ -80,10 +93,15 @@ function cloudPageFeedback(value: unknown): CloudPageFeedback | null {
   return { blocked: true, message: messages[reason ?? ''] ?? '页面云端解析暂不可用，已有本地识别文字仍需核对。', text: '', pageInkUploaded: false }
 }
 
+function NewCloudWriting({lines}: {lines?: string[]}) {
+  return lines?.length ? <section aria-label="云端新读到的笔迹，题号待核对"><strong>云端新读到的笔迹，题号待核对</strong>
+    <ul>{lines.map((line,i)=><li key={i}>{line}</li>)}</ul></section> : null
+}
+
 function PreviewCloudReadback({ value }: { value: unknown }) {
   const result = cloudPageFeedback(value)
   return result && <section aria-label="本次云端复读"><strong>云端复读</strong><p>{result.message}</p>
-    {result.text && <p style={{whiteSpace:'pre-wrap'}}>{result.text}</p>}</section>
+    {result.text && <p style={{whiteSpace:'pre-wrap'}}>{result.text}</p>}<NewCloudWriting lines={result.newInk}/></section>
 }
 
 export function ContinuousDocumentMonitor({
@@ -131,6 +149,8 @@ export function ContinuousDocumentMonitor({
   savedRevisionRef.current = onSavedRevision
   const monitorRef = useRef(new DocumentFrameMonitor())
   const processingRef = useRef(false)
+  const submittedPaper = useRef<{ at: number; boundary: number; fingerprint: Uint8Array;
+    content: DocumentFrameFeatures['contentFingerprint']; ownsSnapshot: () => boolean } | null>(null)
   const freshnessEpochRef = useRef(0)
   const lifecycleEpochRef = useRef(0)
   const visualInterruptionEpochRef = useRef(0)
@@ -497,6 +517,10 @@ export function ContinuousDocumentMonitor({
       submittedSignature = fingerprintSignature(snapshotFeatures.fingerprint)
       ocrStarted = true
       ocrStartedAt = Date.now()
+      if (capturePhase === 'homework_capture' && !explicitlyRequested) {
+        submittedPaper.current = { at: ocrStartedAt, boundary: capturePageEpoch, ownsSnapshot,
+          fingerprint: snapshotFeatures.fingerprint, content: submittedContent }
+      }
       monitorDiagnostic('ocr_started')
       ocrPendingTimer = window.setTimeout(() => {
         if (live() && lifecycleEpochRef.current === lifecycleEpoch && streamRef.current === stream && leaseRef.current === lease
@@ -505,6 +529,7 @@ export function ContinuousDocumentMonitor({
       }, 30_000)
       const artifact = trialFrameId ? await localApi.runDocumentMonitorOcr(sessionId, imageBase64, trialFrameId)
         : await localApi.runDocumentMonitorOcr(sessionId, imageBase64)
+      submittedPaper.current = null
       if (ocrPendingTimer !== null) { window.clearTimeout(ocrPendingTimer); ocrPendingTimer = null }
       // In homework, a hand can move before the CPU finishes reading a clear snapshot.
       // The authenticated snapshot can be saved to history without binding it to today's live view.
@@ -657,6 +682,7 @@ export function ContinuousDocumentMonitor({
         inspectionOwner(succeeded, succeeded ? inspectionOutput : undefined)
       }
       processingRef.current = false
+      submittedPaper.current = null
       if (live()) setProcessing(false)
     }
   }, [childId, readLiveFeatures, releaseDocumentCapture, retainTrialFrame, sessionId])
@@ -1154,11 +1180,18 @@ export function ContinuousDocumentMonitor({
             inspectionOwner.partialClaimed = true
           }
           const inspectionTurnId = inspectionOwner?.partialClaimed ? inspectionOwner.inspectionTurnId : undefined
+          const submitted = submittedPaper.current
+          // A slow formal OCR must not hide a later, clearly different stable sheet.
+          // The next preview still gets its own captured pixels and database identity.
+          const newPaperDuringOcr = Boolean(submitted && !inspectionOwner && decision.state === 'stable'
+            && Date.now() - submitted.at >= 8_000 && pageBoundaryEpochRef.current !== submitted.boundary
+            && submitted.ownsSnapshot() && broadSpatialChange(submitted.fingerprint, features.fingerprint)?.changed
+            && contentChanged(submitted.content, features.contentFingerprint, 12))
           observePreview({ video, features, motion: decision.motionScore, token: frameToken, generation: serverGeneration, leaseId: lease,
             cameraKey: JSON.stringify([generation, serverGeneration, lease]),
-            allowClear: decision.state === 'stable' && !decision.captureRecommended && !forceCaptureRef.current,
+            allowClear: decision.state === 'stable' && (!decision.captureRecommended || newPaperDuringOcr) && !forceCaptureRef.current,
             pageChanged: decision.changed && decision.state === 'page_changed',
-            available: !processingRef.current && (!forceCaptureRef.current || Boolean(inspectionTurnId)) && receiptsReadable.current,
+            available: (!processingRef.current || newPaperDuringOcr) && (!forceCaptureRef.current || Boolean(inspectionTurnId)) && receiptsReadable.current,
             ...(inspectionTurnId ? { inspection: { turnId: inspectionTurnId, report: finishInspection, unavailable: () => finishInspection() } } : {}),
             current: () => runningRef.current && analysisActiveRef.current && generationRef.current === generation
               && streamRef.current === stream && leaseRef.current === lease && monitorGenerationRef.current === serverGeneration
@@ -1409,6 +1442,7 @@ export function ContinuousDocumentMonitor({
           <strong>{cloudFeedback.blocked ? '云端解析受阻' : '云端文字待核对'}</strong>
           <p>{cloudFeedback.message}</p>
           {cloudFeedback.text && <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{cloudFeedback.text.slice(0, 600)}</p>}
+          <NewCloudWriting lines={cloudFeedback.newInk}/>
           {cloudFeedback.pageInkUploaded && <small>本次上传了页内二值文字图。识别结果不代表已经掌握或答错。</small>}
         </div>}
       </div>

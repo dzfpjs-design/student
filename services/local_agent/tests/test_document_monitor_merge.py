@@ -153,3 +153,21 @@ def test_http_conflict_preserves_latest_candidate_and_same_action_replays(tmp_pa
             duplicate = client.post(route, json={**body, 'client_action_id': name})
             assert duplicate.status_code == 409 and duplicate.json()['detail']['details']['original_action_id'] == original
         assert calls == ['artifact:' + saved['artifact_id']]
+
+
+@pytest.mark.parametrize('revision,status',[('current','needs_review'),('previous','blocked'),(None,'blocked')])
+def test_photo_publication_rechecks_child_grant_revision(tmp_path,revision,status):
+    from home_study_agent.worksheet_photo_consent import ensure_schema
+    db,trial,frame,digest,fields,baseline = setup_source(tmp_path)
+    with db.connect() as c:
+        ensure_schema(c)
+        c.execute("INSERT OR REPLACE INTO privacy_preference VALUES(1,1,0,0,0,90,180,730,?)", (utc_now(),))
+        c.execute("INSERT INTO worksheet_photo_consent VALUES('one','household','current',1)")
+        c.commit()
+    proposed = dict(status='needs_review', region_review={'rows':[]},
+                    privacy={'uploaded':'worksheet_photo_regions','consent_revision':revision})
+    result = persist_monitor_details(db,'one-session','ocr',{'cloud_vision_fallback':proposed},baseline=baseline)
+    stored = result['details']['cloud_vision_fallback']
+    assert stored['status'] == status
+    if status == 'blocked':
+        assert 'region_review' not in stored

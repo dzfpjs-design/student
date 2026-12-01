@@ -11,7 +11,7 @@ type PaperRecord = Preview | FormalPage
 const recordId = (record: PaperRecord) => 'artifact_id' in record ? record.artifact_id : record.preview_id
 type Helper = 'mother' | 'father' | 'guardian'
 type CloudReading = { status: 'agrees' | 'conflicts' | 'partial' | 'unreadable'; reading: string }
-type ReviewFocus = { component: 'unit' | 'closing_parenthesis' | 'operator'; stroke_observation?: 'same_line_closing_parenthesis' | 'shorter_than_same_line_digit' | 'separate_lower_mark'; supported_unit?: string; frame_region?: {x: number; y: number; width: number; height: number} }
+type ReviewFocus = { component: 'unit' | 'closing_parenthesis' | 'operator'; stroke_observation?: 'same_line_closing_parenthesis' | 'shorter_than_same_line_digit' | 'separate_lower_mark'; supported_unit?: string; pixel_reading?: {text: string}; frame_region?: {x: number; y: number; width: number; height: number} }
 
 type ParentRow = {text: string; question_mistake_id: string | null; number: number | null; section: string; updated_at: string}
 type RowRevision = {line_key?: string; parent_review_revision?: number; parent_review?: ParentRow | null}
@@ -26,12 +26,14 @@ type Page = {
   partial_questions?: { partial_id: string; observed_text: string; missing: string[]; number?: number | null; region_source_id?: string; cloud_readings?: CloudReading[]
     possible_printed_reading?: { number: number; question_text: string; source_ids: string[]; page_association: 'unconfirmed'; recapture_overlap?: string } }[]
   unmatched_cloud_work?: {source_id: string; count: number}[]
+  unread_ink_regions?: {zone: string}[]
+  cloud_only_candidates?: {source_id: string; reading: string; prepared_region: {x:number; y:number; width:number; height:number}}[]
   detached_parent_reviews?: RowRevision[]
   written_response_candidates?: (RowRevision & {
     text: string; basis: string; binding: string; binding_basis?: string; authorship?: string; number?: number | null
     reading_conflict?: boolean; notation_uncertain?: boolean; agreed_equation?: string; disputed_component?: 'unit'
     boundary_review?: { preceding_number: number; following_number: number }; region_question?: { number: number; section: string }; alternative_readings?: { text: string }[]
-    source_line_readings?: { text: string }[]; region_source_id?: string; review_focus?: ReviewFocus; cloud_readings?: CloudReading[]
+    source_line_readings?: { text: string }[]; region_source_id?: string; review_focus?: ReviewFocus; cloud_readings?: CloudReading[]; source_line_cloud_readings?: CloudReading[]
     notation_reread?: { text: string; original_symbol: string; alternate_symbol: string; review_required: boolean }
     operator_reread?: { original_symbol: string; alternate_symbols: string[]; review_required: boolean }
   })[]
@@ -157,6 +159,7 @@ function CloudPaperRecheck({ childId, sourceId, label, request, refresh }: {
         const code = (error as {code?: string})?.code
         setMessage(code === 'DOCUMENT_VISION_RECAPTURE_REQUIRED' || code === 'DOCUMENT_VISION_SCOPE_CHANGED' || code === 'DOCUMENT_VISION_CANCELLED'
           ? '笔迹范围已变化或采集已结束。请重新查看范围，必要时补拍原卷。'
+          : code === 'DOCUMENT_VISION_UPSTREAM_REJECTED' ? '服务商未处理这次复读，已保留本地读数。可以稍后重试。'
           : code === 'DOCUMENT_VISION_RESPONSE_TRUNCATED' ? '云端在输出完整读数前已停止。请重新查看范围后重试。'
           : code === 'DOCUMENT_VISION_NOT_CONFIGURED' || code === 'DOCUMENT_VISION_CLOUD_NOT_ALLOWED' || code === 'DOCUMENT_VISION_PERMISSION_REQUIRED'
             ? '请在家长设置中检查云端纸面识别及墨迹授权。' : '本次复读结果待核对。请重新查看这张采集记录。')
@@ -296,7 +299,7 @@ function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; reque
   })
   page.written_response_candidates?.forEach((line, index) => {
     const id = line.region_source_id
-    if (id && page.preview_ids?.includes(id) && !line.cloud_readings?.length && !page.unmatched_cloud_work?.some(r=>r.source_id===id) &&
+    if (id && page.preview_ids?.includes(id) && !line.cloud_readings?.length && !line.source_line_cloud_readings?.length && !page.unmatched_cloud_work?.some(r=>r.source_id===id) &&
         (line.reading_conflict || line.notation_uncertain || line.operator_reread || line.disputed_component || line.review_focus)) {
       mark(id,'work',index)
     }
@@ -324,6 +327,7 @@ function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; reque
           {line.binding === 'question' && line.binding_basis === 'same_frame_print_and_work_region' && '下方的算式'}
           {line.binding_basis === 'same_frame_reread_segment' && '下方的算式（已按笔迹区域复读）'}
           {line.binding_basis === 'corroborated_print_and_work_region' && '下方的算式（多帧核对）'}
+          {line.binding_basis === 'corroborated_work_sequence' && '的连续作答（多张画面的算式顺序、行位置和题目单位相符）'}
           {line.authorship === 'unverified' && ' · 书写者待核对'}
           {' · '}{line.basis === 'separate_ink' ? '按笔迹颜色识别' : '按书写位置识别'}
           {line.reading_conflict && ' · 同一处笔迹有不同读数'}
@@ -332,7 +336,10 @@ function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; reque
         {line.notation_reread?.review_required && <small className="assisted-page-source">局部复读为 {line.notation_reread.text}，其中「{line.notation_reread.original_symbol}」也可能是「{line.notation_reread.alternate_symbol}」，请对照原卷确认。</small>}
         {line.operator_reread?.review_required && <small className="assisted-page-source">运算符待核对，同一处笔迹读作「{[line.operator_reread.original_symbol, ...line.operator_reread.alternate_symbols].join('」「')}」。</small>}
         {line.boundary_review && <small className="assisted-page-source">这行位于第 {line.boundary_review.preceding_number}、{line.boundary_review.following_number} 题交界，补拍时请带上两道题的题号。</small>}
+        {line.review_focus?.pixel_reading && <small className="assisted-page-source">本机整行与局部笔迹复读一致　{line.review_focus.pixel_reading.text}</small>}
         <CloudReadings readings={line.cloud_readings}/><FocusHint focus={line.review_focus}/>
+        {line.source_line_cloud_readings?.map((r,i) => <small key={i} className="assisted-page-source">
+          同一原行的云端读数（含其他算式）　{r.status === 'unreadable' ? '这行未读清' : r.reading}</small>)}
         {line.alternative_readings?.map(r => <small key={r.text} className="assisted-page-source">其他帧读作　{r.text}</small>)}
         {line.source_line_readings?.map(r => <small key={r.text} className="assisted-page-source">原图整行读作　{r.text}</small>)}
         {(line.parent_review || line.review_focus || line.reading_conflict || line.notation_uncertain || line.operator_reread || line.binding === 'page_only') &&
@@ -343,6 +350,14 @@ function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; reque
         entry.printed.length ? `题干片段 ${entry.printed.join('、')}` : ''].filter(Boolean).join('和')
       return <CloudPaperRecheck key={id} childId={page.child_id} sourceId={id} label={label} request={request} refresh={refresh}/>
     })}
+    {!!page.unread_ink_regions?.length && <section aria-label="未读清的笔迹">
+      <h5>未读清的笔迹</h5>
+      <p>在纸面{[...new Set(page.unread_ink_regions.map(region => region.zone))].join('、')}检测到笔迹。请露出这些位置再拍一次。</p>
+    </section>}
+    {!!page.cloud_only_candidates?.length && <section aria-label="云端新读到的笔迹，题号待核对">
+      <h5>云端新读到的笔迹，题号待核对</h5>
+      <ul>{page.cloud_only_candidates.map((r,i) => <li key={i}>{r.reading}</li>)}</ul>
+    </section>}
     {!!page.unmatched_cloud_work?.length && <p>还有 {page.unmatched_cloud_work.reduce((sum,r)=>sum+r.count,0)} 处云端读值无法与单行笔迹对齐。请单独补拍有分歧的算式。</p>}
     {!!page.detached_parent_reviews?.length && <section aria-label="较早笔迹的家长核对"><h5>较早笔迹的家长核对</h5>
       {page.detached_parent_reviews.map(r=><ParentRowReview key={`${r.line_key}:${r.parent_review_revision}`} row={r} page={page} initial="" detached request={request} refresh={refresh} onReviewed={onReviewed}/>)}</section>}
@@ -497,6 +512,60 @@ function RecheckPaper({ page, base, request, onSaved }: { page: Page; base: stri
   </button>{status === 'failed' && <p role="alert">核对结果暂未读回，可以重试。</p>}</>
 }
 
+type WorksheetPhotoSetting = {
+  child_id: string; available: boolean; enabled: boolean; recipient_host: string | null
+  model: string | null; recipient: string | null; version: string
+}
+
+function WorksheetPhotoReview({child, request}: {child: ChildProfile; request: Request}) {
+  const path = `/v1/parent/children/${encodeURIComponent(child.child_id)}/worksheet-photo-review`
+  const [revision, setRevision] = useState(0)
+  const {data, failed, retry} = useRead<WorksheetPhotoSetting>(request, path, revision)
+  const [saved, setSaved] = useState<WorksheetPhotoSetting>()
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+  const active = useRef<AbortController | null>(null)
+  useEffect(() => () => active.current?.abort(), [])
+  const state = saved ?? data
+  async function change() {
+    if (!state?.recipient || state.child_id !== child.child_id || active.current) return
+    const controller = new AbortController()
+    active.current = controller
+    setBusy(true)
+    setMessage('')
+    try {
+      const wanted = !state.enabled
+      const result = await request<WorksheetPhotoSetting>(path, {
+        method: 'PUT', signal: controller.signal,
+        body: JSON.stringify({enabled: wanted, recipient: state.recipient, version: state.version}),
+      })
+      if (result.child_id !== child.child_id || result.enabled !== wanted || result.recipient !== state.recipient) throw Error('scope')
+      if (!controller.signal.aborted) setSaved(result)
+    } catch {
+      if (!controller.signal.aborted) {
+        setSaved(undefined)
+        setRevision(n => n + 1)
+        setMessage('正在重新核对已保存的设置。请查看当前开关状态。')
+      }
+    } finally {
+      active.current = null
+      if (!controller.signal.aborted) setBusy(false)
+    }
+  }
+  return <section aria-label="作业题区照片复读">
+    <h4>作业题区照片复读</h4>
+    {failed && !saved ? <Retry onClick={retry}>未能读取纸面复读设置。</Retry> :
+      state?.child_id === child.child_id ? <>
+        <label><input type="checkbox" checked={state.enabled} disabled={busy || !state.available}
+          onChange={change}/>允许自动用题区照片复读这位孩子的作业</label>
+        {state.recipient_host && state.model && <p>接收服务　{state.recipient_host} · {state.model}</p>}
+        <p>{state.available ? '高拍仪会在作业时转正照片，遮去题区以外的内容和检测到的身份栏，再发送题文与笔迹的照片。开启一次即可，关闭后恢复已有墨迹复读设置。'
+          : '请在家长设置中启用 DeepSeek 视觉服务及云端识别，再开启照片复读。'}</p>
+      </> : <p role="status">正在读取照片复读设置…</p>}
+    {message && <p role="status">{message}</p>}
+  </section>
+}
+
 function PageDesk({ child, request, today }: { child: ChildProfile; request: Request; today?: Session }) {
   const base = `/v1/parent/children/${encodeURIComponent(child.child_id)}/mistake-learning`
   const [revision, refresh] = useState(0)
@@ -529,6 +598,7 @@ function PageDesk({ child, request, today }: { child: ChildProfile; request: Req
     if (rect.top < 0 || rect.bottom > window.innerHeight) row.scrollIntoView({block:'center',behavior:'auto'})
   }, [page, receiptInScope, receipt.data])
   return <div className="assisted-page-desk" ref={desk}>
+    <WorksheetPhotoReview child={child} request={request}/>
     {sessions.failed && <Retry onClick={sessions.retry}>作业日期列表读取失败。</Retry>}
     {selectedSession ? <><label>选择作业日期<select value={selectedSession} onChange={e => setSession(e.target.value)}>
       {available.map(s => <option key={s.session_id} value={s.session_id}>{time(s.started_at)}{s.status === 'active' ? ' · 进行中' : ''}</option>)}</select></label>

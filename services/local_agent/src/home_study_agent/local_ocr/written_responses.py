@@ -12,6 +12,9 @@ _WORK = re.compile(r'^(?:列式|解|算式)\s*[:：]\s*')
 _NUMBER = r'\d+(?:[.,．]\d+)?'
 _MATH = re.compile(r'[\d\s.,，．()（）=＝+＋\-－−×xX*·÷/:：%％²³元角分米千厘毫克吨斤升时秒天日个朵本支枝双件辆人棵张组座盒包筐瓶杯只页台条份块班次岁圆平方立方余…]+')
 _ROW = re.compile(r'([+＋\-−－×*÷/])?\s*(\d{1,8}(?:[.．]\d+)?)')
+_UNCLEAR_OPERATOR = re.compile(
+    r'(?=[^=]*[+×÷*/−-])'
+    r'[0-9.+×÷*/−()-]{1,45}(?<=\d)#(?=\d)[0-9.+×÷*/−()-]{1,45}=[0-9]+(?:\.\d+)?(?:\([\u3400-\u9fff]{1,4}\))?')
 _COMPLETE = re.compile(r'[？?][”」）)]?$|(?:求出|求|计算|列式计算|算出)[^。；;？?]{2,50}[。！!]$')
 _MODEL = re.compile(r'参考答案|(?:示例|例题|答案解析|解题示范|参考解答|例如)\s*[:：]?')
 _SHORT = re.compile(r'^(?=.{2,40}$)(?=.*[\d一二三四五六七八九十])[^？?：:；;]*(?:米|秒|元|吨|克|人|辆|个|本|次|升|千克|分钟|小时|件|棵|张|台|支|天|条)[。.!！]?$')
@@ -19,6 +22,8 @@ _SHORT = re.compile(r'^(?=.{2,40}$)(?=.*[\d一二三四五六七八九十])[^？
 
 def _equation(text):
     expression = _WORK.sub('', text.strip())
+    if '#' in normalize('NFKC', expression):
+        return bool(_UNCLEAR_OPERATOR.fullmatch(''.join(normalize('NFKC', expression).split())))
     if not _MATH.fullmatch(expression) or not re.search(r'\d', expression):
         return False
     sides = re.split('[=＝]', expression)
@@ -28,7 +33,10 @@ def _equation(text):
 def _uncertain_notation(text):
     # A broken parenthesis can obscure a divisor or a unit. Preserve the
     # transcript for page review while withholding assignment to the prompt.
-    for side in normalize('NFKC', text).split('='):
+    normalized = normalize('NFKC', text)
+    if '#' in normalized:
+        return True
+    for side in normalized.split('='):
         depth = 0
         for ch in side:
             depth += (ch == '(') - (ch == ')')

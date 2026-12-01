@@ -345,12 +345,21 @@ def test_preview_inspection_and_revocation(tmp_path,monkeypatch,mode):
             assert c.execute('SELECT count(*) FROM document_vision_request WHERE result_json IS NOT NULL').fetchone()[0]==0
 
 
-def test_explicit_parent_retry_keeps_both_receipts_and_replays_once(tmp_path,monkeypatch):
-    codes=iter([503,200])
+@pytest.mark.parametrize(('failure','expected'), [
+    (503, 'DOCUMENT_VISION_HTTP_503'),
+    (404, 'DOCUMENT_VISION_UPSTREAM_REJECTED'),
+])
+def test_explicit_parent_retry_keeps_both_receipts_and_replays_once(tmp_path,monkeypatch,failure,expected):
+    codes=iter([failure,200])
     posts=[]
+    trace_id = '202611302205123456789012345aB3456789Xya'
     def handler(request):
         code=next(codes)
         posts.append(code)
+        if code == 404:
+            return httpx.Response(code,headers={'x-request-id': 'private-info@example.test', 'x-oneapi-request-id': trace_id},
+                json={'error':{'code':'upstream_invalid_request_error',
+                'type':'invalid_request_error','message':'synthetic provider detail'}})
         return httpx.Response(code,json=cloud([read()]))
     with parent_test_client(tmp_path) as client:
         root,body,db,_=seed(client,monkeypatch,handler)
@@ -360,10 +369,15 @@ def test_explicit_parent_retry_keeps_both_receipts_and_replays_once(tmp_path,mon
         route='/v1/parent/children/child-primary-4/document-previews/'+preview['preview_id']+'/cloud-review'
         token=parent(client)
         agreed=approved_scope(client,route,token)
-        assert client.post(route,headers=token,json=agreed).json()['detail']['code']=='DOCUMENT_VISION_HTTP_503'
+        first = client.post(route,headers=token,json=agreed)
+        assert first.json()['detail']['code']==expected and 'synthetic provider detail' not in first.text
+        receipt = service.request_status(child_id='child-primary-4',request_id='preview:'+preview['preview_id'])
+        assert receipt['error_code']==expected
+        assert receipt.get('provider_request_id')==(trace_id if failure==404 else None)
+        assert 'private-info' not in json.dumps(receipt)
         again=client.post(route,headers=token,json=approved_scope(client,route,token))
         assert again.is_success and again.json()['request_id'].endswith(':retry1')
-        assert client.post(route,headers=token).json()==again.json() and posts==[503,200]
+        assert client.post(route,headers=token).json()==again.json() and posts==[failure,200]
         with db.connect() as c:
             assert [r[0] for r in c.execute('SELECT status FROM document_vision_request ORDER BY request_id')]==['failed','succeeded']
 
@@ -557,3 +571,39 @@ def test_explicit_photograph_route_publishes_only_safely_isolated_math(tmp_path,
         reading=response.json()['details']['cloud_vision_fallback']
         assert [row['role'] for row in reading['region_review']['rows']]==['work']
         assert reading['privacy']['uploaded']=='selected_line_binary_ink' and posts==[1]
+
+
+def test_cloud_only_reading_stays_source_bound_when_the_detector_missed_text():
+    from home_study_agent.worksheet_photo import WorksheetPhoto
+    raw, result = synthetic_source()
+    ink = regions.prepare(raw, result, (), StripOcr())
+    known = ink.rows[0]
+    gap = dict(known, role='unread', local_text='', question_number=8, glyph_count_min=3, glyph_count_max=12)
+    photo = WorksheetPhoto(b'', (known, gap), ink.frame_sha256, 'b' * 64, 0, 'material')
+    def outcome(text, visibility='readable', source=photo):
+        single = replace(source, rows=(gap,))
+        parsed = regions.parse(cloud([read(1, text, visibility)]), single, (), isolated_gap=True)
+        assert not parsed['can_judge_correctness'] and not parsed['can_update_mastery']
+        return parsed['region_review']['rows'][0]
+    # Never trust inferred answers generated with an adjacent printed question in view.
+    bulk = regions.parse(cloud([read(2, '7×9=63')]),photo,())
+    assert bulk['region_review']['rows'][1]['status']=='unreadable'
+    new = outcome('7×5＝31')
+    assert new['status'] == 'cloud_only' and new['reading'] == '7×5＝31'
+    assert new['local_disputed'] and new['question_number'] is None and new['subject'] is None
+    assert outcome('7×', 'partial')['visibility'] == 'partial'
+    for bad in ('7', 'this invented line exceeds the ink', ''):
+        rejected = outcome(bad, 'readable' if bad else 'unreadable')
+        assert rejected['status'] == 'unreadable' and rejected['reading'] == ''
+    assert outcome('7×5＝31', source=ink)['reading'] == ''
+
+
+def test_rejects_photo_result_shifted_to_near_identical_neighbor():
+    from home_study_agent.worksheet_photo import WorksheetPhoto
+    raw, result = synthetic_source()
+    ink = regions.prepare(raw, result, (), StripOcr())
+    first = ink.rows[0]
+    second = dict(first, local_text=first['local_text'].replace('42', '43'))
+    photo = WorksheetPhoto(b'', (first, second), ink.frame_sha256, 'b' * 64, 0, 'material')
+    result = regions.parse(cloud([read(1, second['local_text']), read(2, second['local_text'])]), photo, ())
+    assert [r['status'] for r in result['region_review']['rows']] == ['unreadable', 'agrees']

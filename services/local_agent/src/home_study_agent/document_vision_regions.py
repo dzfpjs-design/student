@@ -575,7 +575,7 @@ def prepare(frame_bytes, result, names, engine):
     return RegionSheet(encoded.tobytes(),width,height,tuple(rows),digest,total_targets-sent_targets)
 
 
-def parse(body, sheet, names):
+def parse(body, sheet, names, *, isolated_gap=False):
     from .document_vision import DocumentVisionError, SCHEMA_VERSION, _reject_private_text
     try:
         choice = body['choices'][0]
@@ -600,13 +600,21 @@ def parse(body, sheet, names):
                     or vis not in ('readable','partial','unreadable') or not isinstance(reading,str)
                     or len(reading)>300 or '\n' in reading or (vis=='unreadable') != (not reading.strip())):
                 raise ValueError()
-            _reject_private_text(reading,names)
-            by_slot[slot] = (vis,reading.strip())
+            if sheet.rows[slot-1]['role']=='unread' and not isolated_gap:
+                # The area is blank on the composite. Only retain a result inferred
+                # from the independent, isolated crop and verified local ink.
+                by_slot[slot] = ('unreadable','')
+            else:
+                _reject_private_text(reading,names)
+                by_slot[slot] = (vis,reading.strip())
         tokens = (body.get('usage') or {}).get('total_tokens')
         if tokens is not None and (type(tokens) is not int or not 0<=tokens<=10000000):
             raise ValueError()
     except (KeyError,IndexError,TypeError,ValueError,AttributeError):
         raise DocumentVisionError('DOCUMENT_VISION_INVALID_RESPONSE',diagnostic_stage='region_rows') from None
+    from .worksheet_photo import WorksheetPhoto
+    photo = isinstance(sheet, WorksheetPhoto)
+    local_readings = Counter(compact(row['local_text']) for row in sheet.rows if row['local_text'])
     rows = []
     for slot, source in enumerate(sheet.rows,1):
         row = dict(source)
@@ -616,7 +624,24 @@ def parse(body, sheet, names):
         # Reject expansion into unseen text and cross-row swaps. A close rival
         # remains a conflict, including units, punctuation or operators.
         similar = SequenceMatcher(None,local,rival,autojunk=False).ratio()
-        if vis=='unreadable' or similar<.55 or len(rival)>len(local)+max(2,len(local)//5):
+        if row['role'] == 'unread':
+            # Only the optical gap detector can supply a source for a reading
+            # without local text. It conveys neither an owner nor a grade.
+            minimum = row.get('glyph_count_min')
+            maximum = row.get('glyph_count_max')
+            valid = (isolated_gap and len(sheet.rows)==1 and photo and not local and vis != 'unreadable' and bool(rival)
+                     and isinstance(row.get('frame_polygon'), (list, tuple)) and len(row['frame_polygon']) == 4
+                     and type(minimum) is int and type(maximum) is int
+                     and 1 <= minimum <= maximum and len(rival) <= min(maximum, 240)
+                     and (vis == 'partial' or len(rival) >= minimum)
+                     and rival not in local_readings)
+            row.update(reading=reading if valid else '', status='cloud_only' if valid else 'unreadable',
+                       visibility=vis if valid else 'unreadable', local_disputed=True,
+                       question_number=None, subject=None)
+            rows.append(row)
+            continue
+        repeated_from_other_row = photo and rival != local and rival in local_readings
+        if repeated_from_other_row or vis=='unreadable' or similar<.55 or len(rival)>len(local)+max(2,len(local)//5):
             reading, status = '', 'unreadable'
         elif partial or vis=='partial':
             # A single visible fragment cannot supply the missing prefix or suffix,

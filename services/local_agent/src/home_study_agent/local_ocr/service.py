@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from time import monotonic
 from typing import Protocol
 from uuid import uuid4
@@ -46,7 +46,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 19
+OCR_PIPELINE_VERSION = 20
 
 
 class OcrEngineUnavailable(RuntimeError):
@@ -76,6 +76,7 @@ class RapidOcrEngine:
 
     def __init__(self) -> None:
         self._engine = None
+        self._detector_lock = Lock()
 
     def health(self) -> dict:
         model_dir = self._model_directory()
@@ -117,7 +118,7 @@ class RapidOcrEngine:
             return None
         return (decoded, float(result.scores[0]), columns, float(alignment.line_txt_len))
 
-    def _recognize(self, image: np.ndarray, *, use_cls: bool) -> list[dict]:
+    def _ensure_engine(self):
         if self._engine is None:
             health = self.health()
             if not health["ready"]:
@@ -145,7 +146,22 @@ class RapidOcrEngine:
                 })
             except ImportError as error:
                 raise OcrEngineUnavailable("RapidOCR is not installed locally") from error
-        result = self._engine(image, use_cls=use_cls)
+
+    def detect_text_regions(self, image):
+        """An independent local layout pass with no decoding or copied OCR transcript."""
+        if not self._detector_lock.acquire(blocking=False):
+            return []
+        try:
+            self._ensure_engine()
+            result = self._engine.text_det(image)
+            return [] if result.boxes is None else result.boxes
+        finally:
+            self._detector_lock.release()
+
+    def _recognize(self, image: np.ndarray, *, use_cls: bool) -> list[dict]:
+        with self._detector_lock:
+            self._ensure_engine()
+            result = self._engine(image, use_cls=use_cls)
         texts = list(result.txts) if result.txts is not None else []
         scores = list(result.scores) if result.scores is not None else []
         boxes = list(result.boxes) if result.boxes is not None else []
@@ -419,7 +435,7 @@ class LocalOcrService:
                 local_arithmetic = {'attempted': True, 'unavailable': True, 'lines': []}
             read_line = getattr(engine, 'read_rectified_line', None)
             if read_line and engine.name not in self._quarantined_engines:
-                from .arithmetic_focus import locate_mixed_units
+                from .arithmetic_focus import locate_mixed_units, reread_focal_transcripts
                 from .arithmetic_region import locate_equation_segments, reread_open_group, reread_compound_operator
                 deadline = monotonic() + min(self.timeout_seconds, 3.0)
                 pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ocr-line')
@@ -437,6 +453,7 @@ class LocalOcrService:
                     reread_open_group(prepared_color, lines, read_current_line)
                     reread_compound_operator(prepared_color, lines, read_current_line)
                     locate_mixed_units(prepared_color, lines, read_current_line)
+                    reread_focal_transcripts(prepared_color, lines, read_current_line)
                 except OcrJobCancelled:
                     raise
                 except TimeoutError:

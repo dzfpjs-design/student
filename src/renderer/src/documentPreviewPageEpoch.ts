@@ -131,7 +131,7 @@ export class DocumentPreviewPageEpoch {
   }
 }
 
-function broadSpatialChange(a: Uint8Array, b: Uint8Array): SpatialChange | undefined {
+export function broadSpatialChange(a: Uint8Array, b: Uint8Array): SpatialChange | undefined {
   const rows = 6, columns = 8, cells = rows * columns
   if (a.length !== cells || b.length !== cells) return
   const changes = Array.from(a, (value, index) => value - b[index])

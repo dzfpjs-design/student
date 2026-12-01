@@ -187,6 +187,7 @@ class PrivacyLifecycleService:
         self.reconcile_source_deletion = None
         self.replay_source_mastery = None
         self.clear_ephemeral_child = None
+        self.clear_pending_cloud_previews = None
         self._deletion_trace: dict[str, dict[str, str]] = {}
 
     def initialize(self) -> None:
@@ -262,6 +263,8 @@ class PrivacyLifecycleService:
                         (str(uuid4()), scope, int(bool(merged[scope])), now),
                     )
             self._audit(connection, "parent", "privacy_preferences_updated", None, {"changed_fields": sorted(values)}, now)
+            if values.get("cloud_model_text_allowed") is False and self._table_exists(connection, 'worksheet_photo_consent'):
+                connection.execute('DELETE FROM worksheet_photo_consent')
             if values.get("cloud_model_text_allowed") is False and connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='agent_continuation'"
             ).fetchone():
@@ -269,6 +272,8 @@ class PrivacyLifecycleService:
                 for session in sessions:
                     ContinuationStore.invalidate_in(connection, session[0])
             connection.commit()
+        if values.get("cloud_model_text_allowed") is False and self.clear_pending_cloud_previews:
+            self.clear_pending_cloud_previews()
         return self.preferences()
 
     def export_child(self, child_id: str, mistake_learning_renderer_drafts=None) -> dict:
@@ -1045,6 +1050,9 @@ class PrivacyLifecycleService:
                 rotate_child(connection, child_id)
             from .proactive_plan import purge_course_data
             counts: dict[str, int] = purge_course_data(connection, child_id, scope)
+            if scope in {'learning', 'media', 'all_history'} and self._table_exists(connection, 'worksheet_photo_consent'):
+                counts['worksheet_photo_consent'] = self._delete(
+                    connection, 'DELETE FROM worksheet_photo_consent WHERE child_id=?', child_id)
             if scope in {'media', 'all_history'} and self._table_exists(connection, 'mistake_question_crop'):
                 counts['mistake_question_crop'] = self._delete(
                     connection, 'DELETE FROM mistake_question_crop WHERE child_id=?', child_id)
@@ -3158,6 +3166,13 @@ class PrivacyLifecycleService:
         from .parent_restore_ownership import discard_imported
         discard_imported(staged)
         staged.initialize()
+        from .worksheet_photo_consent import ensure_schema as ensure_photo_consent_schema
+        from .document_vision import ensure_vision_request_columns
+        with staged.connect() as connection:
+            ensure_photo_consent_schema(connection)
+            connection.execute('DELETE FROM worksheet_photo_consent')
+            ensure_vision_request_columns(connection)
+            connection.commit()
         from .behavior_model import BehaviorModelService
         BehaviorModelService(staged).initialize(force_daily_rebuild=True)
         from .voice_capture_binding import VoiceCaptureBindingService

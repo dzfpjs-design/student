@@ -1591,6 +1591,7 @@ def _create_app_without_money_owner(
     document_operation_receipts = DocumentOperationReceipts(database)
     document_ocr_lock = None
     document_vision = DocumentVisionService(resolved_settings, database)
+    privacy_lifecycle.clear_pending_cloud_previews = document_vision.clear_pending_cloud_previews
     device_registry = DeviceRegistry(database)
     gateway = model_gateway or ModelGateway(resolved_settings, runtime_policy=model_runtime_policy)
     from .mistake_learning_intake import MistakeLearningIntake
@@ -2157,6 +2158,9 @@ def _create_app_without_money_owner(
         if not resolved_settings.session_token:
             raise HTTPException(401, detail={'code': 'LOCAL_SESSION_REQUIRED'})
         require_pet_local_session(request)
+    from .worksheet_photo_consent import create_router as create_worksheet_photo_consent_router
+    application.include_router(create_worksheet_photo_consent_router(
+        database, document_vision, parent_auth, require_visual_preview_session))
     application.include_router(create_parent_daily_visual_preview_router(
         database, parent_auth, local_session_dependency=require_visual_preview_session, privacy_lifecycle=privacy_lifecycle))
 
@@ -6416,35 +6420,37 @@ def _create_app_without_money_owner(
             image = base64.b64decode(payload.image_base64, validate=True)
         except (binascii.Error, ValueError) as error:
             raise InvalidMediaInputError("图片编码无效。") from error
-        async with document_ocr_lock:
-            try:
+        try:
+            async with document_ocr_lock:
                 preview = await run_local(document_ocr_preview.create, session_id, image, payload.client_action_id,
                                           payload.expected_generation, payload.expected_lease_id, payload.frame_signature,
                                           payload.inspection_turn_id, payload.expected_phase, payload.page_token)
-                if document_vision.configured and privacy_lifecycle.preferences()['cloud_model_text_allowed']:
-                    try:
-                        cloud = await run_local(document_vision.stage_preview, session_id, preview, image,
-                                                payload.expected_generation, payload.expected_lease_id,
-                                                inspect=payload.inspection_turn_id is not None)
-                        if cloud:
-                            preview['cloud_vision_fallback'] = cloud
-                            review = cloud.get('region_review') or {}
-                            if review.get('needs_recapture'):
-                                preview['inspection_response_text'] += ' 云端已复核可见笔迹，仍有看不清或读法不一致的地方。请把题干和算式一起摆清楚，再让我看一次。'
-                            elif review.get('rows'):
-                                preview['inspection_response_text'] += ' 云端也读到了相同的可见笔迹，请再和纸上核对。'
-                    except DocumentVisionError as error:
-                        if payload.inspection_turn_id:
-                            preview['cloud_vision_fallback'] = {'status':'blocked','error_code':error.code}
-                return preview
-            except OcrWorkflowDeferredError as error:
-                raise HTTPException(status_code=409, detail={'code': 'DOCUMENT_OCR_BUSY'}) from error
-            except OcrWorkflowFailedError as error:
-                raise HTTPException(status_code=503, detail={'code': 'DOCUMENT_PREVIEW_OCR_FAILED'}) from error
-            except (OcrActionConflict, OcrSourceInvalid):
-                raise
-            except ValueError as error:
-                raise HTTPException(status_code=409, detail={'code': str(error)}) from error
+            # The local preview is saved. Cloud review has its own source and
+            # permission guards and must not hold up the next page or speech.
+            if document_vision.configured and privacy_lifecycle.preferences()['cloud_model_text_allowed']:
+                try:
+                    cloud = await run_local(document_vision.stage_preview, session_id, preview, image,
+                                            payload.expected_generation, payload.expected_lease_id,
+                                            inspect=payload.inspection_turn_id is not None)
+                    if cloud:
+                        preview['cloud_vision_fallback'] = cloud
+                        review = cloud.get('region_review') or {}
+                        if payload.inspection_turn_id and review.get('needs_recapture'):
+                            preview['inspection_response_text'] += ' 云端已复核可见笔迹，仍有看不清或读法不一致的地方。请把题干和算式一起摆清楚，再让我看一次。'
+                        elif payload.inspection_turn_id and review.get('rows'):
+                            preview['inspection_response_text'] += ' 云端也读到了相同的可见笔迹，请再和纸上核对。'
+                except DocumentVisionError as error:
+                    if payload.inspection_turn_id or error.gate_version == 'worksheet_photo_rows_v1':
+                        preview['cloud_vision_fallback'] = {'status':'blocked','error_code':error.code}
+            return preview
+        except OcrWorkflowDeferredError as error:
+            raise HTTPException(status_code=409, detail={'code': 'DOCUMENT_OCR_BUSY'}) from error
+        except OcrWorkflowFailedError as error:
+            raise HTTPException(status_code=503, detail={'code': 'DOCUMENT_PREVIEW_OCR_FAILED'}) from error
+        except (OcrActionConflict, OcrSourceInvalid):
+            raise
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail={'code': str(error)}) from error
 
     async def parent_preview_review(child_id,preview_id,request, *, manifest_only, expected_manifest=None):
         require_visual_preview_session(request)
@@ -6568,13 +6574,13 @@ def _create_app_without_money_owner(
                 document_operation_receipts.require_current_delivery(session_id, payload.client_action_id, 'ocr',
                                                                      claim=True, frame_sha256=frame_digest)
                 try:
-                    artifact = await asyncio.to_thread(
+                    artifact = await run_local(
                         ocr_workflow.process, session_id, image_bytes, payload.client_action_id, False,
                         monitor_generation=monitor_generation, capture_kind=payload.capture_kind,
                     )
                 except OcrWorkflowFailedError:
                     require_live_monitor()
-                    artifact = await asyncio.to_thread(media_ai.ocr, session_id, image_bytes,
+                    artifact = await run_local(media_ai.ocr, session_id, image_bytes,
                         payload.client_action_id, False, {
                             "engine": "local_ocr_failed", "lines": [],
                             "quality": {"passed": False, "issues": ["local_ocr_failed"],
@@ -6592,83 +6598,83 @@ def _create_app_without_money_owner(
                 details.update(monitor_changes)
                 visual_prepared = None
                 if capture_phase == 'study' and payload.capture_kind == 'single_frame':
-                    visual_prepared = await asyncio.to_thread(visual_capture.prepare,
+                    visual_prepared = await run_local(visual_capture.prepare,
                         session_id, artifact['artifact_id'], image_bytes, monitor_generation)
                 require_live_monitor()
                 if document_monitoring.status(session_id).get('generation', 0) != monitor_generation:
                     raise ValueError('document observation was superseded')
-                review_source = document_vision.artifact_review_source(artifact)
-                from .document_vision_regions import select_rows as select_vision_rows
-                if (capture_phase in {'study', 'homework_capture'} and payload.capture_kind == 'single_frame'
-                        and (needs_document_vision(artifact) or select_vision_rows(review_source))):
-                    vision_request_id = "artifact:" + artifact["artifact_id"]
-                    if privacy_lifecycle.preferences()["cloud_model_text_allowed"]:
-                        def vision_still_allowed() -> bool:
-                            require_live_monitor()
-                            return (document_monitoring.status(session_id).get("generation", 0) == monitor_generation
-                                    and privacy_lifecycle.preferences()["cloud_model_text_allowed"])
+            review_source = document_vision.artifact_review_source(artifact)
+            from .document_vision_regions import select_rows as select_vision_rows
+            if (capture_phase in {'study', 'homework_capture'} and payload.capture_kind == 'single_frame'
+                    and (needs_document_vision(artifact) or select_vision_rows(review_source))):
+                vision_request_id = "artifact:" + artifact["artifact_id"]
+                if privacy_lifecycle.preferences()["cloud_model_text_allowed"]:
+                    def vision_still_allowed() -> bool:
+                        require_live_monitor()
+                        return (document_monitoring.status(session_id).get("generation", 0) == monitor_generation
+                                and privacy_lifecycle.preferences()["cloud_model_text_allowed"])
 
-                        try:
-                            vision = await asyncio.to_thread(
-                                document_vision.analyze_page, image_bytes,
-                                child_id=artifact["child_id"], request_id=vision_request_id,
-                                local_ocr_insufficient=True, session_id=session_id,
-                                still_allowed=vision_still_allowed, review_result=review_source,
-                                **({"homework_capture": homework_capture} if homework_capture else {}),
-                                orientation_degrees=(
-                                    ((details.get("local_pipeline") or {}).get("quality") or {})
-                                    .get("transforms", {}).get("orientation_degrees", 0)
-                                    if (((details.get("local_pipeline") or {}).get("quality") or {})
-                                        .get("orientation_evidence", {}).get("ambiguous") is False)
-                                    else 0
-                                ),
-                                mirror_horizontal=(
-                                    ((details.get("local_pipeline") or {}).get("quality") or {})
-                                    .get("transforms", {}).get("mirror_horizontal") is True
-                                    and (((details.get("local_pipeline") or {}).get("quality") or {})
-                                         .get("orientation_evidence", {}).get("ambiguous") is False)
-                                ),
-                            )
-                        except DocumentVisionError as error:
-                            vision = {"status": "blocked", "error_code": error.code,
-                                      "retry_after_seconds": error.retry_after_seconds,
-                                      "privacy": {
-                                          "original_frame_uploaded": False,
-                                          "raw_image_stored": False,
-                                          "video_uploaded": False,
-                                          "transmission_attempted": error.transmission_attempted,
-                                          "provider_response_received": error.provider_response_received,
-                                          "uploaded": error.uploaded_derivative,
-                                      }}
-                    else:
-                        vision = {"status": "blocked", "error_code": "DOCUMENT_VISION_CLOUD_DISABLED"}
-                    require_live_monitor()
-                    if document_monitoring.status(session_id).get("generation", 0) != monitor_generation:
-                        raise ValueError("document observation was superseded")
-                    # Keep the original local OCR unchanged. Cloud readings are
-                    # separate, unconfirmed evidence, never automatic corrections.
-                    vision["request_id"] = vision_request_id
-                    details["cloud_vision_fallback"] = vision
-                    monitor_changes['cloud_vision_fallback'] = vision
-                from .document_report_source_guard import persist_monitor_details
-                def saved_homework_ocr(connection):
-                    monitor = document_monitoring._active_monitor(connection, session_id)
-                    if (monitor['generation'] != monitor_generation
-                            or document_monitoring._active_study_session(session_id, connection)['state'] != capture_phase):
-                        raise ValueError('document observation was superseded')
-                    if homework_capture and homework_capture != HomeworkVisionCapture.current(
-                            connection, session_id, monitor_generation, artifact['child_id']):
-                        raise ValueError('DOCUMENT_HOMEWORK_CAPTURE_SOURCE_CHANGED')
-                    document_operation_receipts.record(session_id, payload.client_action_id, 'ocr',
-                                                        artifact['artifact_id'], connection=connection)
-                publication = await run_local(persist_monitor_details, database, session_id, artifact["artifact_id"],
-                                              monitor_changes, baseline=baseline,
-                                              on_saved=saved_homework_ocr if capture_phase != 'study' else None)
-                details = publication['details']
-                artifact["details"] = visual_capture.publish(visual_prepared) if visual_prepared else details
-                if publication['cloud_candidate_publication'] is not None:
-                    artifact['cloud_candidate_publication'] = publication['cloud_candidate_publication']
-                await run_local(document_trial_capture.bind_ocr, session_id, payload.trial_frame_id, artifact['artifact_id'], frame_digest)
+                    try:
+                        vision = await run_local(
+                            document_vision.analyze_page, image_bytes,
+                            child_id=artifact["child_id"], request_id=vision_request_id,
+                            local_ocr_insufficient=True, session_id=session_id,
+                            still_allowed=vision_still_allowed, review_result=review_source,
+                            **({"homework_capture": homework_capture} if homework_capture else {}),
+                            orientation_degrees=(
+                                ((details.get("local_pipeline") or {}).get("quality") or {})
+                                .get("transforms", {}).get("orientation_degrees", 0)
+                                if (((details.get("local_pipeline") or {}).get("quality") or {})
+                                    .get("orientation_evidence", {}).get("ambiguous") is False)
+                                else 0
+                            ),
+                            mirror_horizontal=(
+                                ((details.get("local_pipeline") or {}).get("quality") or {})
+                                .get("transforms", {}).get("mirror_horizontal") is True
+                                and (((details.get("local_pipeline") or {}).get("quality") or {})
+                                     .get("orientation_evidence", {}).get("ambiguous") is False)
+                            ),
+                        )
+                    except DocumentVisionError as error:
+                        vision = {"status": "blocked", "error_code": error.code,
+                                  "retry_after_seconds": error.retry_after_seconds,
+                                  "privacy": {
+                                      "original_frame_uploaded": False,
+                                      "raw_image_stored": False,
+                                      "video_uploaded": False,
+                                      "transmission_attempted": error.transmission_attempted,
+                                      "provider_response_received": error.provider_response_received,
+                                      "uploaded": error.uploaded_derivative,
+                                  }}
+                else:
+                    vision = {"status": "blocked", "error_code": "DOCUMENT_VISION_CLOUD_DISABLED"}
+                require_live_monitor()
+                if document_monitoring.status(session_id).get("generation", 0) != monitor_generation:
+                    raise ValueError("document observation was superseded")
+                # Keep the original local OCR unchanged. Cloud readings are
+                # separate, unconfirmed evidence, never automatic corrections.
+                vision["request_id"] = vision_request_id
+                details["cloud_vision_fallback"] = vision
+                monitor_changes['cloud_vision_fallback'] = vision
+            from .document_report_source_guard import persist_monitor_details
+            def saved_homework_ocr(connection):
+                monitor = document_monitoring._active_monitor(connection, session_id)
+                if (monitor['generation'] != monitor_generation
+                        or document_monitoring._active_study_session(session_id, connection)['state'] != capture_phase):
+                    raise ValueError('document observation was superseded')
+                if homework_capture and homework_capture != HomeworkVisionCapture.current(
+                        connection, session_id, monitor_generation, artifact['child_id']):
+                    raise ValueError('DOCUMENT_HOMEWORK_CAPTURE_SOURCE_CHANGED')
+                document_operation_receipts.record(session_id, payload.client_action_id, 'ocr',
+                                                    artifact['artifact_id'], connection=connection)
+            publication = await run_local(persist_monitor_details, database, session_id, artifact["artifact_id"],
+                                          monitor_changes, baseline=baseline,
+                                          on_saved=saved_homework_ocr if capture_phase != 'study' else None)
+            details = publication['details']
+            artifact["details"] = visual_capture.publish(visual_prepared) if visual_prepared else details
+            if publication['cloud_candidate_publication'] is not None:
+                artifact['cloud_candidate_publication'] = publication['cloud_candidate_publication']
+            await run_local(document_trial_capture.bind_ocr, session_id, payload.trial_frame_id, artifact['artifact_id'], frame_digest)
         except DocumentFrameAlreadySubmitted as error:
             raise HTTPException(status_code=409, detail={'code': error.code,
                 'details': {'original_action_id': error.original_action_id}}) from error

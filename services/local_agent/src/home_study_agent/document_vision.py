@@ -45,6 +45,8 @@ from .config import Settings, compatible_vision_base_url, dashscope_vision_base_
 from .cloud_privacy import sanitize_cloud_text, sensitive_categories
 from .database import Database
 from . import document_vision_regions as regions
+from . import worksheet_photo
+from .worksheet_photo_consent import photo_consent_signature
 from .local_ocr.service import OcrEngine, RapidOcrEngine, _order_corners, _perspective_crop, _prepare_page, _rotate_page
 
 
@@ -123,6 +125,7 @@ class DocumentVisionError(RuntimeError):
         self.code = code
         self.retry_after_seconds = retry_after_seconds
         self.diagnostic_stage = diagnostic_stage
+        self.provider_request_id: str | None = None
         self.gate_version: str | None = None
         self.transmission_attempted = False
         self.provider_response_received = False
@@ -131,6 +134,8 @@ class DocumentVisionError(RuntimeError):
     def uploaded_derivative(self):
         if not self.provider_response_received:
             return None
+        if self.gate_version == worksheet_photo.GATE:
+            return 'worksheet_photo_regions'
         return 'selected_line_binary_ink' if self.gate_version==regions.GATE else 'page_region_binary_ink'
 
 
@@ -138,6 +143,18 @@ class DocumentVisionError(RuntimeError):
 class _VisionEndpoint:
     base_url: str
     api_key: str = field(repr=False)
+
+
+def ensure_vision_request_columns(connection):
+    columns = {row['name'] for row in connection.execute("PRAGMA table_info(document_vision_request)")}
+    if not columns:
+        return
+    if 'provider_request_id' not in columns:
+        connection.execute("ALTER TABLE document_vision_request ADD COLUMN provider_request_id TEXT")
+    if 'photo_material' not in columns:
+        connection.execute('ALTER TABLE document_vision_request ADD COLUMN photo_material TEXT')
+    connection.execute("""CREATE INDEX IF NOT EXISTS idx_document_photo_material
+        ON document_vision_request(child_id,photo_material) WHERE photo_material IS NOT NULL""")
 
 
 def _public_vision_peer(url: httpx.URL) -> httpx.URL:
@@ -212,6 +229,7 @@ class PreviewVisionScope:
     child_id: str
     job_id: str
     result_sha256: str
+    page_token: str | None = None
 
     def require_current(self, db):
         from .document_ocr_preview import DocumentOcrPreviewService
@@ -236,7 +254,7 @@ def _preview_job(db, child_id, preview_id):
 
 def _preview_scope(row):
     return PreviewVisionScope(row['preview_id'],row['monitor_generation'],row['lease_id'],row['phase'],
-        row['frame_sha256'],row['session_id'],row['child_id'],row['job_id'],sha256(row['result_json'].encode()).hexdigest())
+        row['frame_sha256'],row['session_id'],row['child_id'],row['job_id'],sha256(row['result_json'].encode()).hexdigest(),row['page_token'])
 
 
 class _ProviderBlock(BaseModel):
@@ -730,13 +748,21 @@ class DocumentVisionService:
                   created_at TEXT NOT NULL,
                   retry_at TEXT,
                   error_code TEXT,
+                  provider_request_id TEXT,
                   result_json TEXT,
                   PRIMARY KEY(child_id, request_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_document_vision_budget
                   ON document_vision_request(child_id, created_at);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            ensure_vision_request_columns(db)
+            from .worksheet_photo_consent import initialize as initialize_photo_consent
+            initialize_photo_consent(db, self)
             db.commit()
+
+    def clear_pending_cloud_previews(self):
+        self._preview_sheets.clear()
 
     def _endpoint(self) -> _VisionEndpoint | None:
         s = self.settings
@@ -775,7 +801,8 @@ class DocumentVisionService:
                      allowed: bool | None = None, still_allowed: Callable[[], bool] | None = None,
                      orientation_degrees: int = 0, mirror_horizontal: bool = False,
                      homework_capture: HomeworkVisionCapture | PreviewVisionScope | None = None,
-                     review_result: dict | None = None, prepared_sheet: regions.RegionSheet | None = None) -> dict:
+                     review_result: dict | None = None, prepared_sheet: regions.RegionSheet | None = None,
+                     photo_only: bool = False) -> dict:
         self._check_still_allowed(still_allowed)
         if local_ocr_insufficient is not True:
             raise DocumentVisionError("DOCUMENT_VISION_NOT_NEEDED")
@@ -789,6 +816,26 @@ class DocumentVisionService:
             names = tuple(row[0] for row in db.execute("SELECT nickname FROM child_profile").fetchall())
         session_id = self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
         page = prepared_sheet
+        photo_revision = None
+        if (page is None and review_result and isinstance(homework_capture,(HomeworkVisionCapture, PreviewVisionScope))
+                and getattr(homework_capture,'phase','homework_capture') == 'homework_capture'):
+            with self.database.connect() as db:
+                photo_revision = photo_consent_signature(db,child_id,self)
+            if photo_revision:
+                ocr_hash = (homework_capture.result_sha256 if isinstance(homework_capture,PreviewVisionScope)
+                            else sha256(json.dumps(review_result,sort_keys=True).encode()).hexdigest())
+                page = worksheet_photo.prepare(frame_bytes,review_result,names,ocr_hash,
+                                              detect=getattr(self._gate.ocr_engine,'detect_text_regions',None))
+        photo = isinstance(page,worksheet_photo.WorksheetPhoto)
+        if photo_only and not photo:
+            raise DocumentVisionError('DOCUMENT_VISION_WORKSHEET_AREA_UNPROVEN')
+        if photo:
+            original_guard = still_allowed
+            def photo_still_allowed():
+                self._check_still_allowed(original_guard)
+                with self.database.connect() as db:
+                    return bool(photo_revision and photo_consent_signature(db,child_id,self)==photo_revision)
+            still_allowed = photo_still_allowed
         if page is None and review_result is not None:
             page = self._prepare_regions(frame_bytes,review_result,names)
         if page is None:
@@ -796,13 +843,32 @@ class DocumentVisionService:
         self._check_still_allowed(still_allowed)
         self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
         self._check_still_allowed(still_allowed)
-        binding = (page.png + page.frame_sha256.encode() + page.source_ocr_sha256.encode() + json.dumps(page.rows,sort_keys=True).encode()
-                   if isinstance(page,regions.RegionSheet) else page.png)
-        replay = self._reserve(child_id, request_id, sha256(binding).hexdigest())
+        image_bytes = page.jpeg if photo else page.png
+        binding = (image_bytes + page.frame_sha256.encode() + page.source_ocr_sha256.encode() + json.dumps(page.rows,sort_keys=True).encode()
+                   if isinstance(page,(regions.RegionSheet,worksheet_photo.WorksheetPhoto)) else image_bytes)
+        image_hash = sha256(binding).hexdigest()
+        if photo:
+            material = sha256(json.dumps([session_id,homework_capture.generation,homework_capture.lease_id,
+                                          photo_revision,getattr(homework_capture,'page_token',None),page.material_key]).encode()).hexdigest()
+            try:
+                replay = self._reserve(child_id, request_id, image_hash, photo_material=material, frame_sha=page.frame_sha256)
+            except DocumentVisionError as error:
+                error.gate_version = page.gate_version
+                raise
+        else:
+            replay = self._reserve(child_id, request_id, image_hash)
+        def verified_photo_gaps(receipt):
+            if (not photo or not page.isolated_gaps
+                    or receipt.get('privacy',{}).get('consent_revision')!=photo_revision):
+                return receipt
+            from .worksheet_gap_review import merge_verified
+            return merge_verified(self,page,parent_request=request_id,child=child_id,session=session_id,
+                                  allowed=allowed,scope=homework_capture,still_allowed=still_allowed,names=names,main=receipt)
+
         if replay is not None:
             self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
             self._check_still_allowed(still_allowed)
-            return replay
+            return verified_photo_gaps(replay)
         started = time.monotonic()
         result = None
         transmission_attempted = False
@@ -815,7 +881,13 @@ class DocumentVisionService:
             body = self._request(page, before_send=require_current_permission)
             transmission_attempted = True
             provider_response_received = True
-            result = regions.parse(body,page,names) if isinstance(page,regions.RegionSheet) else self._parse(body,page)
+            if photo or isinstance(page,regions.RegionSheet):
+                result = regions.parse(body,page,names)
+                if photo:
+                    result['privacy'].update(gate_version=worksheet_photo.GATE, uploaded='worksheet_photo_regions',
+                                             consent_revision=photo_revision)
+            else:
+                result = self._parse(body,page)
             if isinstance(homework_capture,PreviewVisionScope) and isinstance(page,regions.RegionSheet):
                 result['region_review']['manifest_sha256'] = self._preview_manifest(homework_capture,page)['manifest_sha256']
             result['model'] = self.settings.document_vision_model
@@ -863,7 +935,7 @@ class DocumentVisionService:
             error = DocumentVisionError("DOCUMENT_VISION_REQUEST_FAILED")
             self._finish(child_id, request_id, error=error)
             raise error from None
-        return result
+        return verified_photo_gaps(result)
 
     @staticmethod
     def _check_still_allowed(check: Callable[[], bool] | None) -> None:
@@ -1060,7 +1132,7 @@ class DocumentVisionService:
         return json.loads(row[0]) if row else fallback
 
     def stage_preview(self, session_id, preview, frame_bytes, generation, lease_id, *, inspect=False):
-        """Ambient captures may prepare a few strips locally. Only a verified inspection or parent dispatch sends them."""
+        """Use per-child photo review in homework or prepare local strips for an explicit review."""
         if not self.configured:
             return None
         with self.database.connect() as db:
@@ -1074,10 +1146,30 @@ class DocumentVisionService:
                     or inspect and (not row['inspection_turn_id'] or row['inspection_turn_id'] != preview.get('inspection_turn_id'))):
                 raise DocumentVisionError('DOCUMENT_VISION_RECAPTURE_REQUIRED')
             result = json.loads(row['result_json'])
-            if not regions.has_focal_dispute(result) and not regions.select_rows(result):
+            photo_allowed = scope.phase=='homework_capture' and photo_consent_signature(db,scope.child_id,self)
+            if not photo_allowed and not regions.has_focal_dispute(result) and not regions.select_rows(result):
                 return None
             self._require_permission(scope.child_id, session_id, True, homework_capture=scope,connection=db)
             names = tuple(item[0] for item in db.execute('SELECT nickname FROM child_profile'))
+        if photo_allowed:
+            # Permission is looked up again before preparing, transmitting and committing.
+            # Never substitute ordinary whole-page egress for a failed automatic crop.
+            def still_current():
+                with self.database.connect() as db:
+                    if inspect:
+                        from .document_ocr_preview import DocumentOcrPreviewService
+                        DocumentOcrPreviewService._pending_inspection(db,preview['inspection_turn_id'],session_id,scope.child_id,scope.phase)
+                    return photo_consent_signature(db,scope.child_id,self) == photo_allowed
+            try:
+                return self.analyze_page(frame_bytes,child_id=scope.child_id,session_id=session_id,
+                        request_id='preview:'+scope.preview_id,local_ocr_insufficient=True,
+                        review_result=result,homework_capture=scope,still_allowed=still_current,photo_only=True)
+            except DocumentVisionError as error:
+                if error.code == 'DOCUMENT_VISION_SAME_WORKSHEET_READING':
+                    return {'status':'unchanged','reason':error.code}
+                if error.code != 'DOCUMENT_VISION_WORKSHEET_AREA_UNPROVEN':
+                    raise
+                # No source-bound photo. Keep the existing private ink-strip route for manual inspection.
         sheet = self._preview_sheets.access(scope.child_id,scope.preview_id)
         if sheet is None or sheet.source_ocr_sha256 != scope.result_sha256:
             sheet = self._prepare_regions(frame_bytes,result,names)
@@ -1121,7 +1213,7 @@ class DocumentVisionService:
                 if previous is None:
                     break
                 if previous['status']=='succeeded':
-                    result = json.loads(previous['result_json'])
+                    result = worksheet_photo.readback(json.loads(previous['result_json']))
                     review = result.get('region_review') or {}
                     if (review.get('source_frame_sha256') != scope.frame_sha256
                             or review.get('source_ocr_sha256') != scope.result_sha256):
@@ -1160,18 +1252,20 @@ class DocumentVisionService:
         """Read persisted, derived evidence; a reserved request is never auto-replayed."""
         with self.database.connect() as db:
             row = db.execute(
-                "SELECT status, error_code, retry_at, result_json FROM document_vision_request WHERE child_id=? AND request_id=?",
+                "SELECT status, error_code, retry_at, result_json, provider_request_id FROM document_vision_request WHERE child_id=? AND request_id=?",
                 (child_id, request_id),
             ).fetchone()
         if not row:
             return None
-        return {"status": "outcome_unknown" if row["status"] == "reserved" else row["status"],
+        return {**({'provider_request_id': row['provider_request_id']} if row['provider_request_id'] else {}),
+                "status": "outcome_unknown" if row["status"] == "reserved" else row["status"],
                 "error_code": row["error_code"], "retry_at": row["retry_at"],
-                "result": json.loads(row["result_json"]) if row["result_json"] else None}
+                "result": worksheet_photo.readback(json.loads(row["result_json"])) if row["result_json"] else None}
 
-    def _reserve(self, child_id: str, request_id: str, image_hash: str) -> dict | None:
+    def _reserve(self, child_id: str, request_id: str, image_hash: str, *, photo_material=None, frame_sha=None) -> dict | None:
         now = datetime.now(timezone.utc)
         reservation = INPUT_TOKEN_RESERVATION + self.settings.document_vision_max_output_tokens
+        active_since = now - timedelta(seconds=90)
         with self.database.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM document_vision_request WHERE child_id=? AND request_id=?", (child_id, request_id)).fetchone()
@@ -1179,14 +1273,30 @@ class DocumentVisionService:
                 if row["image_hash"] != image_hash:
                     raise DocumentVisionError("DOCUMENT_VISION_IDEMPOTENCY_CONFLICT")
                 if row["status"] == "succeeded":
-                    return json.loads(row["result_json"])
+                    return worksheet_photo.readback(json.loads(row["result_json"]))
                 raise DocumentVisionError(row["error_code"] or "DOCUMENT_VISION_OUTCOME_UNKNOWN")
+            if photo_material:
+                prior = db.execute('''SELECT status,created_at,error_code,
+                        CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.region_review.source_frame_sha256') END AS source_sha
+                    FROM document_vision_request WHERE child_id=? AND photo_material=? ORDER BY created_at DESC LIMIT 1''',
+                    (child_id,photo_material)).fetchone()
+                if prior:
+                    created = datetime.fromisoformat(prior['created_at'])
+                    recent = created > now - timedelta(seconds=45)
+                    if prior['status']=='succeeded' and (prior['source_sha']==frame_sha or recent):
+                        raise DocumentVisionError('DOCUMENT_VISION_SAME_WORKSHEET_READING')
+                    # Keep the old outcome and its token charge. A crashed worker
+                    # must not lock this page out on every future capture.
+                    if prior['status']=='reserved' and created > active_since:
+                        raise DocumentVisionError('DOCUMENT_VISION_OUTCOME_UNKNOWN')
+                    if prior['status']=='failed' and recent:
+                        raise DocumentVisionError(prior['error_code'] or 'DOCUMENT_VISION_COOLDOWN')
             # Provider cooldown is account-wide; quotas and evidence stay child-scoped.
             cooldown = db.execute("SELECT MAX(retry_at) FROM document_vision_request").fetchone()[0]
             if cooldown and datetime.fromisoformat(cooldown) > now:
                 raise DocumentVisionError("DOCUMENT_VISION_COOLDOWN", math.ceil((datetime.fromisoformat(cooldown) - now).total_seconds()))
             active = db.execute("SELECT 1 FROM document_vision_request WHERE status='reserved' AND created_at > ?",
-                                ((now - timedelta(seconds=90)).isoformat(),)).fetchone()
+                                (active_since.isoformat(),)).fetchone()
             if active:
                 raise DocumentVisionError("DOCUMENT_VISION_BUSY")
             today = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
@@ -1203,8 +1313,8 @@ class DocumentVisionService:
                 if remaining > 0:
                     raise DocumentVisionError("DOCUMENT_VISION_RATE_LIMITED", math.ceil(remaining))
             db.execute("""INSERT INTO document_vision_request(child_id,request_id,image_hash,status,
-                       reserved_tokens,charged_tokens,created_at) VALUES (?,?,?,'reserved',?,?,?)""",
-                       (child_id, request_id, image_hash, reservation, reservation, now.isoformat()))
+                       reserved_tokens,charged_tokens,created_at,photo_material) VALUES (?,?,?,'reserved',?,?,?,?)""",
+                       (child_id, request_id, image_hash, reservation, reservation, now.isoformat(), photo_material))
             db.commit()
         return None
 
@@ -1225,15 +1335,27 @@ class DocumentVisionService:
             code = error.get('code') if isinstance(error, dict) else obj.get('code')
             if code in ('ModelNotFound', 'model_not_found'):
                 return 'DOCUMENT_VISION_MODEL_UNAVAILABLE'
+            if (isinstance(error, dict) and error.get('type') == 'invalid_request_error'
+                    and code == 'upstream_invalid_request_error'):
+                # The gateway accepted the request and its provider rejected it.
+                # This response does not establish whether the model, endpoint,
+                # image or another upstream parameter caused the rejection.
+                return 'DOCUMENT_VISION_UPSTREAM_REJECTED'
         return 'DOCUMENT_VISION_HTTP_404'
 
-    def _request(self, page: _SafePage, *, before_send: Callable[[], None]) -> dict:
+    def _request(self, page: _SafePage, *, before_send: Callable[[], None], isolated_gap: bool = False) -> dict:
         endpoint = self._endpoint()
         if endpoint is None:
             raise DocumentVisionError("DOCUMENT_VISION_NOT_CONFIGURED")
-        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(page.png).decode("ascii")}}
-        prompt = (regions.PROMPT if isinstance(page,regions.RegionSheet) else
+        photo = isinstance(page,worksheet_photo.WorksheetPhoto)
+        media = 'jpeg' if photo else 'png'
+        pixels = page.jpeg if photo else page.png
+        image = {"type": "image_url", "image_url": {"url": f"data:image/{media};base64," + base64.b64encode(pixels).decode("ascii")}}
+        prompt = (worksheet_photo.PROMPT if photo else regions.PROMPT if isinstance(page,regions.RegionSheet) else
                   PROMPT + "\nJSON Schema:\n" + json.dumps(_ProviderPage.model_json_schema(), separators=(",", ":")))
+        if isolated_gap:
+            from .worksheet_gap_review import PROMPT as isolated_gap_prompt
+            prompt = isolated_gap_prompt
         payload = {
             "model": self.settings.document_vision_model, "stream": False,
             "max_tokens": self.settings.document_vision_max_output_tokens,
@@ -1271,7 +1393,15 @@ class DocumentVisionService:
                 with client.stream("POST", url, headers=headers, extensions=extensions, json=payload) as response:
                     received_headers = True
                     if response.status_code == 404:
-                        raise DocumentVisionError(self._not_found_code(response))
+                        error = DocumentVisionError(self._not_found_code(response), diagnostic_stage='http_404')
+                        # Save only the supplier's timestamped trace format. Unknown
+                        # header values and messages may echo credentials or input.
+                        for key in ('x-request-id', 'request-id', 'x-oneapi-request-id'):
+                            trace = response.headers.get(key, '')
+                            if re.fullmatch(r'20[0-9]{24,28}[A-Za-z0-9]{8,14}', trace):
+                                error.provider_request_id = trace
+                                break
+                        raise error
                     if response.status_code == 429:
                         raise DocumentVisionError("DOCUMENT_VISION_RATE_LIMITED", self._retry_after(response.headers.get("Retry-After")))
                     if 300 <= response.status_code < 400:
@@ -1462,9 +1592,9 @@ class DocumentVisionService:
                 self._check_still_allowed(still_allowed)
             # Keep the reservation even on timeout/unknown billing. Observed usage
             # can increase it, never make failed calls free or reset after restart.
-            db.execute("""UPDATE document_vision_request SET status=?, error_code=?, retry_at=?, result_json=?,
+            db.execute("""UPDATE document_vision_request SET status=?, error_code=?, retry_at=?, result_json=?, provider_request_id=?,
                        charged_tokens=MAX(charged_tokens, ?) WHERE child_id=? AND request_id=? AND status='reserved'""",
                        ("failed" if error else "succeeded", error.code if error else None, retry_at,
-                        json.dumps(result, ensure_ascii=False) if result else None,
+                        json.dumps(result, ensure_ascii=False) if result else None, error.provider_request_id if error else None,
                         max(observed_tokens, (result or {}).get("total_tokens") or 0), child_id, request_id))
             db.commit()

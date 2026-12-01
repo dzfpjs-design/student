@@ -181,3 +181,10 @@ def test_rereading_the_ink_of_a_printed_worked_example_does_not_create_student_w
     image,blocks,lines=sample(['参考答案：例题讲解','24÷3=8'])
     alternative=dict(lines[1],text='24+3=8',review_only=True,local_reread_conflict=True)
     assert attach_written_responses(image,blocks,[*lines,alternative])==[]
+
+
+def test_shadowed_mixed_operator_remains_visible_literal_and_unassigned():
+    img,blocks,lines=sample(['6. 今天还要写多少个字？','82+9＃3=77（个）','标签#5','12#45=9','20+7=8#9'],dim=True)
+    work=attach_written_responses(img,blocks,lines)
+    assert [(r['text'],r['binding'],r['notation_uncertain']) for r in work]==[('82+9＃3=77（个）','page_only',True)]
+    assert 'written_response_candidates' not in blocks[0]

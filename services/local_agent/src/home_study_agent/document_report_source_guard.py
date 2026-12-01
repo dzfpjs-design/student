@@ -44,7 +44,13 @@ def persist_monitor_details(database, session_id, artifact_id, changes, *, basel
                         and proposed.get('status') in {'succeeded', 'needs_review'}):
                     preference = c.execute(
                         'SELECT cloud_model_text_allowed FROM privacy_preference WHERE singleton_id=1').fetchone()
-                    if not preference or preference[0] != 1:
+                    privacy = proposed.get('privacy') or {}
+                    permitted = bool(preference and preference[0] == 1)
+                    if permitted and privacy.get('uploaded') == 'worksheet_photo_regions':
+                        permitted = bool(c.execute(
+                            'SELECT 1 FROM worksheet_photo_consent WHERE child_id=? AND enabled=1 AND revision=?',
+                            (row['child_id'], privacy.get('consent_revision'))).fetchone())
+                    if not permitted:
                         proposed = {'status': 'blocked', 'error_code': 'DOCUMENT_VISION_CLOUD_NOT_ALLOWED',
                                     'request_id': proposed.get('request_id'), 'privacy': proposed.get('privacy', {})}
                 before, live = value(baseline, key), value(current, key)

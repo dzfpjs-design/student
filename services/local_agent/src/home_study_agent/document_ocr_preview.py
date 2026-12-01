@@ -214,7 +214,16 @@ class DocumentOcrPreviewService:
                 AND (CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.region_review.source_frame_sha256') END)=? ORDER BY created_at DESC LIMIT 1''',
                 (row['child_id'], base, base+':retry1', base+':retry2', row['frame_sha256'])).fetchone()
             if saved:
-                result['cloud_vision_fallback'] = json.loads(saved[0])
+                cloud = json.loads(saved[0])
+                from .worksheet_photo import GATE as PHOTO_GATE, readback as photo_readback
+                if (cloud.get('privacy') or {}).get('gate_version') == PHOTO_GATE:
+                    from .document_vision import _preview_job
+                    origin = _preview_job(connection,row['child_id'],row['preview_id'])
+                    if (origin and origin['session_id'] == row['session_id']
+                            and sha256(origin['result_json'].encode()).hexdigest() == cloud['region_review'].get('source_ocr_sha256')):
+                        result['cloud_vision_fallback'] = photo_readback(cloud)
+                else:
+                    result['cloud_vision_fallback'] = cloud
         return result
 
     def latest(self, session_id):

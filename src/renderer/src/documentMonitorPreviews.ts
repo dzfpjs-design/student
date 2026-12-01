@@ -11,6 +11,7 @@ const maximumGap = 1_250
 const maximumMotion = 1
 const minimumAttemptInterval = 20_000
 const refreshAttemptInterval = 5 * 60_000
+const receiptPollInterval = 4_000
 const previewPixelChange = 12
 type PreviewDiagnostic = 'started' | 'saved' | 'unconfirmed' | 'resolve_saved' | 'resolve_retired' | 'resolve_source_blocked' | 'refresh_due'
 const previewErrorCodes = new Set(['DOCUMENT_PREVIEW_SOURCE_CHANGED', 'DOCUMENT_PREVIEW_ACTION_CONFLICT',
@@ -112,6 +113,16 @@ type PendingPreview = {
   warmth: Warmth
   frame: DocumentFrameFeatures
   attempt?: PreviewAttempt
+  signature?: string
+  receiptReadAt?: number
+  receiptRead?: AbortController
+}
+function matchesLocalReceipt(item: DocumentOcrPreview, capture: PendingPreview): boolean {
+  const attempt = capture.attempt
+  return Boolean(attempt?.actionId && capture.signature && item.preview_id &&
+    item.client_action_id === attempt.actionId && item.generation === attempt.generation &&
+    item.phase === attempt.phase && item.frame_signature === capture.signature &&
+    (!item.page_draft || item.page_draft.page_token === attempt.pageToken) && !item.inspection_turn_id)
 }
 type PreviewHistory = { scope: string | null; items: DocumentOcrPreview[]; loaded: boolean; unavailable: boolean }
 const emptyHistory: PreviewHistory = { scope: null, items: [], loaded: false, unavailable: false }
@@ -184,6 +195,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
   const windowRef = useRef<SampleWindow | null>(null)
   const activeRead = useRef<AbortController | null>(null)
   const pending = useRef<PendingPreview | null>(null)
+  const reviewing = useRef<{ capture: PendingPreview; previewId: string } | null>(null)
   const attempts = useRef<PreviewAttempt | null>(null)
   const unresolved = useRef<PreviewAttempt | null>(null)
   const resolution = useRef<{ attempt: PreviewAttempt; controller: AbortController } | null>(null)
@@ -200,6 +212,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
     windowRef.current = null
     const current = pending.current
     if (current && !current.controller.signal.aborted) {
+      current.receiptRead?.abort()
       current.controller.abort()
       if (current.attempt?.inspectionTurnId) {
         current.attempt.inspectionInvalidated = true
@@ -216,6 +229,8 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
 
   const invalidatePage = useCallback(() => {
     cancelFramePreview()
+    reviewing.current?.capture.controller.abort()
+    reviewing.current = null
     pageEpoch.current.reset()
     pageTokenRef.current = undefined
     attempts.current = null
@@ -329,6 +344,8 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
       pageTokenRef.current = undefined
       activeRead.current?.abort()
       cancelFramePreview()
+      reviewing.current?.capture.controller.abort()
+      reviewing.current = null
       attempts.current = null
       unresolved.current = null
       resolution.current?.controller.abort()
@@ -346,6 +363,34 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
       window.removeEventListener('hsc-privacy-pause', privacyPause)
     }
   }, [cancelFramePreview, refresh, scope])
+
+  const checkLocalReceipt = useCallback((capture: PendingPreview) => {
+    const owner = ownerRef.current, attempt = capture.attempt, now = Date.now()
+    if (!owner || !attempt || attempt.scope !== owner.scope || !capture.signature || capture.inspectionTurnId
+        || reviewing.current || capture.receiptRead || capture.controller.signal.aborted
+        || now - (capture.receiptReadAt ?? attempt.at) < receiptPollInterval) return
+    const read = new AbortController()
+    capture.receiptRead = read
+    capture.receiptReadAt = now
+    void localApi.documentMonitorPreviews(sessionId, read.signal).then(({items}) => {
+      if (read.signal.aborted || ownerRef.current !== owner || pending.current !== capture || reviewing.current
+          || capture.controller.signal.aborted || pageTokenRef.current !== attempt.pageToken) return
+      const saved = items.find(item => matchesLocalReceipt(item, capture))
+      if (!saved) return
+      // Only a committed local row frees the camera. Keep one original POST
+      // alive for its cloud reading, while a later page can be photographed.
+      reviewing.current = { capture, previewId: saved.preview_id }
+      pending.current = null
+      attempt.state = 'saved'
+      acknowledgeRegisteredPreview(pageEpoch.current, attempt, saved)
+      historyWriteVersion.current += 1
+      setHistory(previous => previous.scope === owner.scope ? { ...previous,
+        items: [saved, ...previous.items.filter(item => item.preview_id !== saved.preview_id)].slice(0, 10)
+      } : previous)
+      setCaptureStatus('idle')
+    }).catch(() => { /* The original POST still owns recovery until its local receipt is found. */ })
+    .finally(() => { if (capture.receiptRead === read) capture.receiptRead = undefined })
+  }, [sessionId])
 
   const sample = useCallback(({ video, features, motion, token, generation, leaseId, cameraKey, current, available, inspection, allowClear, pageChanged }: PreviewSample) => {
     const owner = ownerRef.current
@@ -367,6 +412,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
       // only resets sampling for the next image. Source and privacy boundaries
       // still invalidate the request, and a named inspection needs live pixels.
       windowRef.current = null
+      checkLocalReceipt(inProgress)
       return
     }
     const warmth = previewWarmth(features, motion, Boolean(inspection) || allowClear)
@@ -431,10 +477,20 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
             try { inspection.unavailable() } catch { /* The saved receipt remains a fact if its consumer throws. */ }
           } : undefined }
         capture.attempt = attempts.current = attempt
+        capture.signature = signature
         setCaptureStatus('reading')
         if (refreshDue && !inspection) previewDiagnostic('refresh_due', now)
         previewDiagnostic('started', now)
         const result = await localApi.createDocumentMonitorPreview(sessionId, frozen.image, generation, actionId, controller.signal, leaseId, signature, inspectionTurnId, phase, pageToken)
+        if (reviewing.current?.capture === capture) {
+          if (ownerRef.current === owner && !controller.signal.aborted && result.preview_id === reviewing.current.previewId
+              && matchesLocalReceipt(result, capture) && result.cloud_vision_fallback) {
+            historyWriteVersion.current += 1
+            setHistory(previous => previous.scope === owner.scope ? { ...previous, items: previous.items.map(item =>
+              item.preview_id === result.preview_id ? { ...item, cloud_vision_fallback: result.cloud_vision_fallback } : item) } : previous)
+          }
+          return
+        }
         if (!inScope() || controller.signal.aborted) return
         if (result.page_draft && result.page_draft.page_token !== pageToken) throw new Error('DOCUMENT_PREVIEW_PAGE_RESPONSE_MISMATCH')
         const inspectionText = inspection && result.inspection_response_text?.trim()
@@ -477,13 +533,15 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
           capture.attempt.inspectionUnavailable?.()
         }
       } finally {
+        capture.receiptRead?.abort()
+        if (reviewing.current?.capture === capture) reviewing.current = null
         if (pending.current === capture) {
           pending.current = null
           if (capture.attempt && controller.signal.aborted && ownerRef.current === owner) refresh()
         }
       }
     })()
-  }, [cancelFramePreview, history, phase, refresh, resolveAttempt, scope, sessionId])
+  }, [cancelFramePreview, checkLocalReceipt, history, phase, refresh, resolveAttempt, scope, sessionId])
 
   return {
     visible: scope !== null && history.scope === scope,

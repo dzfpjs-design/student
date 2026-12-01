@@ -84,7 +84,7 @@ def test_actual_contrast_features_compare_each_stroke_to_local_paper_and_ignore_
 @pytest.mark.parametrize('change,number,disputed',[
     ('none',1,False),('one_frame',None,False),('reused_hash',None,False),
     ('other_page',None,False),('wrong_column',None,False),('nearby_conflict',None,True),
-    ('unit_conflict',None,True), ('short_unit_mark',None,True), ('unrelated_unit',None,True), ('noisy_neighbour',1,False),('printed_setup',None,False),('unverified_notation',None,False),
+    ('unit_conflict',None,True), ('short_unit_mark',1,True), ('unrelated_unit',None,True), ('noisy_neighbour',1,False),('printed_setup',None,False),('unverified_notation',None,False),
     ('another_number',None,False),('historical_unlabelled',None,False),
 ])
 def test_cross_frame_flat_writing_requires_independent_registered_print_and_readings(change,number,disputed):
@@ -129,9 +129,9 @@ def test_cross_frame_flat_writing_requires_independent_registered_print_and_read
     corroborate_answer_locations([work],q,sources,key=lambda t:t,strip_heading=_strip_head,printed_number=_printed_number)
     assert work['number']==number and (work.get('reading_conflict') is True)==disputed
     if number:
-        assert work['corroborating_source_ids']==['a','b','c'] and work['authorship']=='unverified'
+        assert work['corroborating_source_ids']==(['a','b'] if disputed else ['a','b','c']) and work['authorship']=='unverified'
     if disputed:
-        assert work['region_question']['number']==1 and work['binding']=='page_only'
+        assert work['region_question']['number']==1 and work['binding']==('question' if number else 'page_only')
         expected = '84÷4=21(个1)' if change=='unit_conflict' else '84÷4=27'
         if change in ('short_unit_mark', 'unrelated_unit'):
             expected = alternate
@@ -199,3 +199,59 @@ def test_bordering_equation_is_only_a_recapture_hint_and_needs_two_registered_ph
     if expected:
         assert work['boundary_review']==dict(preceding_number=1,following_number=2,section='',
             basis='overlapping_printed_boundary',corroborating_source_ids=['a','b'])
+
+
+@pytest.mark.parametrize('case', ['aligned', 'same_unit', 'hidden_following_unit', 'changed_first_result', 'different_column',
+                                   'intervening_work', 'multiple_endings', 'uneven_spacing', 'last_only_one_witness',
+                                   'ambiguous_anchor','missing_anchor','past_printed_center','short_coincidence','unrelated_terminal',
+                                   'competing_unit_on_another_photo'])
+def test_bordering_line_can_complete_a_spatially_corroborated_written_sequence(case):
+    from home_study_agent.document_page_question_inventory import _printed_number, _strip_head
+    from home_study_agent.document_answer_regions import corroborate_answer_locations
+    previous=A+B
+    following='活动室新添一架玩具模型，工作台重新整理，'+'用来缠绕的线一共需要多少米？'
+    first, second, last = '14×3=42(支)', '42+18=60(支)', '60÷(4+12=12(支)'
+    first_words, last_words=following.rsplit('，',1)
+    if case=='same_unit':
+        last_words=last_words.replace('米','支')
+        following=first_words+'，'+last_words
+    if case=='short_coincidence':
+        first,second='4×2=8(支)','8+52=60(支)'
+    def make(sid):
+        prefix = A[4:] if sid=='fresh' else '1.'+A
+        equations = [row(first,124,112,170,30,profile=(.18,.48)),row(second,127,140,180,30,profile=(.18,.48)),
+                     row(last,130,168,200,30,profile=(.18,.48))]
+        lines = [row(prefix,40,48,370),row(B,40,76,370),*equations,row(first_words,40,191,390),row(last_words,40,217,380)]
+        if case=='hidden_following_unit' and sid=='b':lines.pop()
+        if case=='unrelated_terminal' and sid=='b':lines[-1]['text']='另一条路全长多少米？'
+        if case=='changed_first_result' and sid=='b':lines[2]['text']='14×3=48(支)'
+        if case=='ambiguous_anchor':lines[2]['text']=first.replace('支','元')
+        if case=='different_column':lines[2]=row(first,45,112,140,30,profile=(.18,.48))
+        if case=='intervening_work':lines.append(row('22+11=33(支)',118,149,165,29,profile=(.18,.48)))
+        if case=='multiple_endings':lines.append(row(last_words,42,230,380))
+        if case=='uneven_spacing':lines[2]=row(first,124,99,170,30,profile=(.18,.48))
+        if case=='past_printed_center':lines[4]=row(last,130,189,200,30,profile=(.18,.48))
+        return lines
+    sources={sid:dict(frame_sha256=str(i+1)*64,result=dict(lines=make(sid))) for i,sid in enumerate(('fresh','a','b'))}
+    q=[dict(number=1,section='',source_ids=['a','b'],question_text=previous),dict(number=2,section='',source_ids=['a','b'],question_text=following)]
+    works=[]
+    for r in sources['fresh']['result']['lines'][2:5]:
+        (x,y),(rgt,_),(_,btm),_=r['box']
+        works.append(dict(text=r['text'],region=dict(x=int(x),y=int(y),width=int(rgt-x),height=int(btm-y)),
+                          binding='page_only', region_scope='ocr_line',confidence=.96,source_id='fresh',number=None,section=''))
+    target=works[-1]
+    target.update(notation_uncertain=True,notation_reread={'text':'60÷(4+1)=12(支)'},_review_focus={'component':'closing_parenthesis'})
+    if case=='last_only_one_witness':sources['b']['result']['lines'][4]['text']='31+29=60(支)'
+    if case=='competing_unit_on_another_photo':
+        third=make('c')
+        third[4]['text']=last.replace('支','米')
+        sources['c']=dict(frame_sha256='4'*64,result=dict(lines=third))
+    if case=='missing_anchor':works.pop(0)
+    corroborate_answer_locations(works,q,sources,key=lambda t:t,strip_heading=_strip_head,printed_number=_printed_number)
+    assert target['notation_uncertain'] and target['text']==last
+    if case=='aligned':
+        assert target['binding_basis']=='corroborated_work_sequence' and target['number']==1
+        assert target['preceding_work_line_indices']==[2,3] and target['corroborating_source_ids']==['a','b']
+        assert target['authorship']=='unverified' and 'boundary_review' not in target
+    else:
+        assert target['binding']=='page_only' and target['number'] is None
