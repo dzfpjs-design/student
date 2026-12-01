@@ -205,13 +205,13 @@ def cloud_blocks_selected_review(c, fallback, selected, child_id, session_id):
     if not selected or fallback.get('reason') not in {
             'DOCUMENT_VISION_NETWORK_ERROR','DOCUMENT_VISION_TIMEOUT','DOCUMENT_VISION_RATE_LIMITED'}:
         return True
-    from .document_vision import PRIVACY_GATE_VERSION, VISION_SOURCES
+    from .document_vision import BLUE_DIGIT_GATE_VERSION, PRIVACY_GATE_VERSION, VISION_SOURCES
     privacy=fallback.get('privacy')
     provenance=fallback.get('provenance')
     if (not isinstance(privacy,dict) or set(privacy)!={
             'gate_version','original_frame_uploaded','raw_image_stored','video_uploaded',
             'transmission_attempted','provider_response_received','uploaded'}
-            or privacy.get('gate_version')!=PRIVACY_GATE_VERSION
+            or privacy.get('gate_version') not in (PRIVACY_GATE_VERSION, BLUE_DIGIT_GATE_VERSION)
             or any(privacy.get(k) is not False for k in ('original_frame_uploaded','raw_image_stored','video_uploaded'))
             or any(type(privacy.get(k)) is not bool for k in ('transmission_attempted','provider_response_received'))
             or privacy['uploaded']!=('page_region_binary_ink' if privacy['provider_response_received'] else None)

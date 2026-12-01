@@ -904,3 +904,18 @@ def test_synthetic_diagnostic_bounds_its_output(schema_summary):
     assert len(result["blocks"]) == 8
     assert len(result["issues"]) <= 12
     assert len(json.dumps(result)) < 6000
+
+
+def test_household_vision_withholds_ocr_from_a_different_reported_model(context, monkeypatch, normal_provider_owner):
+    monkeypatch.setattr(socket, 'getaddrinfo', public_test_dns)
+    config = {**COMPATIBLE_SETTINGS, 'document_vision_model': 'deepseek-fixture'}
+    vision = service(context, lambda _: httpx.Response(200, json=response_body(model='qwen-vl')),
+                     **config, unified_deepseek=True, model_provider='deepseek',
+                     model_api_key=config['document_vision_api_key'], model_base_url=config['document_vision_base_url'],
+                     model_name=config['document_vision_model'])
+    with pytest.raises(DocumentVisionError, match='DOCUMENT_VISION_MODEL_UNAVAILABLE') as failure:
+        analyze(vision)
+    assert failure.value.provider_response_received and failure.value.diagnostic_stage == 'model_identity'
+    with context[1].connect() as c:
+        row = c.execute('SELECT status,result_json,charged_tokens FROM document_vision_request').fetchone()
+        assert row['status'] == 'failed' and row['result_json'] is None and row['charged_tokens'] >= 700

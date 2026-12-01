@@ -50,7 +50,7 @@ async function fixture(saved: boolean) {
   const voiceSettings = { loadEffective: vi.fn(async () => voice) }
   const context: Record<string, unknown> = { app: { getPath: () => directory }, process: { env: {} },
     primaryWindow: { isDestroyed: () => false, webContents: { id: 1 } },
-    localService: manager, modelSettings, asrSettings, qwenRealtimeSettings, voiceSettings, loadTutorExplanationConfig: async () => tutorExplanationConfig, loadDocumentVisionSelection: async () => documentVisionSelection }
+    localService: manager, householdRoutes: vi.fn(async () => null), modelSettings, asrSettings, qwenRealtimeSettings, voiceSettings, loadTutorExplanationConfig: async () => tutorExplanationConfig, loadDocumentVisionSelection: async () => documentVisionSelection }
   const module = await import('./runtime-provider-refresh')
   context.cloudProviders = new module.RuntimeProviderRefresh()
   context.cloudProviderSettingsFingerprint = module.cloudProviderSettingsFingerprint
@@ -105,4 +105,19 @@ it('all seven actual cloud mutation callbacks structurally use the shared serial
  const source=readFileSync(resolve('src/main/index.ts'),'utf8'),tree=parse(source,{sourceType:'module',plugins:['typescript']}),names=['voice:realtime-save-settings','voice:realtime-clear-settings','voice:save-settings','voice:clear-settings','voice:enroll-reference','model:save-settings','model:clear-settings'],seen:string[]=[]
  const walk=(node:any)=>{if(!node||typeof node!=='object')return;if(node.type==='CallExpression'&&node.callee?.object?.name==='ipcMain'&&node.callee?.property?.name==='handle'&&names.includes(node.arguments?.[0]?.value)){const body=node.arguments[1].body;expect(body.type).toBe('CallExpression');expect(body.callee.object.name).toBe('cloudProviders');expect(body.callee.property.name).toBe('mutate');seen.push(node.arguments[0].value)}for(const v of Object.values(node)){if(Array.isArray(v))v.forEach(walk);else if(v&&typeof v==='object')walk(v)}}
  walk(tree);expect(seen.sort()).toEqual(names.sort())
+})
+
+it('refreshes the installed household snapshot without reading legacy model or tutor secrets', async () => {
+  const f = await fixture(true)
+  try {
+    const modelConfig = {provider:'deepseek', baseUrl:'https://family.example.test/v1', model:'deepseek-family',
+      voiceIntentModel:'deepseek-family', apiKey:'synthetic-family-key'}
+    const tutorExplanationConfig = {model:modelConfig.model, baseUrl:modelConfig.baseUrl, apiKey:modelConfig.apiKey}
+    const documentVisionSelection = {...tutorExplanationConfig, provider:'openai_compatible', pageInkEnabled:true}
+    f.context.householdRoutes = async () => ({modelConfig, tutorExplanationConfig, documentVisionSelection})
+    await (f.context.handler as Function)({sender:{id:1}})
+    expect(f.cached()).toEqual({...f.expected, unifiedHouseholdModel:true, modelConfig, tutorExplanationConfig, documentVisionSelection})
+    expect(f.modelSettings.load).not.toHaveBeenCalled()
+    expect(f.asrSettings.load).toHaveBeenCalledOnce()
+  } finally { await f.close() }
 })

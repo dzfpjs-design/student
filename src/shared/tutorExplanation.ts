@@ -1,6 +1,6 @@
 export type TutorExplanationConfig = { apiKey: string; baseUrl?: string; model?: string }
 export type TutorExplanationInput = { apiKey?: string; baseUrl: string; model: string }
-export type TutorExplanationSummary = { configured: boolean; keyConfigured: boolean; requiresEndpoint: boolean; baseUrl: string; model: string }
+export type TutorExplanationSummary = { householdManaged?: boolean; configured: boolean; keyConfigured: boolean; requiresEndpoint: boolean; baseUrl: string; model: string }
 
 export function validateTutorEndpoint(value: unknown): string {
   if (typeof value !== 'string' || value.length > 2048 || value !== value.trim() || /[^\x21-\x7e]|[\\%?#]/.test(value)) throw Error('TUTOR_EXPLANATION_URL_INVALID')

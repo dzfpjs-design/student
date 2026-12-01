@@ -95,7 +95,7 @@ export function classifyLocalServiceOutputLevel(
  */
 const LOCAL_AGENT_SECRET_PREFIXES = ['HSC_PET_AUDIO_', 'HSC_MODEL_', 'HSC_TUTOR_EXPLANATION_', 'HSC_FALLBACK_', 'HSC_ASR_', 'HSC_TTS_', 'HSC_REPORT_DELIVERY_', 'HSC_DOCUMENT_VISION_', 'HSC_NATIVE_']
 const LOCAL_AGENT_PROVIDER_SECRET_NAMES = new Set([
-  'DASHSCOPE_API_KEY', 'QWEN_API_KEY', 'OPENAI_API_KEY', 'DEEPSEEK_API_KEY',
+  'HOME_STUDY_UNIFIED_DEEPSEEK', 'DASHSCOPE_API_KEY', 'QWEN_API_KEY', 'OPENAI_API_KEY', 'DEEPSEEK_API_KEY',
   'ANTHROPIC_API_KEY', 'AZURE_OPENAI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY',
   'MISTRAL_API_KEY', 'COHERE_API_KEY', 'GROQ_API_KEY', 'TOGETHER_API_KEY',
   'SILICONFLOW_API_KEY', 'MOONSHOT_API_KEY', 'ZHIPUAI_API_KEY', 'BAIDU_API_KEY',
@@ -123,6 +123,7 @@ export type LocalServiceChildEnvironmentValues = {
   localModelDir: string
   atomicGraphDbPath?: string
   modelConfig: ModelConfig | null
+  unifiedHouseholdModel?: boolean
   tutorExplanationConfig?: TutorExplanationConfig | null
   petAudioConfig?: PetAudioRuntimeConfig | null
   asrConfig?: CloudAsrConfig | null
@@ -178,6 +179,7 @@ export function buildLocalServiceChildEnvironment(
   } catch { /* Invalid/missing v1 route never sends a key or falls back. */ }
   return {
     ...sanitizeLocalServiceEnvironment(environment),
+    ...(values.unifiedHouseholdModel ? { HOME_STUDY_UNIFIED_DEEPSEEK: '1' } : {}),
     ...derivePetAudioEnvironment(values.petAudioConfig),
     HSC_SESSION_TOKEN: values.sessionToken,
     ...(values.nativeLaunchAttestationKey?{HSC_NATIVE_LAUNCH_ATTESTATION_KEY:values.nativeLaunchAttestationKey}:{}),
@@ -267,6 +269,7 @@ export class LocalServiceManager {
     status: 'stopped'
   }
   private stopping = false
+  private unifiedHouseholdModel = false
   private modelConfig: ModelConfig | null = null
   private tutorExplanationConfig: TutorExplanationConfig | null = null
   private petAudioConfig: PetAudioRuntimeConfig | null = null
@@ -310,6 +313,7 @@ export class LocalServiceManager {
     }
     // Commit all three caches and start a fresh restart synchronously. No old
     // in-flight start/restart/recovery can be credited with these values.
+    this.unifiedHouseholdModel = snapshot.unifiedHouseholdModel === true
     this.modelConfig = snapshot.modelConfig ? { ...snapshot.modelConfig, fallback: snapshot.modelConfig.fallback ? { ...snapshot.modelConfig.fallback } : undefined } : null
     this.asrConfig = snapshot.asrConfig ? { ...snapshot.asrConfig } : null
     this.voiceConfig = snapshot.voiceConfig ? { ...snapshot.voiceConfig } : null
@@ -340,6 +344,11 @@ export class LocalServiceManager {
 
   constructor(private readonly diagnostic?: (event: LocalServiceDiagnosticEvent) => void) {
     configureMoneyBackend({ runtime: () => this.getRuntime(), seed: () => this.nativeLaunchAttestationKey })
+  }
+
+  setUnifiedHouseholdModel(enabled: boolean): void {
+    this.unifiedHouseholdModel = enabled
+    this.cloudProviderRevision += 1
   }
 
   setModelConfig(config: ModelConfig | null): void {
@@ -548,6 +557,7 @@ export class LocalServiceManager {
         dataDir,
         onboardingProfileDir: app.getPath('userData'),
         databasePath,
+        unifiedHouseholdModel: !this.rotationAuthOnly && this.unifiedHouseholdModel,
         modelConfig: this.rotationAuthOnly ? null : this.modelConfig,
         tutorExplanationConfig: this.rotationAuthOnly ? null : this.tutorExplanationConfig,
         petAudioConfig: this.rotationAuthOnly ? null : this.petAudioConfig,

@@ -152,6 +152,54 @@ class Settings:
     tts_region: str = "cn-beijing"
     tts_timeout_seconds: float = 8.0
 
+    unified_deepseek: bool = False
+
+    def __post_init__(self):
+        if not self.unified_deepseek:
+            return
+        # Electron supplies the authorized household route in HSC_MODEL_*.
+        # Legacy intent, tutor, vision and fallback credentials cannot widen it.
+        url = validate_tutor_explanation_url(self.model_base_url)
+        model = validate_tutor_explanation_model(self.model_name)
+        key = self.model_api_key
+        host = urlsplit(url).hostname if url else None
+        valid = (self.model_provider == 'deepseek' and host and not host.endswith('.aliyuncs.com')
+                 and model and isinstance(key, str) and re.fullmatch(r'[!-~]{16,512}', key)
+                 and key != self.cloud_asr_api_key)
+        vision = bool(valid and self.document_vision_enabled
+                      and self.document_vision_provider == 'openai_compatible'
+                      and self.document_vision_credential_source == 'dedicated_vision'
+                      and compatible_vision_base_url(self.document_vision_base_url) == url
+                      and self.document_vision_model == model and self.document_vision_api_key == key)
+        for name, value in {
+            'model_provider': 'deepseek', 'model_base_url': url if valid else '',
+            'model_name': model if valid else '', 'model_api_key': key if valid else None,
+            'voice_intent_model_name': model if valid else None, 'voice_intent_api_key': None,
+            'tutor_explanation_api_key': key if valid else None,
+            'tutor_explanation_base_url': url if valid else None,
+            'tutor_explanation_model': model if valid else '',
+            'fallback_model_provider': None, 'fallback_model_api_key': None,
+            'fallback_model_base_url': None, 'fallback_model_name': None,
+            'document_vision_enabled': vision, 'document_vision_provider': 'openai_compatible',
+            'document_vision_credential_source': 'dedicated_vision',
+            'document_vision_base_url': url if vision else None,
+            'document_vision_model': model if vision else '', 'document_vision_api_key': key if vision else None,
+        }.items():
+            object.__setattr__(self, name, value)
+
+    def accepts_reported_model(self, reported: object) -> bool:
+        # Some OpenAI-compatible responses omit model identity. Keep the
+        # transport's reported_model unset in that case. An explicit conflicting
+        # identity must never contribute a household answer or OCR result.
+        if not self.unified_deepseek or reported is None:
+            return True
+        if not isinstance(reported, str) or not self.model_name or len(reported) > 160:
+            return False
+        requested = self.model_name.lower().replace('.', '-')
+        snapshot = reported.lower().replace('.', '-')
+        revision = r'(?:latest|[0-9]{6}|[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})'
+        return re.fullmatch(re.escape(requested) + rf'(?:-{revision})?', snapshot) is not None
+
     @classmethod
     def from_environment(cls) -> "Settings":
         vision_provider = os.environ.get("HSC_DOCUMENT_VISION_PROVIDER", "dashscope").strip()
@@ -208,6 +256,7 @@ class Settings:
             ),
             session_token=os.environ.get("HSC_SESSION_TOKEN"),
             native_launch_attestation_key=os.environ.get('HSC_NATIVE_LAUNCH_ATTESTATION_KEY'),
+            unified_deepseek=os.environ.get("HOME_STUDY_UNIFIED_DEEPSEEK") == "1",
             model_provider=provider,
             model_api_key=os.environ.get("HSC_MODEL_API_KEY"),
             model_base_url=os.environ.get("HSC_MODEL_BASE_URL", default_base_url).rstrip("/"),

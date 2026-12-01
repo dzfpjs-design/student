@@ -75,6 +75,9 @@ if ($install.ExitCode -ne 0) {
   throw "NSIS installer exited with code $($install.ExitCode)."
 }
 
+& node (Join-Path $PSScriptRoot 'verify-household-deepseek-package.cjs') --resources (Join-Path $installDir 'resources')
+if ($LASTEXITCODE -ne 0) { throw 'HOUSEHOLD_DEEPSEEK_INSTALLED_PAIR_MISMATCH' }
+
 $appExe = Get-ChildItem $installDir -Recurse -File -Filter "*.exe" |
   Where-Object { $_.Name -notmatch "Uninstall" } |
   Sort-Object Length -Descending |
@@ -369,6 +372,9 @@ $upgradeInstall = Start-Process -FilePath $installer.FullName -ArgumentList "/S"
 if ($upgradeInstall.ExitCode -ne 0) {
   throw "NSIS covering upgrade exited with code $($upgradeInstall.ExitCode)."
 }
+& node (Join-Path $PSScriptRoot 'verify-household-deepseek-package.cjs') --resources (Join-Path $installDir 'resources')
+if ($LASTEXITCODE -ne 0) { throw 'HOUSEHOLD_DEEPSEEK_INSTALLED_PAIR_MISMATCH' }
+
 $upgradedAppExe = Get-ChildItem $installDir -Recurse -File -Filter "*.exe" |
   Where-Object { $_.Name -notmatch "Uninstall" } |
   Sort-Object Length -Descending |

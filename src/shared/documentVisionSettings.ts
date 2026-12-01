@@ -6,6 +6,8 @@ export type DocumentVisionCommand =
   | { action: 'save'; provider: 'openai_compatible'; baseUrl: string; model: string; apiKey: string; pageInkEnabled: boolean; confirmed: true }
 
 export type DocumentVisionSummary = {
+  householdManaged?: boolean
+  modelEnabled?: boolean
   provider: 'dashscope' | 'openai_compatible'
   dashscopeHost: string
   baseUrl: string

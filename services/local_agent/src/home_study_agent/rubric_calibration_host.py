@@ -45,7 +45,8 @@ def describe_execution(evaluator, child_id, turn_id):
     settings = evaluator.settings
     endpoint = ModelEndpoint(settings.model_provider, None, settings.model_base_url, settings.model_name)
     messages = [{'role': 'system', 'content': system_prompt}]
-    actual = _scorer_request_provenance(endpoint, ModelGateway.request_payload(endpoint, messages, 'learning_outcome_evaluation'))
+    actual = _scorer_request_provenance(endpoint, ModelGateway.request_payload(
+        endpoint, messages, 'learning_outcome_evaluation', unified_deepseek=getattr(settings, 'unified_deepseek', False)))
     return {'source': source, 'scorer': {'provider': settings.model_provider, 'model': settings.model_name,
         'model_revision': None, 'revision_receipt_id': None, 'profile_id': profile, 'profile_version': version,
         'prompt_hash': actual['system_prompt_sha256'], 'parameters_hash': actual['parameters_sha256'],

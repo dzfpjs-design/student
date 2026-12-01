@@ -175,3 +175,92 @@ def test_nonfinite_explicit_provider_and_standard_voice_routes_keep_original_mod
     run(config,voice,transport)
     assert [p['model'] for p in posts]==['deepseek-v4-pro','public-existing-low-latency']
     assert all(p['thinking']=={'type':'disabled'} and 'thinking_budget' not in p and p['max_tokens']==500 for p in posts)
+
+
+def test_household_policy_binds_text_receipts_and_never_dispatches_legacy_routes(tmp_path, normal_provider_owner):
+    from home_study_agent.model_gateway import ModelNotConfiguredError
+
+    config = settings(tmp_path, unified_deepseek=True, model_base_url='https://household.example.test/v1',
+                      model_name='deepseek-fixture', voice_intent_api_key='synthetic-obsolete-intent')
+    posts = []
+    def transport(req):
+        posts.append(req)
+        assert str(req.url) == config.model_base_url + '/chat/completions'
+        assert req.headers['Authorization'] == 'Bearer ' + config.model_api_key
+        assert json.loads(req.content)['model'] == config.model_name
+        return response(req)
+
+    for kind in ('mistake_learning_answer', 'mistake_learning_analyze', 'tutor_whole_explanation',
+                 'native_curriculum_intent', 'voice_agent_intent', 'voice_interaction', 'agent_plan',
+                 'paper_scoring_authority_draft', 'learning_outcome_evaluation', 'companion_dialogue'):
+        req = replace(request(), request_type=kind)
+        result = run(config, req, transport)
+        assert result.provider == 'deepseek' and result.model == config.model_name
+        assert result.fallback_used is False and result.scorer_provenance['requested_model'] == config.model_name
+        payload = json.loads(posts[-1].content)
+        assert 'enable_thinking' not in payload
+        if kind in ('mistake_learning_answer', 'mistake_learning_analyze', 'tutor_whole_explanation'):
+            assert payload['thinking'] == {'type': 'enabled'}
+        else:
+            assert payload['thinking'] == {'type': 'disabled'}
+        with pytest.raises((ModelNotConfiguredError, ModelResponseError)):
+            run(config, req, transport, entry='complete_on_provider', provider='qwen')
+        with pytest.raises((ModelNotConfiguredError, ModelResponseError)):
+            run(config, req, transport, entry='complete_on_fallback')
+    assert len(posts) == 10
+    gateway = ModelGateway(config, transport=httpx.MockTransport(transport))
+    assert gateway.independent_provider('deepseek') is None
+    asyncio.run(gateway.close())
+
+
+@pytest.mark.parametrize('fault', ['legacy_provider', 'legacy_domain', 'shared_audio_key', 'missing_key', 'wrong_model'])
+def test_household_invalid_primary_leaves_audio_available_and_blocks_text(tmp_path, normal_provider_owner, fault):
+    from home_study_agent.model_gateway import ModelNotConfiguredError
+
+    changes = {'legacy_provider': {'model_provider': 'qwen'}, 'legacy_domain': {'model_base_url': OFFICIAL},
+               'shared_audio_key': {'model_api_key': 'synthetic-audio-only'}, 'missing_key': {'model_api_key': None},
+               'wrong_model': {'model_name': 'qwen3.7-plus'}}[fault]
+    config = settings(tmp_path, unified_deepseek=True, cloud_asr_api_key='synthetic-audio-only', **changes)
+    assert config.cloud_asr_api_key == 'synthetic-audio-only'
+    for kind in ('mistake_learning_answer', 'native_curriculum_intent', 'agent_plan'):
+        req = replace(request(), request_type=kind)
+        for entry in ('complete', 'complete_on_provider', 'complete_on_fallback'):
+            with pytest.raises((ModelNotConfiguredError, ModelResponseError)):
+                run(config, req, lambda _: pytest.fail('unexpected dispatch'), entry=entry, provider='deepseek')
+
+
+def test_household_vision_requires_same_authorized_route_and_explicit_ink_enablement(tmp_path, monkeypatch):
+    for name, value in {
+        'HOME_STUDY_UNIFIED_DEEPSEEK': '1', 'HSC_DATA_DIR': str(tmp_path),
+        'HSC_MODEL_PROVIDER': 'deepseek', 'HSC_MODEL_BASE_URL': 'https://household.example.test',
+        'HSC_MODEL_NAME': 'deepseek-fixture', 'HSC_MODEL_API_KEY': 'public-fixture-credential',
+        'HSC_ASR_API_KEY': 'public-speech-fixture', 'HSC_DOCUMENT_VISION_ENABLED': '1',
+        'HSC_DOCUMENT_VISION_PROVIDER': 'openai_compatible', 'HSC_DOCUMENT_VISION_CREDENTIAL_SOURCE': 'dedicated_vision',
+        'HSC_DOCUMENT_VISION_MODEL': 'deepseek-fixture', 'HSC_DOCUMENT_VISION_BASE_URL': 'https://household.example.test/v1',
+        'HSC_DOCUMENT_VISION_API_KEY': 'public-fixture-credential',
+    }.items():
+        monkeypatch.setenv(name, value)
+    config = Settings.from_environment()
+    assert config.unified_deepseek and config.document_vision_enabled
+    assert config.document_vision_base_url == config.model_base_url == config.tutor_explanation_base_url
+    assert config.cloud_asr_api_key == 'public-speech-fixture'
+    for change in ({'document_vision_base_url': 'https://old.example.test'}, {'document_vision_model':'qwen3-vl-plus'},
+                   {'document_vision_api_key': config.cloud_asr_api_key}, {'document_vision_provider': 'dashscope'},
+                   {'document_vision_credential_source': 'asr_same_origin'}, {'document_vision_enabled': False}):
+        disabled = replace(config, **change)
+        assert not disabled.document_vision_enabled and disabled.document_vision_api_key is None
+
+
+def test_household_refuses_other_models_and_accepts_versioned_snapshots(tmp_path, normal_provider_owner):
+    config = settings(tmp_path, unified_deepseek=True, model_name='deepseek-fixture.1')
+    def transport(req):
+        return httpx.Response(200, request=req, json={'model': 'qwen3.7-plus',
+            'choices': [{'message': {'content':'{"ok":true}'}}], 'usage': {'prompt_tokens': 20, 'completion_tokens': 3}})
+    with pytest.raises(ModelResponseError, match='MODEL_REPORTED_IDENTITY_MISMATCH') as error:
+        run(config, request('answer'), transport)
+    assert error.value.response_received and error.value.completion_tokens == 3 and not error.value.fallback_eligible
+    for snapshot in ('deepseek-fixture.1', 'deepseek-fixture-1-260901', 'deepseek-fixture.1-2026-09-01',
+                     'deepseek-fixture.1-latest', None):
+        assert config.accepts_reported_model(snapshot)
+    for other in ('deepseek-fixture.12', 'deepseek-fixture.1-pro', 'qwen', {}):
+        assert not config.accepts_reported_model(other)

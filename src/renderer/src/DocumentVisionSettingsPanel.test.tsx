@@ -93,3 +93,16 @@ it('reads back after an uncertain save and can recover an unreadable configurati
   expect(screen.getByRole('button', { name: '恢复使用阿里云' })).toBeEnabled()
   expect(port).toHaveBeenCalledTimes(3)
 })
+
+it('lets a parent pause household page transmission while keeping the assigned model', async () => {
+  port.mockResolvedValueOnce({...custom, householdManaged:true, modelEnabled:true})
+  render(<DocumentVisionSettingsPanel />)
+  fireEvent.click(screen.getByRole('button',{name:'查看补读服务与授权'}))
+  fireEvent.click(await screen.findByRole('checkbox',{name:'允许发送页内墨迹补读'}))
+  expect(screen.queryByRole('combobox',{name:'补读供应商'})).toBeNull()
+  port.mockResolvedValueOnce({...custom, householdManaged:true, modelEnabled:true, pageInkEnabled:false, runtimeApplied:true})
+  fireEvent.click(screen.getByRole('button',{name:'保存补读设置'}))
+  await screen.findByText('补读设置已保存并应用。')
+  expect(port).toHaveBeenLastCalledWith({action:'save',provider:'openai_compatible',baseUrl:custom.baseUrl,model:custom.model,
+    apiKey:'',pageInkEnabled:false,confirmed:true})
+})

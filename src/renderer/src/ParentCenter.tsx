@@ -2716,6 +2716,7 @@ export function ModelSettingsPanel({ initial, onRuntimeRestart = () => window.lo
   initial: BootstrapState['model']
   onRuntimeRestart?: () => void
 }): React.JSX.Element {
+  const [managed, setManaged] = useState<DesktopModelSummary | null>(null)
   const [provider, setProvider] = useState<'qwen' | 'deepseek'>(initial.provider === 'deepseek' ? 'deepseek' : 'qwen')
   const [apiKey, setApiKey] = useState('')
   const [model, setModel] = useState(initial.model || 'qwen3.7-plus')
@@ -2741,7 +2742,10 @@ export function ModelSettingsPanel({ initial, onRuntimeRestart = () => window.lo
       const result = await window.desktop.getModelSettings()
       const allowed = ['loaded', 'not_configured', 'read_failed', 'parse_failed', 'secure_storage_unavailable', 'config_unreadable'] as const
       const reason = result.loadDiagnostic
-      if (request === loadRequest.current) setLoadDiagnostic(reason && allowed.includes(reason) ? reason : 'status_unavailable')
+      if (request === loadRequest.current) {
+        setManaged(result.householdManaged ? result : null)
+        setLoadDiagnostic(reason && allowed.includes(reason) ? reason : 'status_unavailable')
+      }
     } catch {
       if (request === loadRequest.current) setLoadDiagnostic('status_unavailable')
     }
@@ -2817,6 +2821,25 @@ export function ModelSettingsPanel({ initial, onRuntimeRestart = () => window.lo
     } finally { setBusy(false) }
   }
 
+  if (managed) {
+    const toggle = async () => {
+      setBusy(true); setMessage(null)
+      try {
+        const next = managed.configured ? await window.desktop!.clearModelSettings() :
+          await window.desktop!.saveModelSettings({ provider: managed.provider, baseUrl: managed.baseUrl,
+            model: managed.model, voiceIntentModel: managed.voiceIntentModel, apiKey: '' })
+        setManaged(next)
+        onRuntimeRestart()
+      } catch { setMessage('应用结果待核对，请重新读取配置。') }
+      finally { setBusy(false) }
+    }
+    return <section className="model-settings-panel"><h2>家庭版学习模型</h2>
+      <p>{managed.model} · {managed.baseUrl}</p>
+      <p role="status">{managed.configured ? '讲题、判题和高拍仪补读共用此服务。' : '云端学习模型已暂停。'}语音识别和播报使用独立的千问配置。</p>
+      <button className="secondary-button" disabled={busy} onClick={() => void toggle()}>{managed.configured ? '暂停云端学习模型' : '启用云端学习模型'}</button>
+      {message && <p role="alert">{message} <button disabled={busy} onClick={() => void readLoadStatus()}>重新读取</button></p>}
+    </section>
+  }
   return (
     <section className="model-settings-panel">
       <div><span>模型网关</span><h2>{configured ? '模型已配置' : '配置云端模型'}</h2><p>学习辅导重质量，实时意图与短陪伴对话重响应速度；三类能力共用加密保存的服务商密钥。</p></div>

@@ -149,6 +149,7 @@ function registration(name: string): string {
   return result
 }
 function evaluate(source: string, env: Record<string, unknown>) {
+  env = { householdRoutes: async () => null, changeHouseholdEnabled: vi.fn(), ...env }
   if (source.includes('const configureAndStart =')) {
     env = { loadDocumentVisionSelection, loadTutorExplanationConfig, isPrimaryRendererUrl,
       primaryRendererEntryUrl: pathToFileURL(join('/synthetic-main', '../renderer/index.html')).href, ...env }
@@ -229,7 +230,7 @@ it.each(['qwen','mixed'] as const)('main startup imports %s bootstrap then appli
     recoverQwenKeyRotation,importInstalledHouseholdSetup,rotateInstalledQwenKey,householdSetupDefaultsPort:port(),HouseholdProvisioningError:class extends Error{},
     modelSettings,asrSettings,qwenRealtimeSettings,voiceSettings,reportDeliverySecrets:report(),ensureDashScopeTextFallback,
     petAudioSettings:{runtimeConfig:()=>null},diagnosticRecorder:{record:diagnostics},
-    localService:{setDocumentVisionSelection:vi.fn(),setTutorExplanationConfig:vi.fn(),setModelConfig:(v:any)=>{stateApplied.model=v},setAsrConfig:(v:any)=>{stateApplied.asr=v},setVoiceConfig:(v:any)=>{stateApplied.voice=v},
+    localService:{setUnifiedHouseholdModel:vi.fn(),setDocumentVisionSelection:vi.fn(),setTutorExplanationConfig:vi.fn(),setModelConfig:(v:any)=>{stateApplied.model=v},setAsrConfig:(v:any)=>{stateApplied.asr=v},setVoiceConfig:(v:any)=>{stateApplied.voice=v},
       setPetAudioConfig:vi.fn(),setDataEncryptionKey:vi.fn(),setReportDeliverySecrets:vi.fn(),async start(){backendStarts++},reportProtectedStartupFailure:vi.fn()},
     pilotTestEmail:{start:vi.fn()},QwenRotationError,QwenRotationRecovery,qwenRotationRecoveryBinding:async()=> 'synthetic-binding',ipcMain:{handle:vi.fn()},MediaKeyRecoveryRequiredError:class extends Error{},console:{error:vi.fn(),warn:vi.fn()},createWindow:vi.fn()}
   let rotationOrder=100
@@ -251,6 +252,22 @@ it.each(['qwen','mixed'] as const)('main startup imports %s bootstrap then appli
   expect((await qwenRealtimeSettings.load())?.apiKey).toBe(second);expect(stateApplied.voice.apiKey).toBe(old)
   expect(JSON.stringify(diagnostics.mock.calls)).not.toContain(first);expect(JSON.stringify(diagnostics.mock.calls)).not.toContain(second)
   expect(await readdir(resources)).toEqual([])
+  const modelConfig = {provider:'deepseek', model:'deepseek-family-test', voiceIntentModel:'deepseek-family-test',
+    baseUrl:'https://family.example.test/v1', apiKey:'synthetic-managed-key'}
+  const tutorExplanationConfig = {model:modelConfig.model, baseUrl:modelConfig.baseUrl, apiKey:modelConfig.apiKey}
+  const documentVisionSelection = {...tutorExplanationConfig, provider:'openai_compatible', pageInkEnabled:true}
+  env.householdRoutes = async () => ({modelConfig,tutorExplanationConfig,documentVisionSelection})
+  env.ensureDashScopeTextFallback = vi.fn(() => { throw Error('Unexpected household fallback') })
+  await evaluate(startupSource(),env)
+  expect(backendStarts).toBe(3)
+  expect(stateApplied.model).toEqual(modelConfig)
+  expect(env.localService.setTutorExplanationConfig).toHaveBeenLastCalledWith(tutorExplanationConfig)
+  expect(env.localService.setDocumentVisionSelection).toHaveBeenLastCalledWith(documentVisionSelection)
+  expect(env.localService.setUnifiedHouseholdModel).toHaveBeenLastCalledWith(true)
+  expect(env.ensureDashScopeTextFallback).not.toHaveBeenCalled()
+  expect(stateApplied.asr.apiKey).toBe(second)
+  expect((await qwenRealtimeSettings.load())?.apiKey).toBe(second)
+
 })
 it('actual startup retains the new package and blocks rotation when an incomplete bootstrap receipt has different ciphertext',async()=>{
   const prior=await packageFiles()
@@ -280,7 +297,7 @@ it.each(['normal', 'data_key_failure', 'recovery_failure', 'import_failure', 'pa
     qwenRealtimeSettings: { async loadOrImport() { order.push('settings'); return null } }, reportDeliverySecrets: { async load() { order.push('settings'); return {} } },
     ensureDashScopeTextFallback: (value: unknown) => value, petAudioSettings: { runtimeConfig: () => null },
     voiceSettings: { loadEffective: async () => null }, diagnosticRecorder: { record: vi.fn() },
-    localService: { setModelConfig: vi.fn(), setDocumentVisionSelection: vi.fn(), setTutorExplanationConfig: vi.fn(), setPetAudioConfig: vi.fn(), setAsrConfig: vi.fn(), setVoiceConfig: vi.fn(), setDataEncryptionKey: vi.fn(), setReportDeliverySecrets: vi.fn(),
+    localService: { setUnifiedHouseholdModel: vi.fn(), setModelConfig: vi.fn(), setDocumentVisionSelection: vi.fn(), setTutorExplanationConfig: vi.fn(), setPetAudioConfig: vi.fn(), setAsrConfig: vi.fn(), setVoiceConfig: vi.fn(), setDataEncryptionKey: vi.fn(), setReportDeliverySecrets: vi.fn(),
       setRotationRecoveryGuard:vi.fn(),async start() { order.push('backend_start') }, async startRotationAuthOnly() { order.push('parent_auth_only') }, reportProtectedStartupFailure: vi.fn(() => { order.push('protected_error') }) },
     pilotTestEmail: { start: vi.fn() }, QwenRotationError,QwenRotationRecovery,qwenRotationRecoveryBinding:async()=> 'synthetic-binding',ipcMain:{handle:vi.fn()}, MediaKeyRecoveryRequiredError: class extends Error {}, console: { error: vi.fn(), warn: vi.fn() }, createWindow: vi.fn(),
   }
@@ -306,7 +323,7 @@ it('actual Main offers one parent-authorized continuation after an unknown model
     householdSetupDefaultsPort:port(),HouseholdProvisioningError:class extends Error{},modelSettings:settings,asrSettings:settings,
     qwenRealtimeSettings:{loadOrImport:async()=>null},voiceSettings:{loadEffective:async()=>null},reportDeliverySecrets:{load:async()=>({})},
     ensureDashScopeTextFallback:(x:any)=>x,petAudioSettings:{runtimeConfig:()=>null},diagnosticRecorder:{record:vi.fn()},
-    localService:{setModelConfig:vi.fn(),setDocumentVisionSelection:vi.fn(),setTutorExplanationConfig:vi.fn(),setPetAudioConfig:vi.fn(),setAsrConfig:vi.fn(),setVoiceConfig:vi.fn(),setDataEncryptionKey:vi.fn(),setReportDeliverySecrets:vi.fn(),
+    localService:{setUnifiedHouseholdModel:vi.fn(),setModelConfig:vi.fn(),setDocumentVisionSelection:vi.fn(),setTutorExplanationConfig:vi.fn(),setPetAudioConfig:vi.fn(),setAsrConfig:vi.fn(),setVoiceConfig:vi.fn(),setDataEncryptionKey:vi.fn(),setReportDeliverySecrets:vi.fn(),
       getRuntime:()=>({...runtime}),async startRotationAuthOnly(){runtime.status='ready';runtime.rotationAuthOnly=true},
       async stopRotationAuthOnly(){state.stopped++;runtime.status='stopped';runtime.rotationAuthOnly=false;runtime.runtimeEpoch++},
       markRotationKeyUpdatePending(value=true){state.warning=value},setRotationRecoveryGuard:vi.fn(),async start(){state.started++;runtime.status='ready'},reportProtectedStartupFailure:vi.fn()},

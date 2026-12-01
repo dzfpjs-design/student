@@ -190,6 +190,10 @@ async function readReceipt(root: string): Promise<Receipt> {
     return v as Receipt
   } catch { return fail('HOUSEHOLD_BOOTSTRAP_RECEIPT_UNREADABLE') }
 }
+export async function isHouseholdModelSuppressed(root: string): Promise<boolean> {
+  return (await readReceipt(root)).slots.model === 'suppressed'
+}
+
 async function persistReceipt(root: string, receipt: Receipt): Promise<void> {
   await mkdir(root, { recursive: true })
   const temporary = join(root, `${RECEIPT_FILE}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`)

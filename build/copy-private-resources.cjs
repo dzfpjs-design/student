@@ -6,8 +6,9 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { TextDecoder, isDeepStrictEqual } = require('node:util')
-const Module = require('node:module')
+const loadProjectModule = require('../scripts/load-project-build-module.cjs')
 const NAMES = ['household-bootstrap.bin', 'household-bootstrap.key', 'qwen-rotation.bin', 'qwen-rotation.key']
+const DEEPSEEK_NAMES = ['household-deepseek.bin', 'household-deepseek.key']
 const TUTOR_NAMES = ['tutor-explanation.bin', 'tutor-explanation.key']
 const fail = () => { throw new Error('PRIVATE_RESOURCES_INVALID') }
 const exact = (x, names) => x && typeof x === 'object' && !Array.isArray(x) && Object.keys(x).sort().join('|') === names.slice().sort().join('|')
@@ -77,15 +78,8 @@ function decrypt(bytes, key, magic, aad, tagFirst) {
 function validateWithRuntime(projectDir, value) {
   // Compile the exact installed bootstrap validator in memory, so private builds
   // reject payloads the real startup importer would reject. Never log values.
-  const entry = path.join(projectDir, 'src/main/household-provisioning.ts')
-  const requireFromProject = Module.createRequire(path.join(projectDir, 'package.json'))
-  const esbuild = requireFromProject('esbuild')
-  const built = esbuild.buildSync({ entryPoints:[entry], bundle:true, platform:'node', format:'cjs', external:['electron'], write:false, logLevel:'silent' })
-  const loaded = new Module(entry, module)
-  loaded.filename = entry
-  loaded.paths = Module._nodeModulePaths(path.dirname(entry))
-  loaded._compile(built.outputFiles[0].text, entry)
-  const normalized = loaded.exports.validateHouseholdBootstrap(value)
+  const { validateHouseholdBootstrap } = loadProjectModule(projectDir, 'src/main/household-provisioning.ts')
+  const normalized = validateHouseholdBootstrap(value)
   if (!isDeepStrictEqual(normalized, value)) fail()
 }
 const QWEN_MODELS = new Set(['qwen3.6-plus','qwen3.7-plus','qwen3.8-flash','qwen3-asr-flash','qwen3-asr-flash-realtime','qwen3-vl-flash','qwen3-vl-plus','qwen3.5-omni-plus-2026-03-15','qwen3.8-omni-flash-realtime','qwen3-tts-vc-2026-01-22'])
@@ -121,23 +115,37 @@ function validatePair(bootstrap, rotation) {
 module.exports = async function copyPrivateResources(context, destination) {
   const dir = process.env.HSC_PRIVATE_BUILD_RESOURCES_DIR
   const tutorDir = process.env.HSC_TUTOR_EXPLANATION_BUILD_RESOURCES_DIR
+  const deepseekDir = process.env.HSC_HOUSEHOLD_DEEPSEEK_BUILD_RESOURCES_DIR
   const requested = process.env.HSC_PRIVATE_BUILD
-  if (!requested && !dir && !tutorDir) return []
-  if (requested !== '1' || !dir) fail()
+  if (!requested && !dir && !tutorDir && !deepseekDir) return []
+  if (requested !== '1' || (!dir && !deepseekDir) || (tutorDir && !dir)) fail()
   const created = [], buffers = []
   try {
     if (typeof context.packager?.projectDir !== 'string') fail()
     const project = await fs.realpath(context.packager.projectDir), out = await fs.realpath(context.appOutDir)
-    const resolved = await readPrivateDirectory(dir, project, out, NAMES)
     const targetDirectory = await fs.lstat(destination), targetReal = await fs.realpath(destination)
     if (!targetDirectory.isDirectory() || targetDirectory.isSymbolicLink()
       || normalize(targetReal) !== normalize(path.join(out,'resources'))) fail()
     const values = {}
-    for (const name of NAMES) { const data = await readChecked(path.join(resolved,name),name.endsWith('.key') ? 32 : 65536); buffers.push(data); values[name] = data }
-    const bootstrap = decrypt(values['household-bootstrap.bin'],values['household-bootstrap.key'],'HSCBOOT1',true,true)
-    const rotation = decrypt(values['qwen-rotation.bin'],values['qwen-rotation.key'],'HSCROT01',false,false)
-    validateWithRuntime(context.packager.projectDir,bootstrap)
-    validatePair(bootstrap,rotation)
+    if (dir) {
+      const resolved = await readPrivateDirectory(dir, project, out, NAMES)
+      for (const name of NAMES) { const data = await readChecked(path.join(resolved,name),name.endsWith('.key') ? 32 : 65536); buffers.push(data); values[name] = data }
+      const bootstrap = decrypt(values['household-bootstrap.bin'],values['household-bootstrap.key'],'HSCBOOT1',true,true)
+      const rotation = decrypt(values['qwen-rotation.bin'],values['qwen-rotation.key'],'HSCROT01',false,false)
+      validateWithRuntime(context.packager.projectDir,bootstrap)
+      validatePair(bootstrap,rotation)
+    }
+    if (deepseekDir) {
+      const resolved = await readPrivateDirectory(deepseekDir, project, out, DEEPSEEK_NAMES)
+      for (const name of DEEPSEEK_NAMES) {
+        const data = await readChecked(path.join(resolved, name), name.endsWith('.key') ? 32 : 4096)
+        buffers.push(data)
+        values[name] = data
+      }
+      const profile = decrypt(values[DEEPSEEK_NAMES[0]], values[DEEPSEEK_NAMES[1]], 'HSCBOOT1', true, true)
+      const { validateHouseholdDeepSeekProfile } = loadProjectModule(project, 'src/shared/householdDeepSeek.ts')
+      if (!isDeepStrictEqual(validateHouseholdDeepSeekProfile(profile), profile)) fail()
+    }
     if (tutorDir) {
       const resolvedTutor = await readPrivateDirectory(tutorDir, project, out, TUTOR_NAMES)
       for (const name of TUTOR_NAMES) {

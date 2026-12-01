@@ -24,6 +24,11 @@ export function TutorExplanationSettingsPanel(): React.JSX.Element {
       : '配置未能确认。若服务刚刚重启，请重新解锁家长中心并查看已保存配置，再决定是否重试。') }
     finally { setBusy(false) }
   }
+  if (summary?.householdManaged) return <section className="tutor-explanation-settings">
+    <h3>讲题与错题分析模型</h3>
+    <p>{summary.model} · {summary.baseUrl}</p>
+    <p>{summary.configured ? '使用家庭版学习模型。' : '家庭版学习模型已暂停。'}</p>
+  </section>
   return <section className="tutor-explanation-settings" aria-labelledby="tutor-explanation-heading">
     <h3 id="tutor-explanation-heading">讲题与错题分析模型</h3>
     <p>题目和必要的学习上下文会发送到你确认的服务地址。</p>

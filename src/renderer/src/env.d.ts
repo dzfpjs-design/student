@@ -2,7 +2,7 @@
 
 type DesktopModelEndpoint = { provider: 'qwen' | 'deepseek'; apiKey: string; baseUrl: string; model: string }
 type DesktopModelConfig = DesktopModelEndpoint & { voiceIntentModel: string; fallback?: DesktopModelEndpoint }
-type DesktopModelSummary = { loadDiagnostic?: 'loaded' | 'not_configured' | 'read_failed' | 'parse_failed' | 'secure_storage_unavailable' | 'config_unreadable'; configured: boolean; provider: 'qwen' | 'deepseek'; baseUrl: string; model: string; voiceIntentModel: string; fallbackConfigured: boolean; fallbackProvider?: 'qwen' | 'deepseek'; fallbackBaseUrl?: string; fallbackModel?: string }
+type DesktopModelSummary = { householdManaged?: boolean; loadDiagnostic?: 'loaded' | 'not_configured' | 'read_failed' | 'parse_failed' | 'secure_storage_unavailable' | 'config_unreadable'; configured: boolean; provider: 'qwen' | 'deepseek'; baseUrl: string; model: string; voiceIntentModel: string; fallbackConfigured: boolean; fallbackProvider?: 'qwen' | 'deepseek'; fallbackBaseUrl?: string; fallbackModel?: string }
 type DesktopVoiceProvider = 'relay_pcm' | 'aliyun_cosyvoice' | 'qwen_audio_tts' | 'qwen_voice_clone'
 type DesktopVoiceConfig = { provider: DesktopVoiceProvider; relayUrl: string; apiKey: string; voiceId: string; model?: string; workspaceId?: string; region?: string }
 type DesktopVoiceSummary = { configured: boolean; provider: DesktopVoiceProvider | 'disabled'; relayUrl?: string; voiceId?: string; model?: string; workspaceId?: string; region?: string }

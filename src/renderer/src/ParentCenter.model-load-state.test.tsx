@@ -98,3 +98,14 @@ describe('ModelSettingsPanel desktop loading diagnostics', () => {
     expect(restart).toHaveBeenCalledTimes(1)
   })
 })
+
+it('shows the installed model even before a previously configured Qwen screen refreshes', async () => {
+  const profile = {...summary('loaded'), provider:'deepseek' as const, model:'deepseek-family',householdManaged:true}
+  const clearModelSettings = vi.fn().mockResolvedValue({...profile,configured:false})
+  desktop({getModelSettings:vi.fn().mockResolvedValue(profile),clearModelSettings})
+  render(<ModelSettingsPanel initial={initial} onRuntimeRestart={()=>{}} />)
+  fireEvent.click(await screen.findByRole('button',{name:'暂停云端学习模型'}))
+  expect(await screen.findByRole('button',{name:'启用云端学习模型'})).toBeEnabled()
+  expect(clearModelSettings).toHaveBeenCalledOnce()
+  expect(screen.queryByLabelText('API Key')).toBeNull()
+})

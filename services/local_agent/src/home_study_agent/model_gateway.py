@@ -189,13 +189,17 @@ class ModelGateway:
     def configured(self) -> bool:
         return bool(self.settings.model_api_key)
 
+    def _uses_explanation_route(self, request_type: str | None) -> bool:
+        return (_is_explanation_request(request_type)
+                or self.settings.unified_deepseek and request_type == 'mistake_learning_answer')
+
     def configured_for(self, request_type: str) -> bool:
-        if _is_explanation_request(request_type):
+        if self._uses_explanation_route(request_type):
             return self._explanation_endpoint is not None
         return self.configured
 
     def _is_explanation_endpoint(self, endpoint: ModelEndpoint, request_type: str) -> bool:
-        return (_is_explanation_request(request_type) and self._explanation_endpoint is not None
+        return (self._uses_explanation_route(request_type) and self._explanation_endpoint is not None
                 and endpoint == self._explanation_endpoint)
 
     @property
@@ -213,7 +217,7 @@ class ModelGateway:
         from .agent_request_ownership import authorize_external_dispatch
 
         authorize_external_dispatch()
-        if _is_explanation_request(request.request_type) and not self.configured_for(request.request_type):
+        if self._uses_explanation_route(request.request_type) and not self.configured_for(request.request_type):
             raise ModelResponseError(MISTAKE_REASONING_CONFIG_REQUIRED if request.request_type in MISTAKE_REASONING_TYPES
                                      else TUTOR_EXPLANATION_CONFIG_REQUIRED, fallback_eligible=False)
         if not self.configured_for(request.request_type) and request.request_type not in MISTAKE_REASONING_TYPES:
@@ -317,7 +321,7 @@ class ModelGateway:
                 item
                 for item in self._endpoints(request.request_type if request.request_type in MISTAKE_REASONING_TYPES
                                             or request.request_type == NATIVE_CURRICULUM_INTENT
-                                            or _is_explanation_request(request.request_type) else None)
+                                            or self._uses_explanation_route(request.request_type) else None)
                 if item.provider.strip().lower() == target
             ),
             None,
@@ -350,7 +354,7 @@ class ModelGateway:
         from .agent_request_ownership import authorize_external_dispatch
 
         authorize_external_dispatch()
-        if _is_explanation_request(request.request_type):
+        if self._uses_explanation_route(request.request_type):
             raise ModelResponseError('MODEL_ROUTE_UNAVAILABLE', fallback_eligible=False)
         endpoints = self._endpoints() if request.request_type in MISTAKE_REASONING_TYPES else self._endpoints(request.request_type)
         if len(endpoints) < 2 or request.request_type in MISTAKE_REASONING_TYPES and (not isinstance(endpoints[1].api_key,str) or not endpoints[1].api_key.strip() or not _qwen_hybrid_reasoning_endpoint(endpoints[1])):
@@ -390,11 +394,13 @@ class ModelGateway:
         )
 
     def _endpoints(self, request_type: str | None = None) -> list[ModelEndpoint]:
-        if _is_explanation_request(request_type):
+        if self._uses_explanation_route(request_type):
             if self._explanation_endpoint is None:
                 raise ModelResponseError(MISTAKE_REASONING_CONFIG_REQUIRED if request_type in MISTAKE_REASONING_TYPES
                                          else TUTOR_EXPLANATION_CONFIG_REQUIRED, fallback_eligible=False)
             return [self._explanation_endpoint]
+        if self.settings.unified_deepseek and not self.configured:
+            return []
         primary_model = (
             self.settings.voice_intent_model_name
             if request_type in LOW_LATENCY_REQUEST_TYPES and self.settings.voice_intent_model_name
@@ -446,7 +452,8 @@ class ModelGateway:
             # through response parsing, network retries or another endpoint.
             if pre_dispatch is not None:
                 pre_dispatch()
-            payload = self.request_payload(endpoint, messages, request_type, dedicated_explanation=dedicated_explanation)
+            payload = self.request_payload(endpoint, messages, request_type, dedicated_explanation=dedicated_explanation,
+                                           unified_deepseek=self.settings.unified_deepseek)
             scorer_provenance = _scorer_request_provenance(endpoint, payload)
             physical_guard = getattr(pre_dispatch, 'authorize_physical', None)
             if physical_guard is not None:
@@ -471,6 +478,13 @@ class ModelGateway:
                     raise ModelResponseError(f"MODEL_HTTP_{response.status_code}", fallback_eligible=True)
                 response.raise_for_status()
                 payload: dict[str, Any] = response.json()
+                if not isinstance(payload, dict):
+                    raise ValueError('invalid response envelope')
+                if not self.settings.accepts_reported_model(payload.get('model')):
+                    usage = payload['usage'] if isinstance(payload.get('usage'), dict) else {}
+                    raise ModelResponseError('MODEL_REPORTED_IDENTITY_MISMATCH', response_received=True,
+                        prompt_tokens=usage.get('prompt_tokens'), completion_tokens=usage.get('completion_tokens'),
+                        latency_ms=round((monotonic() - started) * 1000))
                 finish_reason = payload['choices'][0].get('finish_reason')
                 if (request_type in REASONING_TUTOR_REQUEST_TYPES or request_type in MISTAKE_LEARNING_OUTPUT_LIMITS or request_type in {'learning_outcome_evaluation', 'agent_plan'}) and finish_reason not in {None, 'stop'}:
                     usage = payload.get('usage') or {}
@@ -519,7 +533,7 @@ class ModelGateway:
         raise ModelResponseError("MODEL_REQUEST_FAILED", fallback_eligible=True) from last_error
 
     @staticmethod
-    def request_payload(endpoint, messages, request_type, *, dedicated_explanation=False):
+    def request_payload(endpoint, messages, request_type, *, dedicated_explanation=False, unified_deepseek=False):
         provider = endpoint.provider.strip().lower()
         host = (urlparse(endpoint.base_url).hostname or "").lower()
         thinking = {}
@@ -531,7 +545,7 @@ class ModelGateway:
             if not _qwen_hybrid_reasoning_endpoint(endpoint):
                 raise ModelResponseError(MISTAKE_REASONING_CONFIG_REQUIRED)
             thinking.update(enable_thinking=True, thinking_budget=256)
-        elif provider == 'deepseek' and host == 'api.deepseek.com':
+        elif provider == 'deepseek' and (host == 'api.deepseek.com' or unified_deepseek):
             thinking['thinking'] = {'type': 'enabled' if reasoning else 'disabled'}
             if reasoning:
                 thinking['reasoning_effort'] = 'high'

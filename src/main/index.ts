@@ -34,6 +34,7 @@ import { ReportDeliverySecretStore, type ReportDeliverySecrets } from './report-
 import { CloudAsrSettingsStore } from './asr-settings'
 import { HouseholdProvisioningError, suppressHouseholdProvisioningSlots } from './household-provisioning'
 import { createHouseholdSetupDefaultsPort, getHouseholdSetupDefaults, importInstalledHouseholdSetup } from './household-setup-defaults'
+import { loadHouseholdRoutes, saveHouseholdChannel, type HouseholdRoutes } from './household-deepseek-routing'
 import { loadTutorExplanationConfig } from './tutor-explanation-settings'
 import { handleDocumentVisionSettings, loadDocumentVisionSelection } from './document-vision-settings'
 import type { DocumentVisionCommand } from '../shared/documentVisionSettings'
@@ -940,6 +941,24 @@ if (!acquiredLock) {
     voiceEvaluation = new VoiceEvaluationCatalog(process.env.HSC_VOICE_EVAL_ROOT)
     dataEncryptionKeyStore = new DataEncryptionKeyStore()
     reportDeliverySecrets = new ReportDeliverySecretStore()
+    const householdRoutes = () => loadHouseholdRoutes(app.getPath('userData'),
+      app.isPackaged && runtimeProfile.mode === 'formal' ? process.resourcesPath : undefined)
+    const managedSummary = (route: HouseholdRoutes) => ({
+      householdManaged: true, configured: route.modelEnabled, loadDiagnostic: 'loaded' as const,
+      provider: route.model.provider, baseUrl: route.model.baseUrl, model: route.model.model,
+      voiceIntentModel: route.model.voiceIntentModel, fallbackConfigured: false,
+    })
+    const changeHouseholdEnabled = async (channel: 'model' | 'vision', enabled: boolean, authorize?: () => Promise<void>) => {
+      await saveHouseholdChannel(app.getPath('userData'), channel, enabled, authorize)
+      const route = await householdRoutes()
+      if (!route) throw Error('HOUSEHOLD_MODEL_UNAVAILABLE')
+      localService.setUnifiedHouseholdModel(true)
+      localService.setModelConfig(route.modelConfig)
+      localService.setTutorExplanationConfig(route.tutorExplanationConfig)
+      localService.setDocumentVisionSelection(route.documentVisionSelection)
+      await restartChangedCloudProviders()
+      return route
+    }
     const householdSetupDefaultsPort = createHouseholdSetupDefaultsPort(app.getPath('userData'))
     ipcMain.handle('household:get-setup-defaults', async (event) => {
       if (!primaryWindow || primaryWindow.isDestroyed() || event.sender.id !== primaryWindow.webContents.id) return null
@@ -994,11 +1013,13 @@ if (!acquiredLock) {
         assertCurrent,
         fingerprint: () => cloudProviderSettingsFingerprint(app.getPath('userData')),
         loadSnapshot: async () => {
+          const managed = await householdRoutes()
           const [modelConfig, asrConfig, realtimeConfig, tutorExplanationConfig, documentVisionSelection] = await Promise.all([
-            modelSettings.load(), asrSettings.load(), qwenRealtimeSettings.load(), loadTutorExplanationConfig(app.getPath('userData')),
-            loadDocumentVisionSelection(app.getPath('userData')),
+            managed ? managed.modelConfig : modelSettings.load(), asrSettings.load(), qwenRealtimeSettings.load(),
+            managed ? managed.tutorExplanationConfig : loadTutorExplanationConfig(app.getPath('userData')),
+            managed ? managed.documentVisionSelection : loadDocumentVisionSelection(app.getPath('userData')),
           ])
-          return { modelConfig, asrConfig, tutorExplanationConfig, documentVisionSelection, voiceConfig: await voiceSettings.loadEffective(realtimeConfig) }
+          return { ...(managed ? { unifiedHouseholdModel: true } : {}), modelConfig, asrConfig, tutorExplanationConfig, documentVisionSelection, voiceConfig: await voiceSettings.loadEffective(realtimeConfig) }
         },
         admit: () => localService.admitCloudProviderRefresh(),
         apply: (snapshot, admission) => localService.restartCloudProviderSnapshot(snapshot, admission),
@@ -1201,6 +1222,8 @@ if (!acquiredLock) {
     let rotationRecoveryHeld = false
     const requireNormalCloudRuntime = (): void => { if (rotationRecoveryHeld || localService.getRuntime().rotationAuthOnly) throw new Error('ROTATION_AUTH_ONLY') }
     ipcMain.handle('model:get-settings', async () => {
+      const managed = await householdRoutes()
+      if (managed) return managedSummary(managed)
       const { config, diagnostic: loadDiagnostic } = await modelSettings.loadWithStatus()
       return config
         ? { loadDiagnostic, configured: true, provider: config.provider, baseUrl: config.baseUrl, model: config.model, voiceIntentModel: config.voiceIntentModel, fallbackConfigured: Boolean(config.fallback), fallbackProvider: config.fallback?.provider, fallbackBaseUrl: config.fallback?.baseUrl, fallbackModel: config.fallback?.model }
@@ -1493,6 +1516,12 @@ if (!acquiredLock) {
     })
     ipcMain.handle('model:save-settings', async (_, config: ModelConfig) => cloudProviders.mutate(async () => {
       requireNormalCloudRuntime()
+      const managed = await householdRoutes()
+      if (managed) {
+        if (config.provider !== managed.model.provider || config.baseUrl !== managed.model.baseUrl || config.model !== managed.model.model ||
+          config.voiceIntentModel !== managed.model.voiceIntentModel || config.apiKey || config.voiceIntentApiKey || config.fallback) throw Error('HOUSEHOLD_MODEL_MANAGED')
+        return managedSummary(await changeHouseholdEnabled('model', true))
+      }
       const normalized = resolveModelConfigCredentials(config, await modelSettings.load())
       await modelSettings.save(normalized)
       localService.setModelConfig(normalized)
@@ -1501,6 +1530,7 @@ if (!acquiredLock) {
     }))
     ipcMain.handle('model:clear-settings', async () => cloudProviders.mutate(async () => {
       requireNormalCloudRuntime()
+      if (await householdRoutes()) return managedSummary(await changeHouseholdEnabled('model', false))
       await suppressHouseholdProvisioningSlots(app.getPath('userData'), ['model'])
       await modelSettings.clear()
       localService.setModelConfig(null)
@@ -1510,12 +1540,15 @@ if (!acquiredLock) {
     ipcMain.handle('model:test-settings', async (_, config: ModelConfig) => {
       requireNormalCloudRuntime()
       denyUnpricedMoneyEgress('model_config_test')
-      const normalized = validateModelConfig(config)
+      const managed = await householdRoutes()
+      if (managed && (!managed.modelEnabled || config.baseUrl !== managed.model.baseUrl || config.model !== managed.model.model || config.provider !== managed.model.provider)) throw Error('HOUSEHOLD_MODEL_MANAGED')
+      const normalized = managed ? managed.model : validateModelConfig(config)
       const started = Date.now()
       const response = await fetch(`${normalized.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${normalized.apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(modelConnectionPayload(normalized)),
+        redirect: 'error',
         signal: AbortSignal.timeout(15_000)
       })
       if (!response.ok) throw new Error(`连接测试失败（HTTP ${response.status}），请检查密钥、模型名和API地址。`)
@@ -1535,8 +1568,9 @@ if (!acquiredLock) {
         if (imported.status === 'partial') throw new HouseholdProvisioningError('HOUSEHOLD_BOOTSTRAP_IO_UNAVAILABLE')
         await rotateInstalledQwenKey(rotationScope)
       }
+      const managed = await householdRoutes()
       const keychainService = process.env.HSC_MODEL_KEYCHAIN_SERVICE?.trim()
-      const loadModelConfig = keychainService
+      const loadModelConfig = managed ? managed.modelConfig : keychainService
         ? modelSettings.loadOrImportDeepSeekFromMacOSKeychain(keychainService)
         : modelSettings.load()
       const asrKeychainService = process.env.HSC_ASR_KEYCHAIN_SERVICE?.trim()
@@ -1552,13 +1586,14 @@ if (!acquiredLock) {
       })
       const [config, asrConfig, realtimeConfig, deliverySecrets, tutorExplanationConfig, documentVisionSelection] = await Promise.all([
         loadModelConfig, loadAsrConfig, loadRealtimeConfig, reportDeliverySecrets.load(),
-        loadTutorExplanationConfig(app.getPath('userData'), app.isPackaged && runtimeProfile.mode === 'formal' ? process.resourcesPath : undefined),
-        loadDocumentVisionSelection(app.getPath('userData')),
+        managed ? managed.tutorExplanationConfig : loadTutorExplanationConfig(app.getPath('userData'), app.isPackaged && runtimeProfile.mode === 'formal' ? process.resourcesPath : undefined),
+        managed ? managed.documentVisionSelection : loadDocumentVisionSelection(app.getPath('userData')),
       ])
       if (!current()) throw new Error('ROTATION_RECOVERY_CHANGED')
-      const resolvedModelConfig = ensureDashScopeTextFallback(config, asrConfig)
-        if (resolvedModelConfig && resolvedModelConfig !== config) await modelSettings.save(resolvedModelConfig)
-        localService.setModelConfig(resolvedModelConfig)
+      const resolvedModelConfig = managed ? managed.modelConfig : ensureDashScopeTextFallback(config, asrConfig)
+      if (resolvedModelConfig && resolvedModelConfig !== config) await modelSettings.save(resolvedModelConfig)
+      localService.setUnifiedHouseholdModel(!!managed)
+      localService.setModelConfig(resolvedModelConfig)
       localService.setTutorExplanationConfig(tutorExplanationConfig)
       localService.setDocumentVisionSelection(documentVisionSelection)
         try { localService.setPetAudioConfig(petAudioSettings.runtimeConfig()) }
@@ -1620,7 +1655,9 @@ if (!acquiredLock) {
         catch { throw Error('DOCUMENT_VISION_PARENT_REQUIRED') }
       }
       const handle = () => handleDocumentVisionSettings({
-        directory: app.getPath('userData'), authorize, loadAsr: () => asrSettings.load(),
+        directory: app.getPath('userData'), authorize, householdRoutes,
+        setHouseholdVisionEnabled: enabled => changeHouseholdEnabled('vision', enabled, authorize),
+        loadAsr: () => asrSettings.load(),
         apply: async selection => { await localService.applyDocumentVisionSelection(selection); return localService.getRuntime().runtimeEpoch },
       }, command)
       return command?.action === 'save' ? authorize().then(() => cloudProviders.mutate(handle)) : handle()
@@ -1632,7 +1669,7 @@ if (!acquiredLock) {
       requireNormalCloudRuntime()
       const authorize = createTutorExplanationAuthorizer({ senderId: event.sender.id, current,
         runtime: () => localService.getRuntime(), externalBackend: Boolean(process.env.HSC_LOCAL_API_URL) })
-      const handler = createTutorExplanationHandler({ userData: app.getPath('userData'), authorize,
+      const handler = createTutorExplanationHandler({ userData: app.getPath('userData'), authorize, householdRoutes,
         apply: async config => { await localService.applyTutorExplanationConfig(config); return localService.getRuntime().runtimeEpoch } })
       return command?.action === 'save' ? cloudProviders.mutate(() => handler(event.sender.id, parentToken, command))
         : handler(event.sender.id, parentToken, command)

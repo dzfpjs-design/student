@@ -39,6 +39,7 @@
     "verify:package:win:static": "node scripts/verify-windows-package-inputs.mjs --static-only",
     "stage:knowledge:win": "node scripts/stage-knowledge-package.mjs",
     "check": "npm run typecheck && npm run test && npm run test:backend",
+    "pack:win:household": "node scripts/pack-windows-household.cjs",
     "prepack:win": "node scripts/check-private-resources.mjs all",
     "pack:win": "npm run build:smtp-worker:win && npm run build && npm run verify:package:win && electron-builder --win nsis"
   },

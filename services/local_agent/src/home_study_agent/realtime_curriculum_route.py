@@ -159,7 +159,9 @@ async def route_admission(service, repository, gateway, session_id, admission):
         if not scope or current_native_host(c) != host:
             return admission
         binding, snapshot, transcript = scope
-        record = {'binding': binding, 'host': host, 'decision': 'routing'}
+        # The native socket carries audio. This separate classifier sees only text.
+        provider = 'deepseek' if getattr(getattr(gateway, 'settings', None), 'unified_deepseek', False) else 'qwen'
+        record = {'binding': binding, 'host': host, 'decision': 'routing', 'intent_provider': provider}
         previous = _read(c, action_id)
         if previous:
             if (previous.get('binding') == binding and previous.get('host') == host
@@ -204,13 +206,13 @@ async def route_admission(service, repository, gateway, session_id, admission):
     try:
         assert_current()
         call_id = repository.start_model_call(session_id, binding['child_id'], NATIVE_CURRICULUM_INTENT,
-            'qwen', gateway.settings.voice_intent_model_name or gateway.settings.model_name,
-            sum(len(item['content']) for item in messages), ACTOR, manifest, 'low', 'qwen', ACTOR, None)
+            provider, gateway.settings.voice_intent_model_name or gateway.settings.model_name,
+            sum(len(item['content']) for item in messages), ACTOR, manifest, 'low', provider, ACTOR, None)
         request = ModelRequest(request_id=call_id, child_id=binding['child_id'], session_id=session_id,
             request_type=NATIVE_CURRICULUM_INTENT, risk_level='low', context_manifest=manifest,
-            provider_preference='qwen', policy_version=ACTOR, prompt_version=ACTOR, knowledge_version=None,
+            provider_preference=provider, policy_version=ACTOR, prompt_version=ACTOR, knowledge_version=None,
             output_type='dialogue', evidence_refs=(), messages=messages, pre_dispatch=assert_current)
-        result = await asyncio.wait_for(gateway.complete_on_provider('qwen', request), 4.5)
+        result = await asyncio.wait_for(gateway.complete_on_provider(provider, request), 4.5)
         value = json.loads(result.content)
         if type(value) is not dict or set(value) != {'intent'} or value['intent'] not in DECISIONS:
             raise ValueError('NATIVE_CURRICULUM_ROUTE_INVALID')
@@ -240,9 +242,13 @@ async def route_admission(service, repository, gateway, session_id, admission):
 
 def _confirmed_model_call(c, record):
     binding = record['binding']
+    # Receipts written before the route was stored came from the original Qwen classifier.
+    provider = record.get('intent_provider', 'qwen')
+    if provider not in {'qwen', 'deepseek'}:
+        return False
     return c.execute('''SELECT 1 FROM model_call WHERE call_id=? AND child_id=? AND session_id=?
-        AND purpose=? AND status='completed' AND provider='qwen' ''',
-        (record.get('model_call_id'), binding['child_id'], binding['session_id'], NATIVE_CURRICULUM_INTENT)).fetchone() is not None
+        AND purpose=? AND status='completed' AND provider=? ''',
+        (record.get('model_call_id'), binding['child_id'], binding['session_id'], NATIVE_CURRICULUM_INTENT, provider)).fetchone() is not None
 
 
 def tutor_scope(c, session_id, action_id, *, payload=None):

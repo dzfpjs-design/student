@@ -14,3 +14,17 @@
 恢复脚本仅经过合成错误测试、真实私有 GitHub 下载回读、Mac 本地 Electron 构建和局部测试；目标 Windows 完整安装、离线模型和知识库打包流程仍须逐项验收。模型授权、私有资源访问及新的密钥配置不能由公开克隆自动推断。
 
 维护者目录签名工具的 macOS arm64 可执行文件单独存放在私有 Release，可在原维护机执行 `node scripts/restore-private-resources.mjs dzfpjs-design/student-private maintainer` 恢复并核验。此工具不是运行客户端所必需；恢复脚本会校验固定 SHA-256 并设置执行权限，文件不会进入公开提交。**签名密钥不在该资源或仓库中**，仍须使用原维护机上已存在的专用 Keychain 项；新机器没有密钥时需依照维护者文档审阅并安排信任根轮换，不能声称仅恢复二进制就能签名。
+
+## 家庭专用 Windows 安装与覆盖升级
+
+在已安装项目依赖的发布机上，将包含 `version`（数字 1）、`baseUrl`、`model` 和 `apiKey` 四项的 UTF-8 JSON 从本机安全凭据提供程序通过管道传给 `node scripts/seal-household-deepseek.cjs <新建目录的绝对路径>`。工具拒绝交互终端输入，校验配置后生成 `household-deepseek.bin` 与 `household-deepseek.key`。目标目录必须尚未存在，父目录必须在 Git 工作树外、路径已解析且仅授权用户可访问。已有的一对文件可通过家庭私有传输渠道交给 Windows 发布机，目录中应恰好有这两个文件。拥有这对文件或完整安装包的人可以解密配置，安装包与构建中间文件均须按凭据保管。
+
+在 Windows x64 构建机准备常规安装所需的 20 项私有资源、已核验的知识库、Python 环境、Agent 可执行文件和完整 7-Zip。将 `HSC_PRIVATE_BUILD` 设为 `1`，将 `HSC_HOUSEHOLD_DEEPSEEK_BUILD_RESOURCES_DIR` 设为上述两文件目录的绝对路径。如需一并携带已有的语音及家庭初始化凭据，按原约定另设 `HSC_PRIVATE_BUILD_RESOURCES_DIR`。完整 7-Zip 默认取自 Windows 的 Program Files，其他位置可通过 `HSC_NSIS_7ZIP_PATH` 指定可执行文件的绝对路径。
+
+```powershell
+npm run build:agent:win
+npm run stage:knowledge:win
+npm run pack:win:household -- "$PrivateOutput"
+```
+
+`$PrivateOutput` 指向仓库外尚未创建的私有输出目录，`HSC_ATOMIC_GRAPH_SOURCE` 指向已核验的知识库。专用命令运行现有 x64 NSIS 构建，按 SHA-256 将发布输入与解包目录、最终 EXE 中嵌套的安装资源逐一比对。验证成功时输出目录顶层出现安装 EXE 和 `SHA256SUMS.txt`。在家机上使用此完整安装包进行首次安装或覆盖安装。原离线双文件更新器只替换程序及服务，不携带新的家庭配置。需要单独核验安装包时，在持有相同发布输入的机器上运行 `node scripts/verify-household-deepseek-package.cjs --installer <安装包>`。隔离 Windows 安装冒烟脚本也会在首次安装和覆盖安装之后比对已安装的两文件。

@@ -1,3 +1,4 @@
+import type { HouseholdRoutes } from './household-deepseek-routing'
 import { safeStorage } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { open, rename, unlink } from 'node:fs/promises'
@@ -61,6 +62,8 @@ function summary(selection: DocumentVisionSelection, asr: CloudAsrConfig | null)
 
 type Dependencies = {
   directory: string
+  householdRoutes?: () => Promise<HouseholdRoutes | null>
+  setHouseholdVisionEnabled?: (enabled: boolean) => Promise<HouseholdRoutes>
   authorize: () => Promise<void>
   loadAsr: () => Promise<CloudAsrConfig | null>
   apply: (selection: DocumentVisionSelection) => Promise<number | undefined>
@@ -71,6 +74,16 @@ type Dependencies = {
 export async function handleDocumentVisionSettings(deps: Dependencies, command: DocumentVisionCommand): Promise<DocumentVisionSummary> {
   await deps.authorize()
   if (!command || (command.action !== 'get' && (command.action !== 'save' || command.confirmed !== true))) throw Error('DOCUMENT_VISION_CONFIRMATION_REQUIRED')
+  const managed = await deps.householdRoutes?.()
+  if (managed) {
+    const asr = await deps.loadAsr()
+    await deps.authorize()
+    if (command.action === 'get') return { ...summary(managed.vision, asr), householdManaged: true, modelEnabled: managed.modelEnabled }
+    if (!managed.modelEnabled || command.provider !== 'openai_compatible' || command.baseUrl !== managed.vision.baseUrl || command.model !== managed.vision.model ||
+      command.apiKey !== '' || typeof command.pageInkEnabled !== 'boolean' || !deps.setHouseholdVisionEnabled) throw Error('HOUSEHOLD_MODEL_MANAGED')
+    const route = await deps.setHouseholdVisionEnabled(command.pageInkEnabled)
+    return { ...summary(route.vision, asr), householdManaged: true, modelEnabled: route.modelEnabled, runtimeApplied: true }
+  }
   const [previous, asr] = await Promise.all([loadDocumentVisionSelection(deps.directory), deps.loadAsr()])
   if (command.action === 'get') {
     await deps.authorize()

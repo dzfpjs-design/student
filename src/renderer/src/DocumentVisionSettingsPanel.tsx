@@ -114,6 +114,14 @@ function DocumentVisionEditor({ onSaving }: { onSaving: (value: boolean) => void
     }
   }
 
+  if (summary?.householdManaged && !needsRead) return <>
+    <p>高拍仪使用家庭版模型 {summary.model}。补读时，在本机处理过的页内墨迹会发送至 {host}。</p>
+    <label><input type="checkbox" checked={pageInk} disabled={busy || !summary.modelEnabled}
+      onChange={event => setPageInk(event.target.checked)} />允许发送页内墨迹补读</label>
+    {summary.modelEnabled ? <button type="button" className="secondary-button" disabled={!canSave} onClick={() => void save()}>保存补读设置</button>
+      : <p>家庭版学习模型已暂停。</p>}
+    {message && <p role="status">{message}</p>}
+  </>
   return <>
     {summary && !needsRead && <>
       <p>{summary.configurationUnreadable ? '原有补读配置无法读取，云端补读已暂停。请重新配置服务或恢复阿里云。'

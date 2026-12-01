@@ -49,6 +49,7 @@ from .local_ocr.service import OcrEngine, RapidOcrEngine, _order_corners, _persp
 
 SCHEMA_VERSION = "document_vision.v1"
 PRIVACY_GATE_VERSION = "rectified_full_page_binary_ink.v3"
+BLUE_DIGIT_GATE_VERSION = "rectified_text_rows_blue_digits.v1"
 MAX_FRAME_BYTES = 12 * 1024 * 1024
 # The selected document camera's native still mode is 4160 x 3120.  Keep the
 # safety gate aligned with the local OCR budget so an accepted native frame is
@@ -121,6 +122,7 @@ class DocumentVisionError(RuntimeError):
         self.code = code
         self.retry_after_seconds = retry_after_seconds
         self.diagnostic_stage = diagnostic_stage
+        self.gate_version: str | None = None
         self.transmission_attempted = False
         self.provider_response_received = False
 
@@ -219,6 +221,7 @@ class _SafePage:
     width: int
     height: int
     corners: list[list[float]]
+    gate_version: str = PRIVACY_GATE_VERSION
 
 
 _DIAGRAM_PREPARATION_SEAL = object()
@@ -414,9 +417,15 @@ class PageOnlySafetyGate:
             factor = (MAX_UPLOAD_PIXELS / (h * w)) ** .5
             cropped = cv2.resize(cropped, (int(w * factor), int(h * factor)), interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(cropped, cv2.COLOR_BGR2GRAY)
-        saturation = cv2.cvtColor(cropped, cv2.COLOR_BGR2HSV)[:, :, 1]
+        hsv = cv2.cvtColor(cropped, cv2.COLOR_BGR2HSV)
+        colored = hsv[:, :, 1] > 35
+        colored_ratio = colored.mean()
+        blue_candidate = colored_ratio > .002
         border = np.concatenate((gray[:6].ravel(), gray[-6:].ravel(), gray[:, :6].ravel(), gray[:, -6:].ravel()))
-        if ((border >= 200).mean() < .99 or (saturation > 35).mean() > .002
+        if blue_candidate and (colored_ratio > .012 or not np.all((hsv[:, :, 0][colored] >= 102)
+                                                                  & (hsv[:, :, 0][colored] <= 128))):
+            raise DocumentVisionError("DOCUMENT_VISION_NON_DOCUMENT_CONTENT")
+        if ((border >= 200).mean() < .99
                 or (gray >= 200).mean() < .85 or ((gray > 55) & (gray < 200)).mean() > .025):
             raise DocumentVisionError("DOCUMENT_VISION_NON_DOCUMENT_CONTENT")
         # Frontal and profile checks include rotated views. Faces on the sheet
@@ -445,6 +454,7 @@ class PageOnlySafetyGate:
         lines = self.ocr_engine.recognize(cropped, "cpu")
         _reject_private_text("\n".join(str(line.get("text", "")) for line in lines), known_child_names)
         mask = np.zeros_like(gray)
+        verified_lines = []
         for line in lines:
             polygon = np.asarray(line.get("box"), dtype=np.float32)
             if (polygon.shape != (4, 2) or not np.isfinite(polygon).all()
@@ -454,18 +464,84 @@ class PageOnlySafetyGate:
             if (x < 0 or y < 0 or x + bw > gray.shape[1] or y + bh > gray.shape[0]
                     or bh > gray.shape[0] * .12 or bw > gray.shape[1] * .95):
                 continue
-            cv2.fillConvexPoly(mask, polygon.astype(np.int32), 255)
+            polygon = polygon.astype(np.int32)
+            cv2.fillConvexPoly(mask, polygon, 255)
+            if blue_candidate and float(line['confidence']) >= .90:
+                verified_lines.append((str(line['text']).strip(), polygon))
         mask = cv2.dilate(mask, np.ones((3, 3), np.uint8))
         if ((ink > 0) & (mask > 0)).sum() / max(1, (ink > 0).sum()) < .50:
             raise DocumentVisionError("DOCUMENT_VISION_LOCAL_REGIONS_UNPROVEN")
-        # Not an original photograph: perspective-rectified binary page ink is
-        # retained so pencil/circle marks missed by OCR remain visible. Colors,
-        # desk/background pixels, photographic tones and metadata are absent.
+        # The original monochrome route retains pencil marks missed by OCR.
+        # The color exception is restricted to the verified text rows.
+        if blue_candidate:
+            ink = self._verified_blue_digit_rows(gray, colored, ink, verified_lines)
         safe = np.where(ink > 0, 0, 255).astype(np.uint8)
         ok, encoded = cv2.imencode(".png", safe)
         if not ok or encoded.nbytes > 2 * 1024 * 1024:
             raise DocumentVisionError("DOCUMENT_VISION_ENCODING_FAILED")
-        return _SafePage(encoded.tobytes(), safe.shape[1], safe.shape[0], corners.round(2).tolist())
+        return _SafePage(encoded.tobytes(), safe.shape[1], safe.shape[0], corners.round(2).tolist(),
+                         BLUE_DIGIT_GATE_VERSION if blue_candidate else PRIVACY_GATE_VERSION)
+
+    def _verified_blue_digit_rows(self, gray, colored, ink, verified_lines):
+        """Release only confirmed text rows; every chromatic pixel must belong to narrow numeric strokes."""
+        reject = "DOCUMENT_VISION_NON_DOCUMENT_CONTENT"
+        if not 1 <= len(verified_lines) <= 64:
+            raise DocumentVisionError(reject)
+        dark = (colored & (gray < 160)).astype(np.uint8)
+        if not dark.any() or np.any(colored & (cv2.dilate(dark, np.ones((5, 5), np.uint8)) == 0)):
+            raise DocumentVisionError(reject)
+        isolated = np.where(dark, 0, 255).astype(np.uint8)
+        isolated_lines = self.ocr_engine.recognize(cv2.cvtColor(isolated, cv2.COLOR_GRAY2BGR), "cpu")
+        if not 1 <= len(isolated_lines) <= 32:
+            raise DocumentVisionError(reject)
+        # Require a second reading of the colored strokes at the same location.
+        # A blue object inside an otherwise readable black text line is insufficient.
+        verified_color = np.zeros_like(gray)
+        kept_ink = np.zeros_like(gray)
+        printed_characters = 0
+        for text, polygon in verified_lines:
+            line_mask = np.zeros_like(gray)
+            cv2.fillConvexPoly(line_mask, polygon, 255)
+            color_in_row = colored & (line_mask > 0)
+            if not color_in_row.any():
+                if len(text) >= 3:
+                    printed_characters += len(text)
+                    kept_ink |= cv2.bitwise_and(ink, line_mask)
+                continue
+            if not re.fullmatch(r'[0-9]{2,4}', text):
+                raise DocumentVisionError(reject)
+            matching = [line for line in isolated_lines if str(line.get('text', '')).strip() == text
+                        and float(line.get('confidence', 0)) >= .90]
+            for line in matching:
+                fresh = np.asarray(line.get('box'), dtype=np.float32)
+                if fresh.shape != (4, 2) or not np.isfinite(fresh).all():
+                    continue
+                confirmed = np.zeros_like(gray)
+                cv2.fillConvexPoly(confirmed, fresh.astype(np.int32), 255)
+                overlap = (line_mask > 0) & (confirmed > 0)
+                union = (line_mask > 0) | (confirmed > 0)
+                if overlap.sum() >= .50 * union.sum() and np.all(confirmed[color_in_row]):
+                    break
+            else:
+                raise DocumentVisionError(reject)
+            # A numeral is a thin stroke, not a flat color patch. Separate
+            # glyphs and their narrow shapes are required even when OCR agrees.
+            row_strokes = dark & (line_mask > 0)
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(row_strokes)
+            if count - 1 != len(text):
+                raise DocumentVisionError(reject)
+            for component, (x, y, w, h, area) in enumerate(stats[1:], start=1):
+                if h < 12 or not .10 <= w / h <= 1.1 or area / (w * h) > .72:
+                    raise DocumentVisionError(reject)
+                glyph = (labels[y:y + h, x:x + w] == component).astype(np.uint8)
+                thickness = cv2.distanceTransform(np.pad(glyph, 1), cv2.DIST_L2, 5).max()
+                if thickness > h * .13:
+                    raise DocumentVisionError(reject)
+            verified_color[color_in_row] = 255
+            kept_ink[row_strokes > 0] = 255
+        if printed_characters < 12 or np.any(colored & (verified_color == 0)):
+            raise DocumentVisionError(reject)
+        return kept_ink
 
     def _prepare_proven_text_regions(self, image: np.ndarray,
                                      known_child_names: tuple[str, ...],
@@ -682,6 +758,8 @@ class DocumentVisionService:
             transmission_attempted = True
             provider_response_received = True
             result = self._parse(body, page)
+            if not self.settings.accepts_reported_model(body.get('model')):
+                raise DocumentVisionError('DOCUMENT_VISION_MODEL_UNAVAILABLE', diagnostic_stage='model_identity')
             result["privacy"].update(
                 transmission_attempted=True,
                 provider_response_received=True,
@@ -714,6 +792,7 @@ class DocumentVisionService:
             self._finish(child_id, request_id, result=result, session_id=session_id,
                          allowed=allowed, still_allowed=still_allowed, homework_capture=homework_capture)
         except DocumentVisionError as error:
+            error.gate_version = page.gate_version
             error.transmission_attempted = error.transmission_attempted or transmission_attempted
             error.provider_response_received = error.provider_response_received or provider_response_received
             self._finish(child_id, request_id, error=error,
@@ -838,7 +917,7 @@ class DocumentVisionService:
             except DocumentVisionError as error:
                 cloud.update(status="blocked", reason=error.code, retry_after_seconds=error.retry_after_seconds)
                 cloud["privacy"] = {
-                    "gate_version": PRIVACY_GATE_VERSION,
+                    "gate_version": error.gate_version or PRIVACY_GATE_VERSION,
                     "original_frame_uploaded": False,
                     "raw_image_stored": False,
                     "video_uploaded": False,
@@ -1160,7 +1239,7 @@ class DocumentVisionService:
         return {"schema_version": SCHEMA_VERSION, "status": "needs_review", "model": self.settings.document_vision_model,
                 "evidence_type": "ocr_guess", "review_required": True, "blocks": blocks,
                 "can_judge_correctness": False, "can_update_mastery": False, "total_tokens": tokens,
-                "privacy": {"gate_version": PRIVACY_GATE_VERSION, "original_frame_uploaded": False,
+                "privacy": {"gate_version": page.gate_version, "original_frame_uploaded": False,
                             "raw_image_stored": False, "video_uploaded": False, "uploaded": "page_region_binary_ink"},
                 "page": {"width": page.width, "height": page.height, "source_corners": page.corners,
                          "coordinate_space": "normalized_safe_page"},

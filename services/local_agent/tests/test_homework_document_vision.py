@@ -40,8 +40,11 @@ def setup_homework_vision(client, handler):
     return root, db, sid, service
 
 
-@pytest.mark.parametrize('compatible', [False, True], ids=['dashscope', 'dedicated'])
-def test_homework_ocr_saves_transcribed_regions_separately_and_recovers_them(tmp_path, compatible, monkeypatch):
+@pytest.mark.parametrize('route', ['dashscope', 'dedicated', 'unified'])
+def test_homework_ocr_saves_transcribed_regions_separately_and_recovers_them(tmp_path, route, monkeypatch):
+    compatible = route != 'dashscope'
+    expected_model = 'deepseek-fixture' if route == 'unified' else 'vision-test'
+    reported_model = expected_model + ('-260901' if route == 'unified' else '-snapshot')
     source = synthetic_frame()
     posts = []
     def provider(request):
@@ -54,7 +57,7 @@ def test_homework_ocr_saves_transcribed_regions_separately_and_recovers_them(tmp
             assert request.headers['Authorization'] == 'Bearer ' + COMPATIBLE_SETTINGS['document_vision_api_key']
             assert 'enable_thinking' not in payload
             assert set(payload['messages'][0]['content'][1]) == {'type', 'image_url'}
-            assert payload['model'] == 'vision-test' and payload['response_format'] == {'type': 'json_object'}
+            assert payload['model'] == expected_model and payload['response_format'] == {'type': 'json_object'}
         uri = payload['messages'][0]['content'][1]['image_url']['url']
         binary = base64.b64decode(uri.split(',', 1)[1])
         assert binary != source
@@ -66,13 +69,18 @@ def test_homework_ocr_saves_transcribed_regions_separately_and_recovers_them(tmp
              'bbox': [.1, .1, .8, .2], 'confidence': .96},
             {'kind': 'text', 'text': '20', 'source': 'handwritten', 'bbox': [.2, .23, .4, .3], 'confidence': .87},
         ]
-        return httpx.Response(200, json=response_body(model='vision-test-snapshot', choices=[{'finish_reason': 'stop', 'message': {
+        return httpx.Response(200, json=response_body(model=reported_model, choices=[{'finish_reason': 'stop', 'message': {
             'content': json.dumps({'blocks': blocks})}}]))
     with client_for(tmp_path) as client:
         root, db, sid, service = setup_homework_vision(client, provider)
         if compatible:
             monkeypatch.setattr(socket, 'getaddrinfo', public_test_dns)
-            service.settings = replace(service.settings, **COMPATIBLE_SETTINGS, cloud_asr_api_key=KEY)
+            selected = {**COMPATIBLE_SETTINGS, 'document_vision_model': expected_model, 'cloud_asr_api_key': KEY}
+            if route == 'unified':
+                selected.update(unified_deepseek=True, model_provider='deepseek',
+                                model_base_url=selected['document_vision_base_url'], model_name=expected_model,
+                                model_api_key=selected['document_vision_api_key'])
+            service.settings = replace(service.settings, **selected)
         with pytest.raises(DocumentVisionError, match='DOCUMENT_VISION_STUDY_NOT_ACTIVE'):
             service.analyze_page(source, child_id='child-primary-4', session_id=sid, request_id='unscoped-cloud',
                                  local_ocr_insufficient=True)
@@ -89,8 +97,8 @@ def test_homework_ocr_saves_transcribed_regions_separately_and_recovers_them(tmp
         assert cloud['needs_confirmation']
         assert cloud['provenance']['source'] == ('openai_compatible_vision' if compatible else 'qwen_vl')
         if compatible:
-            assert cloud['provenance']['model'] == 'vision-test'
-            assert cloud['provenance']['provider_model'] == 'vision-test-snapshot'
+            assert cloud['provenance']['model'] == expected_model
+            assert cloud['provenance']['provider_model'] == reported_model
             assert cloud['provenance']['provider_origin'] == 'https://vision.example.com:8443'
         assert cloud['can_judge_correctness'] is cloud['can_update_mastery'] is False
         assert artifact['extracted_text'] == '1. Calculate the perimeter.'

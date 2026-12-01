@@ -12,6 +12,8 @@ from threading import Event
 
 from fastapi.testclient import TestClient
 import httpx
+import pytest
+from dataclasses import replace
 
 from home_study_agent.app import create_app
 from home_study_agent.config import Settings
@@ -113,7 +115,8 @@ def select_public_reference(db):
     return excerpt
 
 
-def test_saved_edition_and_deeper_request_use_the_same_durable_tutor_scope(tmp_path, monkeypatch):
+@pytest.mark.parametrize('unified', (False, True))
+def test_saved_edition_and_deeper_request_use_the_same_durable_tutor_scope(tmp_path, monkeypatch, unified):
     attempts = []
 
     def deny_network(*args, **kwargs):
@@ -129,6 +132,9 @@ def test_saved_edition_and_deeper_request_use_the_same_durable_tutor_scope(tmp_p
                         model_api_key='PUBLIC_SYNTHETIC', model_base_url='https://synthetic.invalid',
                         tutor_explanation_api_key='PUBLIC_SYNTHETIC_TUTOR',
                         tutor_explanation_base_url='https://tutor.example.test:7791/v1')
+    if unified:
+        settings = replace(settings, unified_deepseek=True, model_provider='deepseek', model_name='deepseek-fixture',
+                           model_api_key='public-household-fixture', model_base_url='https://household.example.test/v1')
     requests = []
     quality_requests = []
     intents = []
@@ -140,8 +146,11 @@ def test_saved_edition_and_deeper_request_use_the_same_durable_tutor_scope(tmp_p
 
     async def model(request):
         body = json.loads(request.content)
-        if request.url.host == 'synthetic.invalid':
-            assert body['model'] == 'qwen3.8-flash' and body['max_tokens'] == 80
+        if unified:
+            assert request.url.host == 'household.example.test' and body['model'] == 'deepseek-fixture'
+            assert request.headers['Authorization'] == 'Bearer public-household-fixture'
+        if body['max_tokens'] == 80:
+            assert unified or request.url.host == 'synthetic.invalid' and body['model'] == 'qwen3.8-flash'
             assert body['response_format'] == {'type': 'json_object'}
             source = json.loads(body['messages'][-1]['content'])
             assert {'course', 'utterance'} <= set(source) <= {'course', 'utterance', 'previous_teaching'}
@@ -150,7 +159,7 @@ def test_saved_edition_and_deeper_request_use_the_same_durable_tutor_scope(tmp_p
             if source['utterance'] == uncertain_words:
                 value = {'intent': 'continue_tutor', 'unexpected': True}
         else:
-            assert request.url.host == 'tutor.example.test' and body['model'] == 'deepseek-v4.1-flash'
+            assert unified or request.url.host == 'tutor.example.test' and body['model'] == 'deepseek-v4.1-flash'
             if '你是教学呈现核查员' in body['messages'][0]['content']:
                 quality_requests.append(body['messages'])
                 value = {'applicability': 'uncertain'}
@@ -284,6 +293,9 @@ def test_saved_edition_and_deeper_request_use_the_same_durable_tutor_scope(tmp_p
             audit = json.loads(c.execute('SELECT summary_json FROM audit_event WHERE audit_id=?', (ticket['action_id'],)).fetchone()[0])
             assert audit['decision'] == 'continue_tutor' and audit['binding']['voice_input_id'] == routed['voice_input_id']
             assert audit['binding']['objective_id'] == original['objective_id']
+            expected_provider = 'deepseek' if unified else 'qwen'
+            assert audit['intent_provider'] == expected_provider
+            assert c.execute('SELECT provider FROM model_call WHERE call_id=?', (audit['model_call_id'],)).fetchone()[0] == expected_provider
             assert c.execute('SELECT count(*) FROM agent_turn WHERE client_action_id=?', (ticket['action_id'],)).fetchone()[0] == 0
         _, earlier_onset = native_voice(client, root, 'late-answer', '我先想一想。',
                                        captured_ms=route_time+1, with_receipt=True)

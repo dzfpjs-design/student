@@ -7,6 +7,7 @@ const { createReadStream } = require('node:fs')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const copyPrivateResources = require('./copy-private-resources.cjs')
+const { verifyResources } = require('../scripts/verify-household-deepseek-package.cjs')
 
 async function hashArtifact(file) {
   const before = await fs.lstat(file)
@@ -28,6 +29,7 @@ module.exports = async function writeReleaseInfo(context) {
   const resources = path.join(context.appOutDir, 'resources')
   const privateFiles = await copyPrivateResources(context, resources)
   try {
+  verifyResources(resources)
   const [agent, frontend] = await Promise.all([
     hashArtifact(path.join(resources, 'local-agent', 'home-study-local-agent.exe')),
     hashArtifact(path.join(resources, 'app.asar')),
