@@ -1474,6 +1474,7 @@ export type DocumentOcrPreview = {
   inspection_turn_id?: string
   inspection_response_text?: string
   phase?: DocumentOcrPreviewPhase | null
+  cloud_vision_fallback?: unknown
   page_draft?: DocumentPreviewPageDraft | null
 }
 

@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from .faint_ink import contrast_view
+from .arithmetic_focus import character_focus
 
 
 _OPERATORS = '+-−×÷*/'
@@ -316,6 +317,10 @@ def reread_open_group(image, rows, read_line):
         row['notation_reread'] = dict(text=alternative+raw[equals:], basis='two_same_frame_group_crops',
                                       original_symbol=raw[equals-1], alternate_symbol=')', index=equals-1,
                                       review_required=True)
+        focus = character_focus(located, full, equals-1, equals, 'closing_parenthesis')
+        if focus:
+            row['arithmetic_focus'] = focus
+
 
 def reread_compound_operator(image, rows, read_line):
     """Keep disagreements about a division glyph without changing the observed equation or its owner."""
@@ -359,3 +364,7 @@ def reread_compound_operator(image, rows, read_line):
         if len(values) == 2:
             row['operator_reread'] = dict(index=raw.index('÷'), original_symbol='÷',
                 alternate_symbols=sorted(set(values)), basis='same_frame_operator_crops',review_required=True)
+            index = raw.index('÷')
+            focus = character_focus(located, line, index, index+1, 'operator')
+            if focus:
+                row['arithmetic_focus'] = focus

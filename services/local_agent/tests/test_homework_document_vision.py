@@ -56,6 +56,7 @@ def test_homework_ocr_saves_transcribed_regions_separately_and_recovers_them(tmp
             assert request.headers['Host'] == 'vision.example.com:8443'
             assert request.headers['Authorization'] == 'Bearer ' + COMPATIBLE_SETTINGS['document_vision_api_key']
             assert 'enable_thinking' not in payload
+            assert payload.get('thinking') == ({'type':'disabled'} if route=='unified' else None)
             assert set(payload['messages'][0]['content'][1]) == {'type', 'image_url'}
             assert payload['model'] == expected_model and payload['response_format'] == {'type': 'json_object'}
         uri = payload['messages'][0]['content'][1]['image_url']['url']

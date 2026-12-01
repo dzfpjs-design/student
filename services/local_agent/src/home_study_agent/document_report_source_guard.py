@@ -39,7 +39,8 @@ def persist_monitor_details(database, session_id, artifact_id, changes, *, basel
             merged = dict(current)
             publication = None
             for key, proposed in changes.items():
-                if (key == 'cloud_vision_fallback' and changes.get('monitor_capture_phase') == 'homework_capture'
+                if (key == 'cloud_vision_fallback' and (changes.get('monitor_capture_phase') == 'homework_capture'
+                        or proposed.get('region_review'))
                         and proposed.get('status') in {'succeeded', 'needs_review'}):
                     preference = c.execute(
                         'SELECT cloud_model_text_allowed FROM privacy_preference WHERE singleton_id=1').fetchone()

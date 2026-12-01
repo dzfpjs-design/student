@@ -206,6 +206,15 @@ class DocumentOcrPreviewService:
                     attach_text_continuity(connection, scope, row['page_token'], row['preview_id'], frame,
                                            draft, row['created_at'], before_rowid=row['capture_order'])
             result['page_draft'] = draft
+        # A lost provider reply or a client restart must still show the result for this exact frame.
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_vision_request'").fetchone():
+            base = 'preview:' + row['preview_id']
+            saved = connection.execute('''SELECT result_json FROM document_vision_request
+                WHERE child_id=? AND request_id IN (?,?,?) AND status='succeeded'
+                AND (CASE WHEN json_valid(result_json) THEN json_extract(result_json,'$.region_review.source_frame_sha256') END)=? ORDER BY created_at DESC LIMIT 1''',
+                (row['child_id'], base, base+':retry1', base+':retry2', row['frame_sha256'])).fetchone()
+            if saved:
+                result['cloud_vision_fallback'] = json.loads(saved[0])
         return result
 
     def latest(self, session_id):

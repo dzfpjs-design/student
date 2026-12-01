@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import base64
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
@@ -44,6 +44,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from .config import Settings, compatible_vision_base_url, dashscope_vision_base_url
 from .cloud_privacy import sanitize_cloud_text, sensitive_categories
 from .database import Database
+from . import document_vision_regions as regions
 from .local_ocr.service import OcrEngine, RapidOcrEngine, _order_corners, _perspective_crop, _prepare_page, _rotate_page
 
 
@@ -126,6 +127,12 @@ class DocumentVisionError(RuntimeError):
         self.transmission_attempted = False
         self.provider_response_received = False
 
+    @property
+    def uploaded_derivative(self):
+        if not self.provider_response_received:
+            return None
+        return 'selected_line_binary_ink' if self.gate_version==regions.GATE else 'page_region_binary_ink'
+
 
 @dataclass(frozen=True)
 class _VisionEndpoint:
@@ -192,6 +199,44 @@ def needs_document_vision(artifact: dict) -> bool:
                    or any(row.get('reading_conflict') is True for row in block.get('written_response_candidates', []))
                    for block in pipeline.get('question_blocks', []))
             or bool(re.search(r'如图|下图|图中|看图', text)))
+
+
+@dataclass(frozen=True)
+class PreviewVisionScope:
+    preview_id: str
+    generation: int
+    lease_id: str
+    phase: str
+    frame_sha256: str
+    session_id: str
+    child_id: str
+    job_id: str
+    result_sha256: str
+
+    def require_current(self, db):
+        from .document_ocr_preview import DocumentOcrPreviewService
+        try:
+            scope = DocumentOcrPreviewService.active_capture_scope(db, self.session_id, self.generation,self.phase)
+        except ValueError:
+            raise DocumentVisionError('DOCUMENT_VISION_RECAPTURE_REQUIRED') from None
+        if scope != (self.child_id,self.lease_id,self.phase):
+            raise DocumentVisionError('DOCUMENT_VISION_RECAPTURE_REQUIRED')
+        current = _preview_job(db,self.child_id,self.preview_id)
+        if current is None or _preview_scope(current) != self:
+            raise DocumentVisionError('DOCUMENT_VISION_RECAPTURE_REQUIRED')
+
+
+def _preview_job(db, child_id, preview_id):
+    return db.execute("""SELECT p.*,j.job_id,j.result_json FROM document_ocr_preview p JOIN ocr_job j
+        ON j.request_id='document-preview:'||p.client_action_id AND j.child_id=p.child_id
+        AND j.session_id=p.session_id AND j.monitor_generation=p.monitor_generation AND j.image_hash=p.frame_sha256
+        WHERE p.child_id=? AND p.preview_id=? AND j.status='completed' AND j.result_json IS NOT NULL""",
+        (child_id,preview_id)).fetchone()
+
+
+def _preview_scope(row):
+    return PreviewVisionScope(row['preview_id'],row['monitor_generation'],row['lease_id'],row['phase'],
+        row['frame_sha256'],row['session_id'],row['child_id'],row['job_id'],sha256(row['result_json'].encode()).hexdigest())
 
 
 class _ProviderBlock(BaseModel):
@@ -638,10 +683,13 @@ class PageOnlySafetyGate:
         return _SafePage(encoded.tobytes(), safe.shape[1], safe.shape[0], corners)
 
 
+_PRIVATE_DOCUMENT_LABEL = re.compile(
+    r"姓名|学校|班级|住址|身份证|学号|联系电话|家长|签名|"
+    r"\b(?:name|school|address|phone|email|student\s*id|date\s*of\s*birth)\s*:", re.I)
+
+
 def _reject_private_text(text: str, known_child_names: tuple[str, ...]) -> None:
-    if (sanitize_cloud_text(text, known_child_names).redaction_count or sensitive_categories(text)
-            or re.search(r"姓名|学校|班级|住址|身份证|学号|联系电话|家长|签名|"
-                         r"\b(?:name|school|address|phone|email|student\s*id|date\s*of\s*birth)\s*:", text, re.I)):
+    if sanitize_cloud_text(text, known_child_names).redaction_count or sensitive_categories(text) or _PRIVATE_DOCUMENT_LABEL.search(text):
         # Text replacement alone would leave private glyphs in the image.
         raise DocumentVisionError("DOCUMENT_VISION_PII_DETECTED")
 
@@ -667,6 +715,9 @@ class DocumentVisionService:
         self.database = database
         self._transport = transport
         self._gate = PageOnlySafetyGate(ocr_engine)
+        self._preview_sheets = regions.RecentRegionSheets()
+        from .document_visual_registration import register_cache
+        register_cache(database, self._preview_sheets)
         with database.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS document_vision_request (
@@ -723,7 +774,8 @@ class DocumentVisionService:
                      local_ocr_insufficient: bool, session_id: str | None = None,
                      allowed: bool | None = None, still_allowed: Callable[[], bool] | None = None,
                      orientation_degrees: int = 0, mirror_horizontal: bool = False,
-                     homework_capture: HomeworkVisionCapture | None = None) -> dict:
+                     homework_capture: HomeworkVisionCapture | PreviewVisionScope | None = None,
+                     review_result: dict | None = None, prepared_sheet: regions.RegionSheet | None = None) -> dict:
         self._check_still_allowed(still_allowed)
         if local_ocr_insufficient is not True:
             raise DocumentVisionError("DOCUMENT_VISION_NOT_NEEDED")
@@ -736,11 +788,17 @@ class DocumentVisionService:
                 raise DocumentVisionError("DOCUMENT_VISION_CHILD_NOT_FOUND")
             names = tuple(row[0] for row in db.execute("SELECT nickname FROM child_profile").fetchall())
         session_id = self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
-        page = self._gate.prepare(frame_bytes, names, orientation_degrees, mirror_horizontal)
+        page = prepared_sheet
+        if page is None and review_result is not None:
+            page = self._prepare_regions(frame_bytes,review_result,names)
+        if page is None:
+            page = self._gate.prepare(frame_bytes, names, orientation_degrees, mirror_horizontal)
         self._check_still_allowed(still_allowed)
         self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
         self._check_still_allowed(still_allowed)
-        replay = self._reserve(child_id, request_id, sha256(page.png).hexdigest())
+        binding = (page.png + page.frame_sha256.encode() + page.source_ocr_sha256.encode() + json.dumps(page.rows,sort_keys=True).encode()
+                   if isinstance(page,regions.RegionSheet) else page.png)
+        replay = self._reserve(child_id, request_id, sha256(binding).hexdigest())
         if replay is not None:
             self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
             self._check_still_allowed(still_allowed)
@@ -757,7 +815,10 @@ class DocumentVisionService:
             body = self._request(page, before_send=require_current_permission)
             transmission_attempted = True
             provider_response_received = True
-            result = self._parse(body, page)
+            result = regions.parse(body,page,names) if isinstance(page,regions.RegionSheet) else self._parse(body,page)
+            if isinstance(homework_capture,PreviewVisionScope) and isinstance(page,regions.RegionSheet):
+                result['region_review']['manifest_sha256'] = self._preview_manifest(homework_capture,page)['manifest_sha256']
+            result['model'] = self.settings.document_vision_model
             if not self.settings.accepts_reported_model(body.get('model')):
                 raise DocumentVisionError('DOCUMENT_VISION_MODEL_UNAVAILABLE', diagnostic_stage='model_identity')
             result["privacy"].update(
@@ -768,7 +829,7 @@ class DocumentVisionService:
                 request_id=request_id,
                 latency_ms=round((time.monotonic() - started) * 1000),
                 text="\n".join(block["text"] for block in result["blocks"]),
-                confidence=min(block["confidence"] for block in result["blocks"]),
+                confidence=min((block["confidence"] for block in result["blocks"]), default=0.),
                 needs_confirmation=True,
                 reason=None,
                 provenance={
@@ -823,6 +884,11 @@ class DocumentVisionService:
         preference = connection.execute("SELECT cloud_model_text_allowed FROM privacy_preference WHERE singleton_id=1").fetchone()
         if allowed is False or not preference or preference[0] != 1:
             raise DocumentVisionError("DOCUMENT_VISION_CLOUD_NOT_ALLOWED")
+        if isinstance(homework_capture, PreviewVisionScope):
+            if (session_id,child_id) != (homework_capture.session_id,homework_capture.child_id):
+                raise DocumentVisionError('DOCUMENT_VISION_RECAPTURE_REQUIRED')
+            homework_capture.require_current(connection)
+            return session_id
         if homework_capture is not None:
             try:
                 current = HomeworkVisionCapture.current(connection, session_id, homework_capture.generation, child_id)
@@ -899,13 +965,20 @@ class DocumentVisionService:
                 return bool(row and self._artifact_source(row) == source
                             and self._monitor_epoch(db, session_id) == epoch)
 
+        review_result = self.artifact_review_source({**local,'details':details})
+        insufficient = insufficient or regions.has_focal_dispute(review_result) or bool(regions.select_rows(review_result))
         if insufficient:
             try:
                 self._require_permission(local["child_id"], session_id, allowed)
-                _reject_private_text(local["extracted_text"], names)
+                # The narrowed arithmetic path localizes every privacy signal to
+                # authoritative OCR lines. A divergent legacy transcript and the
+                # ordinary whole-page route keep their existing full-text check.
+                if (not regions.select_rows(review_result) or local['extracted_text'] !=
+                        '\n'.join(line['text'] for line in review_result.get('lines',[]))):
+                    _reject_private_text(local["extracted_text"], names)
                 result = self.analyze_page(image_bytes, child_id=local["child_id"], request_id=f"artifact:{artifact_id}",
                                            local_ocr_insufficient=True, session_id=session_id, allowed=allowed,
-                                           still_allowed=still_current,
+                                           still_allowed=still_current, review_result=review_result,
                                            orientation_degrees=_artifact_orientation(details),
                                            mirror_horizontal=_artifact_mirror(details))
                 # Never publish late evidence to a stopped/switched child's context.
@@ -923,7 +996,7 @@ class DocumentVisionService:
                     "video_uploaded": False,
                     "transmission_attempted": error.transmission_attempted,
                     "provider_response_received": error.provider_response_received,
-                    "uploaded": "page_region_binary_ink" if error.provider_response_received else None,
+                    "uploaded": error.uploaded_derivative,
                 }
                 if error.diagnostic_stage:
                     cloud["protocol_stage"] = error.diagnostic_stage
@@ -938,7 +1011,7 @@ class DocumentVisionService:
                     raise DocumentVisionError("DOCUMENT_VISION_ARTIFACT_NOT_FOUND")
                 if self._artifact_source(row) != source or self._monitor_epoch(db, session_id) != epoch:
                     raise DocumentVisionError("DOCUMENT_VISION_SOURCE_CHANGED")
-                if cloud["blocks"]:
+                if cloud["blocks"] or cloud.get("region_review"):
                     self._require_permission(local["child_id"], session_id, allowed, connection=db)
                 # Preserve concurrent local metadata. If the old cloud page is
                 # already reportable, relinquish the SQLite writer before
@@ -962,6 +1035,126 @@ class DocumentVisionService:
             return result
         with self.database.external_effect_guard(timeout=2):
             return publish(guarded=True)
+
+    def _prepare_regions(self,frame_bytes,result,names):
+        try:
+            with self._gate._lock:
+                return regions.prepare(frame_bytes,result,names,self._gate.ocr_engine)
+        except DocumentVisionError:
+            raise
+        except Exception:
+            raise DocumentVisionError('DOCUMENT_VISION_PRIVACY_CHECK_UNAVAILABLE') from None
+
+    def artifact_review_source(self, artifact):
+        details = artifact.get('details') or {}
+        pipeline = details.get('local_pipeline') or {}
+        fallback = {**pipeline,'lines':details.get('lines') or []}
+        with self.database.connect() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='ocr_job'").fetchone():
+                return fallback
+            row = db.execute("""SELECT j.result_json FROM ocr_job j JOIN capture_artifact a
+                ON a.artifact_id=j.artifact_id AND a.child_id=j.child_id AND a.session_id=j.session_id
+                WHERE a.artifact_id=? AND a.child_id=? AND a.session_id=? AND j.status='completed'
+                AND j.image_hash=? AND j.result_json IS NOT NULL""",
+                (artifact['artifact_id'],artifact['child_id'],artifact['session_id'],pipeline.get('image_sha256'))).fetchone()
+        return json.loads(row[0]) if row else fallback
+
+    def stage_preview(self, session_id, preview, frame_bytes, generation, lease_id, *, inspect=False):
+        """Ambient captures may prepare a few strips locally. Only a verified inspection or parent dispatch sends them."""
+        if not self.configured:
+            return None
+        with self.database.connect() as db:
+            child = db.execute('SELECT child_id FROM daily_session WHERE session_id=?',(session_id,)).fetchone()
+            row = _preview_job(db,child[0],preview['preview_id']) if child else None
+            if not row:
+                return None
+            scope = _preview_scope(row)
+            if ((session_id,generation,lease_id) != (scope.session_id,scope.generation,scope.lease_id)
+                    or sha256(frame_bytes).hexdigest() != scope.frame_sha256
+                    or inspect and (not row['inspection_turn_id'] or row['inspection_turn_id'] != preview.get('inspection_turn_id'))):
+                raise DocumentVisionError('DOCUMENT_VISION_RECAPTURE_REQUIRED')
+            result = json.loads(row['result_json'])
+            if not regions.has_focal_dispute(result) and not regions.select_rows(result):
+                return None
+            self._require_permission(scope.child_id, session_id, True, homework_capture=scope,connection=db)
+            names = tuple(item[0] for item in db.execute('SELECT nickname FROM child_profile'))
+        sheet = self._preview_sheets.access(scope.child_id,scope.preview_id)
+        if sheet is None or sheet.source_ocr_sha256 != scope.result_sha256:
+            sheet = self._prepare_regions(frame_bytes,result,names)
+            sheet = replace(sheet,source_ocr_sha256=scope.result_sha256)
+        self._require_permission(scope.child_id,session_id,True,homework_capture=scope)
+        self._preview_sheets.access(scope.child_id,scope.preview_id,sheet)
+        if inspect:
+            def pending():
+                from .document_ocr_preview import DocumentOcrPreviewService
+                with self.database.connect() as db:
+                    DocumentOcrPreviewService._pending_inspection(db,preview['inspection_turn_id'],session_id,scope.child_id,scope.phase)
+                return True
+            return self.review_preview(scope.child_id,scope.preview_id,still_allowed=pending)
+        return None
+
+    @staticmethod
+    def _preview_manifest(scope, sheet):
+        rows = [{'role':r['role'], 'local_text': r['local_text'], 'focus_component':r.get('focus_component'),
+                 'line_index':r['line_index']} for r in sheet.rows]
+        manifest = dict(preview_id=scope.preview_id, source_frame_sha256=scope.frame_sha256,
+                        source_ocr_sha256=scope.result_sha256, skipped_regions=sheet.skipped_regions,rows=rows)
+        # Bind the displayed descriptions to the exact gated pixels, their order,
+        # the actual source and the parent-selected preview. No pixels leave in this GET.
+        binding = [scope.child_id,scope.session_id,scope.generation,scope.lease_id,manifest,
+                   sheet.rows,sheet.gate_version,sha256(sheet.png).hexdigest()]
+        return {**manifest,'status':'ready','manifest_sha256':sha256(json.dumps(
+            binding,sort_keys=True,separators=(',',':')).encode()).hexdigest()}
+
+    def review_preview(self, child_id, preview_id, *, still_allowed=None, retry=False, manifest_only=False, expected_manifest=None):
+        with self.database.connect() as db:
+            source = _preview_job(db,child_id,preview_id)
+            if not source:
+                raise DocumentVisionError('DOCUMENT_VISION_RECAPTURE_REQUIRED')
+            scope = _preview_scope(source)
+            base = 'preview:' + preview_id
+            request_id = base
+            for i in range(3):
+                request_id = base if i==0 else f'{base}:retry{i}'
+                previous = db.execute("""SELECT status,error_code,retry_at,result_json FROM document_vision_request
+                    WHERE child_id=? AND request_id=?""",(child_id,request_id)).fetchone()
+                if previous is None:
+                    break
+                if previous['status']=='succeeded':
+                    result = json.loads(previous['result_json'])
+                    review = result.get('region_review') or {}
+                    if (review.get('source_frame_sha256') != scope.frame_sha256
+                            or review.get('source_ocr_sha256') != scope.result_sha256):
+                        raise DocumentVisionError('DOCUMENT_VISION_RECAPTURE_REQUIRED')
+                    self._check_still_allowed(still_allowed)
+                    if manifest_only:
+                        return {'status':'reviewed','preview_id':preview_id,'result':result}
+                    if expected_manifest and review.get('manifest_sha256') != expected_manifest:
+                        raise DocumentVisionError('DOCUMENT_VISION_SCOPE_CHANGED')
+                    return result
+                if previous['status']=='reserved':
+                    raise DocumentVisionError('DOCUMENT_VISION_OUTCOME_UNKNOWN')
+                if not retry or i==2:
+                    raise DocumentVisionError(previous['error_code'] or 'DOCUMENT_VISION_REQUEST_FAILED')
+                if previous['retry_at'] and datetime.fromisoformat(previous['retry_at'])>datetime.now(timezone.utc):
+                    raise DocumentVisionError('DOCUMENT_VISION_COOLDOWN')
+            self._require_permission(child_id,scope.session_id,True,homework_capture=scope,connection=db)
+        sheet = self._preview_sheets.access(child_id,preview_id)
+        if not self.configured:
+            raise DocumentVisionError('DOCUMENT_VISION_NOT_CONFIGURED')
+        if not sheet or sheet.frame_sha256!=scope.frame_sha256 or sheet.source_ocr_sha256 != scope.result_sha256:
+            raise DocumentVisionError('DOCUMENT_VISION_RECAPTURE_REQUIRED')
+        manifest = self._preview_manifest(scope,sheet)
+        self._check_still_allowed(still_allowed)
+        if manifest_only:
+            return manifest
+        if retry and (not expected_manifest or expected_manifest != manifest['manifest_sha256']):
+            raise DocumentVisionError('DOCUMENT_VISION_SCOPE_CHANGED')
+        def still_current():
+            self._check_still_allowed(still_allowed)
+            return self._preview_sheets.access(child_id,preview_id) is sheet
+        return self.analyze_page(b'',child_id=child_id,session_id=scope.session_id,request_id=request_id,
+                    local_ocr_insufficient=True,homework_capture=scope,prepared_sheet=sheet,still_allowed=still_current)
 
     def request_status(self, *, child_id: str, request_id: str) -> dict | None:
         """Read persisted, derived evidence; a reserved request is never auto-replayed."""
@@ -1039,17 +1232,27 @@ class DocumentVisionService:
         if endpoint is None:
             raise DocumentVisionError("DOCUMENT_VISION_NOT_CONFIGURED")
         image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(page.png).decode("ascii")}}
+        prompt = (regions.PROMPT if isinstance(page,regions.RegionSheet) else
+                  PROMPT + "\nJSON Schema:\n" + json.dumps(_ProviderPage.model_json_schema(), separators=(",", ":")))
         payload = {
             "model": self.settings.document_vision_model, "stream": False,
             "max_tokens": self.settings.document_vision_max_output_tokens,
             "response_format": {"type": "json_object"},
             "messages": [{"role": "user", "content": [
-                {"type": "text", "text": PROMPT + "\nJSON Schema:\n" + json.dumps(_ProviderPage.model_json_schema(), separators=(",", ":"))},
+                {"type": "text", "text": prompt},
                 image,
             ]}],
         }
+        if self.settings.unified_deepseek and self.settings.document_vision_provider == 'openai_compatible':
+            # Transcribe visible marks only. Thinking tokens consume the same
+            # output budget and can leave no visible transcription at all.
+            payload['thinking'] = {'type':'disabled'}
         from .money_egress import deny_unpriced
-        deny_unpriced('document_vision.physical_post')
+        from .money_r4.money_budget import BudgetHold
+        try:
+            deny_unpriced('document_vision.physical_post')
+        except BudgetHold as error:
+            raise DocumentVisionError(error.code) from None
         url = httpx.URL(f"{endpoint.base_url}/chat/completions")
         headers = {"Authorization": f"Bearer {endpoint.api_key}"}
         extensions = {}
@@ -1057,10 +1260,10 @@ class DocumentVisionService:
             headers["Host"] = url.netloc.decode("ascii")
             extensions["sni_hostname"] = url.host
             url = _public_vision_peer(url)
-            before_send()
         else:
             image["max_pixels"] = MAX_UPLOAD_PIXELS
             payload["enable_thinking"] = False
+        before_send()
         received_headers = False
         try:
             with httpx.Client(timeout=self.settings.document_vision_timeout_seconds, transport=self._transport,

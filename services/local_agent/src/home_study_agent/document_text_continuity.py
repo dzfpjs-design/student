@@ -117,6 +117,55 @@ def fit_text_observations(anchor, frame):
     return matrix, evidence
 
 
+def _printed_row_pieces(whole, pieces, scale):
+    """Compare the actual text in baseline order when OCR splits one printed row."""
+    if (not 2 <= len(pieces) <= 3 or len({p['preview_id'] for p in pieces}) != 1
+            or whole['confidence'] < .90 or whole.get('conflict') or any(p['confidence'] < .90 or p.get('conflict') for p in pieces)):
+        return False
+    key = text_key(whole['text'])
+    if len(key) < 12 or sum(c.isalpha() for c in key) < 8:
+        return False
+    polygon = np.asarray(whole['canonical_polygon']) * scale
+    baseline = polygon[1] - polygon[0]
+    length_squared = baseline @ baseline
+    if length_squared <= 1e-10:
+        return False
+    origin = (polygon[0] + polygon[3]) / 2
+    spans = []
+    for piece in pieces:
+        text = text_key(piece['text'])
+        if len(text) < 2:
+            return False
+        position = (np.asarray(piece['canonical_polygon']) * scale - origin) @ baseline / length_squared
+        spans.append((position.min(), position.max(), text))
+    spans.sort()
+    if (abs(spans[0][0]) > .07 or abs(spans[-1][1] - 1) > .07
+            or any(abs(left[1] - right[0]) > .06 for left, right in zip(spans, spans[1:]))):
+        return False
+    words = [text for _, _, text in spans]
+    # Two adjacent numeric or Latin tokens can have different meanings
+    # with a missing space. The detector boundary cannot certify that join.
+    if key == ' '.join(words):
+        return True
+    for left, right in zip(words, words[1:]):
+        a, b = left[-1], right[0]
+        if a.isdecimal() and b.isdecimal() or a.isascii() and b.isascii() and a.isalnum() and b.isalnum():
+            return False
+    return key == ''.join(words)
+
+
+def _matched_pieces(whole, pieces, neighbours, intersections, whole_areas, piece_areas, scale):
+    for index, line in enumerate(whole):
+        members = np.flatnonzero(neighbours[index])
+        if (not 2 <= len(members) <= 3 or np.any(neighbours[:,members].sum(axis=0) != 1)
+                or np.any(intersections[index,members] < .85 * piece_areas[members])
+                or intersections[index,members].sum() < .90 * whole_areas[index]):
+            continue
+        parts = [pieces[j] for j in members]
+        if _printed_row_pieces(line, parts, scale):
+            yield index, members
+
+
 def _combine_readings(previous, incoming, support, scale):
     """Display a competing value only on a well-supported one-to-one region."""
     intersections, old_areas, new_areas = polygon_intersections(previous, incoming)
@@ -126,10 +175,23 @@ def _combine_readings(previous, incoming, support, scale):
     # conflict requires a much stricter near-complete footprint in BOTH frames.
     neighbours = (smaller > 0) & (intersections >= .20 * smaller)
     comparable = (larger > 0) & (intersections >= .70 * larger)
+    # A detector can split the very same printed line in either observation.
+    # Keep the current emit and its witnesses only if the complete observed words
+    # and the original adjoining polygons agree in the printed reading direction.
+    accounted = set()
+    for n, parts in _matched_pieces(incoming, previous, neighbours, intersections, new_areas, old_areas, scale):
+        incoming[n]['corroborating_preview_ids'] = sorted({previous[o]['preview_id'] for o in parts})
+        accounted.update(parts)
+    for o, parts in _matched_pieces(previous, incoming, neighbours.T, intersections.T, old_areas, new_areas, scale):
+        for n in parts:
+            incoming[n]['corroborating_preview_ids'] = [previous[o]['preview_id']]
+        accounted.add(o)
     new_keys = [text_key(line['text']) for line in incoming]
     hull = np.float32(np.asarray(support) * scale)
     kept, separate = list(incoming), []
     for o, source in enumerate(previous):
+        if o in accounted:
+            continue
         line = {**source, 'status': 'historical'}
         key = text_key(line['text'])
         if any(key == new_keys[n] for n in np.flatnonzero(comparable[:, o])):

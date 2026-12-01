@@ -3,7 +3,7 @@ from collections import defaultdict
 import json
 import re
 
-from .document_page_question_inventory import _key, _strip_head, inventory_page_questions
+from .document_page_question_inventory import _key, _line_box, _printed_number, _strip_head, inventory_page_questions
 
 
 def _body(text):
@@ -156,25 +156,130 @@ def _history_sources(connection, child, session, selected_ids):
                'selected_source_ids': confirmed}
 
 
-def recover_missing_printed_questions(connection, child, session, selected_ids, inventory, expected_count, expected_numbers, *, source_aliases=None):
+def _located_suffix(part, question):
+    tail, body = _body(part['observed_text']), _body(question['question_text'])
+    return (part.get('region') and set(part['missing']) <= {'question_start_unconfirmed', 'frame_edge'}
+            and 'question_start_unconfirmed' in part['missing']
+            and part.get('number') in (None, question['number']) and _slot(part)[0] == _slot(question)[0]
+            and len(tail) >= max(24, .65 * len(body)) and len(set(tail)) >= 12
+            and body.endswith(tail) and body.count(tail) == 1)
+
+
+def _finish_inventory(inventory, resolved, slots, expected_count, expected):
+    inventory['partial_questions'] = [p for p in inventory['partial_questions'] if p['partial_id'] not in resolved]
+    questions = inventory['questions']
+    numbers = {q['number'] for q in questions}
+    inventory['recognized_count'] = len(questions)
+    unresolved_slots = {_slot(p) for p in inventory['partial_questions']}
+    inventory['pending'] = [p for p in inventory['pending'] if not (
+        p['reason'] == 'expected_count_mismatch' and expected_count == len(questions)
+        or p['reason'] == 'expected_question_unresolved' and p.get('number') in numbers
+        or p['reason'] == 'expected_numbers_mismatch' and expected == numbers and len(numbers) == len(questions)
+        or p['reason'] == 'unresolved_fragment' and not inventory['partial_questions']
+        or p['reason'] == 'incomplete_question' and _slot(p) in slots - unresolved_slots)]
+    inventory['complete'] = bool((expected_count or expected) and not inventory['partial_questions'] and not inventory['pending'])
+
+
+def _selected_header(question, tail, partials, selected):
+    """Every missing character and a distinctive overlap must actually appear on this page."""
+    body = _body(question['question_text'])
+    suffix = _body(tail['observed_text'])
+    missing = len(body) - len(suffix)
+    prefixes = []
+    for part in partials:
+        if _slot(part) != _slot(question) or not part.get('region'):
+            continue
+        if _printed_number(part['observed_text']) != question['number']:
+            continue
+        prefix = _body(part['observed_text'])
+        if len(prefix) < 12:
+            continue
+        # A competing premise for the same numbered slot disqualifies this recovery.
+        if not body.startswith(prefix):
+            return None
+        if (not set(part['missing']) <= {'question_end_not_seen','incomplete_question','frame_edge'}
+                or len(prefix) >= len(body) or len(prefix) - missing < 12 or len(set(prefix[missing:])) < 8):
+            continue
+        src = selected.get(part.get('region_source_id'))
+        if not src or src['frame_sha256'] == selected[tail['region_source_id']]['frame_sha256']:
+            continue
+        # Use one visibly numbered row with the exact polygon reported for this fragment.
+        # An unchecked OCR block or a guessed crop does not authenticate the opening.
+        rect = part['region']
+        rows = [r for r in src['result'].get('lines', []) if _key(r['text']) == _key(part['observed_text'])]
+        if len(rows) != 1:
+            continue
+        confidence = rows[0].get('confidence')
+        if type(confidence) not in (float, int) or not .90 <= confidence <= 1 or rows[0].get('local_reread_conflict'):
+            continue
+        box = _line_box(rows[0])
+        if box:
+            x, y, w, h = box
+            if (rect['x'] <= x and rect['y'] <= y and x+w <= rect['x']+rect['width']
+                    and y+h <= rect['y']+rect['height'] and w*h >= .75*rect['width']*rect['height']):
+                prefixes.append({**part, 'region': dict(zip(('x','y','width','height'),box))})
+    return prefixes or None
+
+
+def _capture_span(part, role):
+    return {'source_id': part['region_source_id'], 'region': part['region'], 'role': role,
+            'observed_text': part['observed_text']}
+
+
+def recover_missing_printed_questions(connection, child, session, selected_ids, inventory, expected_count, expected_numbers, *, source_aliases=None, selected_sources=(), parent_confirmed=False):
     """Only add supported printed text; a similar prior sheet cannot supply the child's answer."""
+    expected = set(expected_numbers or ())
+    selected = {s['source_id']: s for s in selected_sources} if parent_confirmed else {}
+    # A complete new reading may now explain an older cutoff. Retain the
+    # full reading's actual rectangle and close only the uniquely matching tail.
+    resolved = set()
+    for part in inventory['partial_questions'] if selected else ():
+        matches = [q for q in inventory['questions'] if q['number'] is not None and _located_suffix(part, q)]
+        if len(matches) != 1:
+            continue
+        question = matches[0]
+        if (question.get('region_source_id') not in selected or part.get('region_source_id') not in selected
+                or selected[question['region_source_id']]['frame_sha256'] == selected[part['region_source_id']]['frame_sha256']):
+            continue
+        resolved.add(part['partial_id'])
+        question['source_ids'] = sorted(set(question['source_ids']) | set(part['source_ids']))
+    if resolved:
+        _finish_inventory(inventory, resolved, set(), expected_count, expected)
     missing = [p for p in inventory['partial_questions'] if len(_body(p['observed_text'])) >= 24]
     if not selected_ids or not missing or (expected_count and len(inventory['questions']) >= expected_count):
         return
     sources = _history_sources(connection, child, session, selected_ids)
     disputed = {(p.get('section') or '', p.get('number')) for p in inventory['pending']
                 if p['reason'] in {'conflicting_readings', 'conflicting_question'}}
-    expected = set(expected_numbers or ())
     provisional = []
     recovered, conflicting = _recover(inventory['questions'], missing, sources, provisional, source_aliases or {})
     parts = {item['partial_id']: item for item in missing}
     for question, part_ids in provisional:
         if _slot(question) in disputed or (expected and question['number'] not in expected):
             continue
-        for part_id in part_ids:
-            parts[part_id]['possible_printed_reading'] = {
-                'number': question['number'], 'question_text': question['question_text'],
-                'source_ids': question['corroborating_preview_ids'], 'page_association': 'unconfirmed'}
+        witnessed = []
+        for part_id in sorted(part_ids):
+            tail = parts[part_id]
+            reading = {'number': question['number'], 'question_text': question['question_text'],
+                       'source_ids': question['corroborating_preview_ids'], 'page_association': 'unconfirmed'}
+            if _located_suffix(tail, question):
+                reading['recapture_overlap'] = _body(tail['observed_text'])[:16]
+                if tail.get('region_source_id') in selected:
+                    heads = _selected_header(question, tail, inventory['partial_questions'], selected)
+                    if heads:
+                        witnessed.append((tail, heads))
+            tail['possible_printed_reading'] = reading
+        if witnessed:
+            tail, heads = witnessed[0]
+            head = heads[0]
+            # The other sheets supply an independently corroborated transcription.
+            # The numbered opening and all remaining characters also have directly
+            # observed support in the two selected captures. Neither has a full box.
+            question = {**question, 'region': None, 'region_source_id': None,
+                        'source_ids': sorted(set(question['source_ids']) | set(head['source_ids'])),
+                        'selected_text_spans': [_capture_span(head,'numbered_opening'), _capture_span(tail,'ending')]}
+            resolved = {p['partial_id'] for t, hs in witnessed for p in (t, *hs)}
+            recovered.append((question, resolved))
     for section, number in sorted(conflicting - disputed):
         inventory['pending'].append({'section': section, 'number': number, 'reason': 'conflicting_readings'})
     if conflicting:
@@ -183,13 +288,72 @@ def recover_missing_printed_questions(connection, child, session, selected_ids, 
     if not additions or (expected_count and len(inventory['questions']) + len(additions) > expected_count):
         return
     inventory['questions'].extend(question for question, _ in additions)
-    inventory['recognized_count'] = len(inventory['questions'])
-    recovered_numbers = {question['number'] for question, _ in additions}
-    recovered_parts = set().union(*(part_ids for _, part_ids in additions))
-    inventory['partial_questions'] = [p for p in inventory['partial_questions'] if p['partial_id'] not in recovered_parts]
-    inventory['pending'] = [p for p in inventory['pending'] if not (
-        p['reason'] == 'expected_count_mismatch' and expected_count == inventory['recognized_count']
-        or p['reason'] == 'expected_question_unresolved' and p.get('number') in recovered_numbers
-        or p['reason'] == 'expected_numbers_mismatch' and expected == {q['number'] for q in inventory['questions']}
-        or p['reason'] == 'unresolved_fragment' and not inventory['partial_questions'])]
-    inventory['complete'] = bool((expected_count or expected) and not inventory['partial_questions'] and not inventory['pending'])
+    _finish_inventory(inventory, set().union(*(ids for _, ids in additions)),
+                      {_slot(q) for q, _ in additions}, expected_count, expected)
+
+def apply_targeted_printed_recapture(inventory, partial_id, source, original_sources, count, expected_numbers):
+    """Admit just the identified opening on a parent-selected follow-up scan."""
+    selected = {s['source_id']: s for s in original_sources}
+    parts = inventory['partial_questions']
+    tail = next((p for p in parts if p['partial_id'] == partial_id), None)
+    if not tail or tail.get('region_source_id') not in selected:
+        return False
+    suggestion = tail.get('possible_printed_reading') or {}
+    if not suggestion.get('recapture_overlap'):
+        return False
+    number = suggestion['number']
+    slot = (tail.get('section') or '', number)
+    expected = set(expected_numbers)
+    if (any(_slot(q) == slot for q in inventory['questions']) or count and len(inventory['questions']) >= count
+            or expected and number not in expected
+            or any(p['reason'] in {'conflicting_readings','conflicting_question'} and _slot(p) == slot
+                   for p in inventory['pending'])
+            or sum((p.get('section') or '', (p.get('possible_printed_reading') or {}).get('number')) == slot
+                   for p in parts) != 1):
+        return False
+    question = dict(number=number, section=slot[0], question_text=suggestion['question_text'], worksheet_ref=None)
+    if not _located_suffix(tail, question):
+        return False
+    # Count visible numbered starts even when the block splitter left one
+    # unassigned. Two copies of a heading in the picture are ambiguous.
+    starts = [row for row in source['result'].get('lines', []) if isinstance(row, dict)
+              and isinstance(row.get('text'), str) and _printed_number(row['text']) == number and _line_box(row)]
+    if len(starts) != 1:
+        return False
+    confidence = starts[0].get('confidence')
+    if type(confidence) not in (int,float) or not .90 <= confidence <= 1 or starts[0].get('local_reread_conflict'):
+        return False
+    fresh = inventory_page_questions([source])
+    known = {_slot(q): _body(q['question_text']) for q in inventory['questions']}
+    if any(_slot(q) in known and _body(q['question_text']) != known[_slot(q)] for q in fresh['questions']):
+        return False
+    for part in fresh['partial_questions']:
+        sibling = known.get(_slot(part))
+        observed = _body(part['observed_text'])
+        if sibling and len(observed) >= 16 and observed not in sibling:
+            return False
+    if any(p['reason'] == 'conflicting_readings' and _slot(p) == slot for p in fresh['pending']):
+        return False
+    fresh_number = [q for q in fresh['questions'] if _slot(q) == slot]
+    selected[source['source_id']] = source
+    if fresh_number:
+        if len(fresh_number) != 1 or not fresh_number[0].get('region'):
+            return False
+        full = fresh_number[0]
+        if _key(full['question_text']) != _key(question['question_text']):
+            return False
+        head = {**full, 'observed_text':full['question_text']}
+        question.update(region=full['region'], region_source_id=source['source_id'])
+    else:
+        heads = _selected_header(question, tail, fresh['partial_questions'], selected)
+        if not heads or len(heads) != 1:
+            return False
+        head = heads[0]
+        question.update(region=None, region_source_id=None)
+    question.update(printed_recapture_partial_id=partial_id,
+                    selected_text_spans=[_capture_span(head, 'numbered_opening'), _capture_span(tail, 'ending')],
+                    corroborating_preview_ids=suggestion['source_ids'],
+                    source_ids=sorted(set(tail['source_ids'] + suggestion['source_ids'] + [source['source_id']])))
+    inventory['questions'].append(question)
+    _finish_inventory(inventory, {partial_id}, {slot}, count, expected)
+    return True

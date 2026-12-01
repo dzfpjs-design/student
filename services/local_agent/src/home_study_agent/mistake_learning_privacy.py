@@ -2,7 +2,7 @@
 TABLES = ('mistake_learning_action', 'mistake_learning_turn', 'mistake_learning_item', 'mistake_learning_original_review',
           'mistake_learning_focus', 'mistake_learning_state',
           'mistake_learning_intake_action', 'mistake_learning_card')
-TOPIC_TABLES = ('parent_assisted_page_action', 'parent_assisted_page_question', 'parent_assisted_page_reading',
+TOPIC_TABLES = ('parent_handwriting_review', 'parent_assisted_page_printed_recapture', 'parent_assisted_page_action', 'parent_assisted_page_question', 'parent_assisted_page_reading',
                 'parent_assisted_page', 'mistake_learning_topic')
 
 

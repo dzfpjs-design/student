@@ -34,9 +34,16 @@ type CloudPageFeedback = { blocked: boolean; message: string; text: string; page
 
 function cloudPageFeedback(value: unknown): CloudPageFeedback | null {
   if (!value || typeof value !== 'object') return null
-  const result = value as { status?: string; state?: string; error_code?: string; reason?: string; blocks?: Array<{ text?: unknown }>; privacy?: { uploaded?: string } }
+  const result = value as { status?: string; state?: string; error_code?: string; reason?: string; blocks?: Array<{ text?: unknown }>; region_review?: {rows?: {reading?: string;status?: string}[]}; privacy?: { uploaded?: string } }
   const status = result.status ?? result.state
   if (status === 'needs_review' || status === 'needs_confirmation') {
+    const regions = result.region_review?.rows
+    if (Array.isArray(regions) && regions.length) {
+      const visible = regions.filter(row => row.status !== 'unreadable' && typeof row.reading === 'string' && row.reading.trim())
+      return { blocked: false, pageInkUploaded: result.privacy?.uploaded === 'selected_line_binary_ink',
+        message: `云端复读了 ${regions.length} 处局部笔迹，${visible.length} 处读到了文字。`,
+        text: visible.map(row => `${row.status === 'conflicts' ? '有分歧　' : row.status === 'partial' ? '部分可见　' : ''}${row.reading}`).join('\n') }
+    }
     const text = Array.isArray(result.blocks)
       ? result.blocks.map((block) => typeof block?.text === 'string' ? block.text.trim() : '').filter(Boolean).join('\n')
       : ''
@@ -67,9 +74,16 @@ function cloudPageFeedback(value: unknown): CloudPageFeedback | null {
     DOCUMENT_VISION_HTTP_404: '云端未找到视觉接口或所选模型。请家长核对业务空间的视觉模型和接入地址。本地识别结果仍可查看。',
     DOCUMENT_VISION_MODEL_UNAVAILABLE: '当前业务空间无法调用所选视觉模型。请家长核对模型名称和调用权限。本地识别结果仍可查看。',
     DOCUMENT_VISION_NETWORK_ERROR: '云端页面解析连接失败，尚未取得可核对结果。',
+    DOCUMENT_VISION_RESPONSE_TRUNCATED: '云端在返回完整读数前已停止，本次笔迹仍待核对。',
     DOCUMENT_VISION_INVALID_RESPONSE: '云端返回的内容未通过校验，不能作为题干或错题事实。',
   }
   return { blocked: true, message: messages[reason ?? ''] ?? '页面云端解析暂不可用，已有本地识别文字仍需核对。', text: '', pageInkUploaded: false }
+}
+
+function PreviewCloudReadback({ value }: { value: unknown }) {
+  const result = cloudPageFeedback(value)
+  return result && <section aria-label="本次云端复读"><strong>云端复读</strong><p>{result.message}</p>
+    {result.text && <p style={{whiteSpace:'pre-wrap'}}>{result.text}</p>}</section>
 }
 
 export function ContinuousDocumentMonitor({
@@ -1387,6 +1401,7 @@ export function ContinuousDocumentMonitor({
               {item.page_draft && item.page_draft.lines.length > 0 && ['source_limit', 'line_limit'].includes(item.page_draft.reason) && <>
                 <div className="document-ocr-preview-text">{item.text || '这次未读出可核对的文字。'}</div>
               </>}
+              {item.cloud_vision_fallback != null && <PreviewCloudReadback value={item.cloud_vision_fallback}/>}
               {item.page_draft && !item.page_draft.lines.length && !item.page_draft.text_continuity?.lines.length && item.text && <small>本次文字缺少可配准的位置来源，单独保留，未参与跨帧累计。</small>}
             </details>)}
           </section>}

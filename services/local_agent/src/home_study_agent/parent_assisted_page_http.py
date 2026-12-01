@@ -24,6 +24,25 @@ class AssistedPageInput(BaseModel):
     client_action_id: str = Field(min_length=8, max_length=200)
 
 
+class PrintedRecaptureInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    partial_id: str = Field(pattern=r'^[0-9a-f]{64}$')
+    source_session_id: str = Field(min_length=1, max_length=160)
+    preview_id: str = Field(min_length=1, max_length=160)
+    parent_confirms_original_page: bool = Field(strict=True)
+    client_action_id: str = Field(min_length=8, max_length=200)
+
+
+class HandwritingReviewInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    line_key: str = Field(pattern=r'^[0-9a-f]{64}$')
+    expected_revision: StrictInt = Field(ge=0, le=2147483647)
+    client_action_id: str = Field(min_length=8, max_length=200)
+    action: Literal['save','revoke']
+    text: Optional[str] = Field(default=None, min_length=1, max_length=300)
+    question_mistake_id: Optional[str] = Field(default=None, min_length=1, max_length=160)
+
+
 def create_router(database, parent_auth, require_local_session):
     pages = ParentAssistedPages(database)
 
@@ -70,5 +89,13 @@ def create_router(database, parent_auth, require_local_session):
     @router.post('/assisted-pages')
     def save(child_id: str, payload: AssistedPageInput, request: Request):
         return call(pages.save, child_id, payload.model_dump(), lambda: guard(request))
+
+    @router.post('/assisted-pages/{page_id}/printed-recapture')
+    def recapture(child_id: str, page_id: str, payload: PrintedRecaptureInput, request: Request):
+        return call(pages.recapture, child_id, page_id, payload.model_dump(), lambda: guard(request))
+
+    @router.post('/assisted-pages/{page_id}/handwriting-reviews')
+    def review_handwriting(child_id: str, page_id: str, payload: HandwritingReviewInput, request: Request):
+        return call(pages.review_handwriting, child_id, page_id, payload.model_dump(), lambda: guard(request))
 
     return router

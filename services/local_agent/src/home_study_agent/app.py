@@ -13,6 +13,7 @@ import re
 import base64
 import binascii
 from hashlib import sha256
+from ipaddress import ip_address
 import json
 import re
 from time import perf_counter
@@ -266,6 +267,11 @@ from .strategy_evolution import (
 
 
 TUTOR_PROMPT_VERSION = "tutor_layered_blackboard_v8"
+
+
+class ParentVisionScopeInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    manifest_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
 
 
 class PilotDiagnosticConsentRequest(BaseModel):
@@ -6412,9 +6418,25 @@ def _create_app_without_money_owner(
             raise InvalidMediaInputError("图片编码无效。") from error
         async with document_ocr_lock:
             try:
-                return await run_local(document_ocr_preview.create, session_id, image, payload.client_action_id,
-                                       payload.expected_generation, payload.expected_lease_id, payload.frame_signature,
-                                       payload.inspection_turn_id, payload.expected_phase, payload.page_token)
+                preview = await run_local(document_ocr_preview.create, session_id, image, payload.client_action_id,
+                                          payload.expected_generation, payload.expected_lease_id, payload.frame_signature,
+                                          payload.inspection_turn_id, payload.expected_phase, payload.page_token)
+                if document_vision.configured and privacy_lifecycle.preferences()['cloud_model_text_allowed']:
+                    try:
+                        cloud = await run_local(document_vision.stage_preview, session_id, preview, image,
+                                                payload.expected_generation, payload.expected_lease_id,
+                                                inspect=payload.inspection_turn_id is not None)
+                        if cloud:
+                            preview['cloud_vision_fallback'] = cloud
+                            review = cloud.get('region_review') or {}
+                            if review.get('needs_recapture'):
+                                preview['inspection_response_text'] += ' 云端已复核可见笔迹，仍有看不清或读法不一致的地方。请把题干和算式一起摆清楚，再让我看一次。'
+                            elif review.get('rows'):
+                                preview['inspection_response_text'] += ' 云端也读到了相同的可见笔迹，请再和纸上核对。'
+                    except DocumentVisionError as error:
+                        if payload.inspection_turn_id:
+                            preview['cloud_vision_fallback'] = {'status':'blocked','error_code':error.code}
+                return preview
             except OcrWorkflowDeferredError as error:
                 raise HTTPException(status_code=409, detail={'code': 'DOCUMENT_OCR_BUSY'}) from error
             except OcrWorkflowFailedError as error:
@@ -6423,6 +6445,37 @@ def _create_app_without_money_owner(
                 raise
             except ValueError as error:
                 raise HTTPException(status_code=409, detail={'code': str(error)}) from error
+
+    async def parent_preview_review(child_id,preview_id,request, *, manifest_only, expected_manifest=None):
+        require_visual_preview_session(request)
+        try:
+            local = request.client and ip_address(request.client.host).is_loopback
+        except ValueError:
+            local = False
+        if not local:
+            raise HTTPException(403, detail={'code':'LOCAL_ONLY'})
+        token = request.headers.get('X-HSC-Parent')
+        parent_auth.require(token)
+        def parent_still_allowed():
+            parent_auth.require(token)
+            return True
+        try:
+            result = await run_local(document_vision.review_preview, child_id, preview_id, retry=True,
+                                     still_allowed=parent_still_allowed,manifest_only=manifest_only,
+                                     expected_manifest=expected_manifest)
+            return JSONResponse(result,headers={'Cache-Control':'no-store'})
+        except DocumentVisionError as error:
+            raise HTTPException(status_code=409,detail={'code':error.code,'retry_after_seconds':error.retry_after_seconds}) from error
+
+    @application.get('/v1/parent/children/{child_id}/document-previews/{preview_id}/cloud-review')
+    async def parent_preview_ink_scope(child_id: str, preview_id: str, request: Request):
+        return await parent_preview_review(child_id,preview_id,request,manifest_only=True)
+
+    @application.post('/v1/parent/children/{child_id}/document-previews/{preview_id}/cloud-review')
+    async def review_parent_preview_ink(child_id: str, preview_id: str, request: Request,
+                                       payload: Optional[ParentVisionScopeInput] = None):
+        return await parent_preview_review(child_id,preview_id,request,manifest_only=False,
+                                          expected_manifest=payload.manifest_sha256 if payload else None)
 
     @application.post('/v1/sessions/{session_id}/document-monitor/previews/{action_id}/resolve')
     async def resolve_document_ocr_preview(session_id: str, action_id: str, request: Request,
@@ -6544,8 +6597,10 @@ def _create_app_without_money_owner(
                 require_live_monitor()
                 if document_monitoring.status(session_id).get('generation', 0) != monitor_generation:
                     raise ValueError('document observation was superseded')
+                review_source = document_vision.artifact_review_source(artifact)
+                from .document_vision_regions import select_rows as select_vision_rows
                 if (capture_phase in {'study', 'homework_capture'} and payload.capture_kind == 'single_frame'
-                        and needs_document_vision(artifact)):
+                        and (needs_document_vision(artifact) or select_vision_rows(review_source))):
                     vision_request_id = "artifact:" + artifact["artifact_id"]
                     if privacy_lifecycle.preferences()["cloud_model_text_allowed"]:
                         def vision_still_allowed() -> bool:
@@ -6558,7 +6613,7 @@ def _create_app_without_money_owner(
                                 document_vision.analyze_page, image_bytes,
                                 child_id=artifact["child_id"], request_id=vision_request_id,
                                 local_ocr_insufficient=True, session_id=session_id,
-                                still_allowed=vision_still_allowed,
+                                still_allowed=vision_still_allowed, review_result=review_source,
                                 **({"homework_capture": homework_capture} if homework_capture else {}),
                                 orientation_degrees=(
                                     ((details.get("local_pipeline") or {}).get("quality") or {})
@@ -6583,8 +6638,7 @@ def _create_app_without_money_owner(
                                           "video_uploaded": False,
                                           "transmission_attempted": error.transmission_attempted,
                                           "provider_response_received": error.provider_response_received,
-                                          "uploaded": ("page_region_binary_ink"
-                                                       if error.provider_response_received else None),
+                                          "uploaded": error.uploaded_derivative,
                                       }}
                     else:
                         vision = {"status": "blocked", "error_code": "DOCUMENT_VISION_CLOUD_DISABLED"}

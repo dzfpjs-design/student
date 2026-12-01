@@ -11,7 +11,7 @@ const receipt = {
   observation: 'completed_with_parent_explanation', needs_independent_retest: true, expected_count: 3, recognized_count: 1,
   complete: false, created_at: now, questions: [{ mistake_id: 'mistake-1', number: 12, section: '应用题', question_text: '服务端核对后的完整题干', corroborating_preview_ids: ['prev-1','prev-2'] }],
   pending: [{ reason: 'expected_question_unresolved', number: 13 }],
-  partial_questions: [{ partial_id: 'f1', observed_text: '还要走多少米？', missing: ['missing_givens'], possible_printed_reading: {number:13, question_text:'其他拍摄记录中完整的一道题',source_ids:['prev-1','prev-2'],page_association:'unconfirmed'} }],
+  partial_questions: [{ partial_id: 'f1', observed_text: '还要走多少米？', missing: ['missing_givens'], possible_printed_reading: {number:13, question_text:'其他拍摄记录中完整的一道题',source_ids:['prev-1','prev-2'],page_association:'unconfirmed',recapture_overlap:'还要走多少米'} }],
   written_response_candidates: [
     { text: '24+18=42', binding: 'page_only', basis: 'response_layout', notation_reread: { text: '(24+18)=42', original_symbol:'8', alternate_symbol:')', review_required:true } },
     { text: '63÷7=9', binding: 'page_only', basis: 'response_layout', reading_conflict: true,
@@ -65,7 +65,8 @@ it('confirms the paper, selects complementary frames, retries the same action an
   const shown = await screen.findByRole('article', { name: '错题本入本结果' })
   expect(within(shown).getByText(/服务端核对后的完整题干/)).toBeInTheDocument()
   expect(within(shown).getByText('妈妈讲解后完成 · 待独立复测')).toBeInTheDocument()
-  expect(within(shown).getByText(/第 13 题/)).toBeInTheDocument()
+  expect(within(shown).getByText(/第 13 题 · 还缺完整的题目文字/)).toBeInTheDocument()
+  expect(within(shown).getByText(/请补拍原卷第 13 题的题号和开头，并在同一画面带上「还要走多少米」/)).toBeInTheDocument()
   expect(within(shown).getByText(/是否属于本页仍待核对/)).toBeInTheDocument()
   expect(within(shown).getByRole('region', { name: '读到的题干片段' })).toHaveTextContent('还要走多少米？缺已知条件')
   const work = within(shown).getByRole('region', { name: '纸面作答待核对' })
@@ -154,4 +155,108 @@ it('rechecks a persisted partial page with its original consent and preserves th
   expect(attempts[1]).toEqual(attempts[0])
   expect(attempts[1]).toMatchObject({preview_ids:['source'],helper:'mother',parent_confirms_same_page:false,
     expected_question_numbers:[12,13,14],expected_count:3})
+})
+
+it('compares a new session capture with an old fragment and reads the amended page', async () => {
+  const paper = {...receipt,preview_ids:['older-frame']}
+  const newer = {...frame('newer','补拍题号及需要比对的文字'),created_at:'2026-12-02T12:00:00Z'}
+  let partial = true
+  const attempts: Record<string,unknown>[] = []
+  async function request<T>(path:string,init?:RequestInit):Promise<T> {
+    if (path.endsWith('/printed-recapture')) {
+      attempts.push(JSON.parse(init?.body as string))
+      if (attempts.length === 1) throw {code:'ASSISTED_PAGE_RECAPTURE_UNCONFIRMED'}
+      partial=false
+      return {...paper,recognized_count:2} as T
+    }
+    if (path.endsWith('/assisted-page-previews')) return {sessions:[{session_id:'new-session',started_at:newer.created_at}]} as T
+    if (path.includes('session_id=new-session')) return {items:[newer],has_more:false} as T
+    if (path.endsWith('include_published=true')) return {sessions:[]} as T
+    if (path.endsWith('/sheet-1')) return {...paper,partial_questions:partial ? paper.partial_questions : [],recognized_count:partial ? 1 : 2} as T
+    return {items:[paper]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('button',{name:/已入 1 道/}))
+  fireEvent.click(await screen.findByRole('button',{name:'用新拍的题首补全这道题'}))
+  fireEvent.change(await screen.findByLabelText('选择补拍画面'),{target:{value:'newer'}})
+  expect(screen.getByText('补拍题号及需要比对的文字')).toBeTruthy()
+  expect(screen.getByRole('button',{name:'核对并补全题干'})).toBeDisabled()
+  fireEvent.click(screen.getByRole('checkbox',{name:/我已对照原卷/}))
+  click('核对并补全题干')
+  await screen.findByText(/这张补拍和原片段还对不上/)
+  click('核对并补全题干')
+  await screen.findByText(/已入错题本 2 道/)
+  expect(attempts[0]).toEqual(attempts[1])
+  expect(attempts[0]).toMatchObject({partial_id:'f1',source_session_id:'new-session',preview_id:'newer',parent_confirms_original_page:true})
+})
+
+it('shows scoped cloud evidence and keeps parent corrections separate from machine readings', async () => {
+  const baseRow = {...receipt.written_response_candidates[1],line_key:'a'.repeat(64),region_source_id:'one',
+    parent_review_revision:0,parent_review:null}
+  let version=0, reviewed=false, cloud=false
+  const row = () => ({...baseRow,parent_review_revision:version,parent_review:reviewed ?
+    {text:'63÷7=8',number:12,section:'应用题',question_mistake_id:'mistake-1'} : null,
+    cloud_readings:cloud ? [{status:'conflicts',reading:'63÷7=8'}] : []})
+  const page=()=>({...receipt,preview_ids:['one'],written_response_candidates:[row()]})
+  async function request<T>(path:string,init?:RequestInit):Promise<T> {
+    if (path.endsWith('/one/cloud-review')) {
+      const bound={manifest_sha256:'a'.repeat(64),source_frame_sha256:'b'.repeat(64),source_ocr_sha256:'c'.repeat(64)}
+      if (init?.method!=='POST') return {status:'ready',preview_id:'one',...bound,
+        rows:[{role:'work',local_text:'63÷7=9',line_index:1},{role:'printed',local_text:'一共有多少支铅笔？',line_index:2}]} as T
+      expect(JSON.parse(init.body as string)).toEqual({manifest_sha256:bound.manifest_sha256})
+      cloud=true
+      return {request_id:'preview:one', region_review:{...bound,rows:[{status:'conflicts'},{status:'unreadable'}]}} as T
+    }
+    if (path.endsWith('/handwriting-reviews')) {
+      const body=JSON.parse(init?.body as string)
+      expect(body.expected_revision).toBe(version)
+      expect(body.line_key).toBe(baseRow.line_key)
+      reviewed=body.action==='save'
+      if (reviewed) expect(body).toMatchObject({text:'63÷7=8',question_mistake_id:'mistake-1'})
+      version++;return page() as T
+    }
+    if (path.endsWith('include_published=true')) return {sessions:[]} as T
+    if (path.endsWith('/sheet-1')) return page() as T
+    return {items:[page()]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('button',{name:/已入 1 道/}))
+  fireEvent.click(await screen.findByRole('button',{name:'查看云端复读范围（作答第 1 行）'}))
+  expect(await screen.findByText(/印刷题文 · 一共有多少支铅笔/)).toBeVisible()
+  expect(cloud).toBe(false)
+  fireEvent.click(screen.getByRole('button',{name:'确认发送这 2 个区域'}))
+  await screen.findByText(/云端与本地读法有分歧/)
+  click('对照原卷核对这行')
+  fireEvent.change(screen.getByLabelText('原卷上的笔迹'),{target:{value:'63÷7=8'}})
+  fireEvent.change(screen.getByLabelText('这行属于哪道题'),{target:{value:'mistake-1'}})
+  click('保存家长核对')
+  await screen.findByText(/家长对照原卷记录/)
+  click('撤销这条家长核对')
+  await waitFor(()=>expect(screen.queryByText(/家长对照原卷记录/)).toBeNull())
+  expect(screen.getByText(/云端与本地读法有分歧/)).toBeTruthy()
+})
+
+it('offers a source-scoped preflight for a printed fragment without handwriting',async()=>{
+  const page={...receipt,preview_ids:['one'],written_response_candidates:[],
+    partial_questions:receipt.partial_questions.map(p=>({...p,region_source_id:'one'}))}
+  const calls:string[]=[]
+  async function request<T>(path:string,init?:RequestInit):Promise<T>{
+    if(path.endsWith('/cloud-review')){
+      calls.push(init?.method ?? 'GET')
+      return {status:'ready',preview_id:'one',manifest_sha256:'a'.repeat(64),
+        rows:[{role:'printed',line_index:0,local_text:'工人已完成第一段路程。'}]} as T
+    }
+    if(path.endsWith('include_published=true'))return {sessions:[]} as T
+    if(path.endsWith('/sheet-1'))return page as T
+    return {items:[page]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('button',{name:/已入 1 道/}))
+  fireEvent.click(await screen.findByRole('button',{name:'查看云端复读范围（题干片段 1）'}))
+  expect(await screen.findByText(/印刷题文 · 工人已完成第一段路程/)).toBeVisible()
+  click('取消')
+  expect(calls).toEqual(['GET'])
 })

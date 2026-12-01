@@ -494,12 +494,55 @@ def _compare_independent_frames(source_id, reading, position, reference_lanes, s
     return sorted(agreeing_by_image_hash.values()), conflicting_by_reading
 
 
+def _boundary_position(lane, row):
+    # Describe an overlapping *line box*. This position cannot identify
+    # authorship or assign the reading to either neighbouring question.
+    left, top, right, bottom = row['b']
+    x, next_top, far, next_bottom = lane.next_prompt['b']
+    height = lane.height
+    if (not 1.2 * height <= row['h'] <= 3 * height
+            or min(right, far) - max(left, x) < .70 * (right-left)
+            or not top < next_top < bottom < next_bottom or not .18*height <= bottom-next_top <= .80*height
+            or (top+bottom)/2 >= next_top or top <= lane.printed[-1]['b'][3]):
+        return None
+    end = lane.printed[-1]['b']
+    return ((left+right-2*end[2])/(2*height), (top+bottom-2*end[3])/(2*height))
+
+
+def _boundary_witnesses(work, source_id, lane, references, sources, key):
+    region = tuple(work['region'][axis] for axis in ('x', 'y', 'width', 'height'))
+    hits = [row for row in lane.rows if row['raw'] == work['text'] and row['orig'] == region]
+    position = _boundary_position(lane, hits[0]) if len(hits) == 1 else None
+    if not position:
+        return []
+    readings = {_formula_reading(text, key) for text in (work['text'], work['notation_reread']['text'])}
+    images = {}
+    for other_id, other_lane in references.items():
+        digest = sources[other_id]['frame_sha256'].lower()
+        if digest == sources[source_id]['frame_sha256'].lower():
+            continue
+        nearby = []
+        for row in other_lane.rows:
+            if row['score'] < .80 or '=' not in row['t']:
+                continue
+            other = _boundary_position(other_lane, row)
+            if other and abs(other[0]-position[0]) <= .90 and abs(other[1]-position[1]) <= .65:
+                nearby.append(row)
+        if len(nearby) > 1:
+            return []
+        if nearby and _formula_reading(nearby[0]['raw'], key) in readings:
+            images[digest] = other_id
+    return sorted(images.values()) if len(images) >= 2 else []
+
+
 def corroborate_answer_locations(works, questions, sources, *, key, strip_heading, printed_number):
     """Locate work against fully observed, numbered problems in two different photographs."""
     candidates = {}
     for index, work in enumerate(works):
-        if (work['binding'] == 'page_only' and not work.get('reading_conflict') and not work.get('notation_uncertain')
-                and work['region_scope'] == 'ocr_line' and work['confidence'] >= .80):
+        boundary_review = (work.get('notation_uncertain') and work.get('notation_reread')
+                           and (work.get('_review_focus') or {}).get('component') == 'closing_parenthesis')
+        if (work['binding'] == 'page_only' and not work.get('reading_conflict')
+                and (not work.get('notation_uncertain') or boundary_review) and work['region_scope'] == 'ocr_line' and work['confidence'] >= .80):
             candidates.setdefault(work['source_id'], []).append((index, work))
     if not candidates or len(questions) > 100 or not 3 <= len(sources) <= 100:
         return
@@ -510,6 +553,7 @@ def corroborate_answer_locations(works, questions, sources, *, key, strip_headin
     stems = {(question['section'], question['number']): key(strip_heading(question['question_text']))
              for question in questions if isinstance(question.get('number'), int)}
     offers = {}
+    boundary_offers = {}
     for question in questions:
         number = question.get('number')
         section = question.get('section')
@@ -527,17 +571,38 @@ def corroborate_answer_locations(works, questions, sources, *, key, strip_headin
                     references[source_id] = lane
         if len(references) < 2:
             continue
+        boundary_references = None
         for source_id in candidates.keys() & geometry.keys():
             lane = _printed_lane(geometry[source_id], stem, following, others, clipped=True, **lane_options)
             if not lane:
                 continue
             for index, work in candidates[source_id]:
+                if work.get('notation_uncertain'):
+                    if boundary_references is None:
+                        # A repeated copy of a complete printed question can be
+                        # grouped separately in the inventory. Recheck its own
+                        # numbered stem and following prompt in that frame.
+                        boundary_references = dict(references)
+                        for other_id in geometry.keys() - references.keys():
+                            other = _printed_lane(geometry[other_id], stem, following, others, clipped=False, **lane_options)
+                            if other:
+                                boundary_references[other_id] = other
+                    evidence = _boundary_witnesses(work, source_id, lane, boundary_references, sources, key)
+                    if evidence:
+                        boundary_offers.setdefault(index, []).append(dict(preceding_number=number,
+                            following_number=number+1, section=section, basis='overlapping_printed_boundary',
+                            corroborating_source_ids=evidence))
+                    continue
                 position = _observed_work(lane, work)
                 if position:
                     reading = _formula_reading(work['text'], key)
                     comparison = _compare_independent_frames(source_id, reading, position, references, sources, key)
                     if comparison:
                         offers.setdefault(index, []).append((question, lane, *comparison))
+
+    for index, observations in boundary_offers.items():
+        if len(observations) == 1:
+            works[index]['boundary_review'] = observations[0]
 
     for index, placements in offers.items():
         if len(placements) != 1:
@@ -557,9 +622,70 @@ def corroborate_answer_locations(works, questions, sources, *, key, strip_headin
                     and len({m.group(2) for m in units}) > 1
                     and all(re.search(r'[\u3400-\u9fff]',m.group(2)) for m in units)):
                 work.update(agreed_equation=re.split('[（(]', work['text'], 1)[0], disputed_component='unit')
+                current = units[0].group(2)
+                alternatives = {m.group(2) for m in units[1:]}
+                focus = work.get('_review_focus') or {}
+                if (focus.get('stroke_observation') == 'shorter_than_same_line_digit'
+                        and re.fullmatch(r'[\u3400-\u9fff]{1,4}1', current) and alternatives == {current[:-1]}):
+                    # The alternative exists on other registered ink; no
+                    # numeral is supplied or removed from the source transcript.
+                    focus['supported_unit'] = current[:-1]
             work.update(reading_conflict=True, region_question=identity, alternative_readings=[
                 dict(text=text, source_ids=sorted(frame_ids)) for text, frame_ids in sorted(conflicts.items())
             ])
         else:
             work.update(binding='question', binding_basis='corroborated_print_and_work_region',
                         authorship='unverified', **identity)
+
+
+def verified_focus_geometry(source):
+    """A review crop can refer to the camera photo only after verifying its recorded transformation."""
+    from .local_ocr.text_geometry import validate
+
+    result = source['result']
+    lines = result.get('lines') or []
+    if not any(isinstance(row, dict) and row.get('arithmetic_focus') for row in lines):
+        return None
+    try:
+        return validate(result.get('text_geometry'), lines, frame_sha256=source['frame_sha256'],
+                        text='\n'.join(row['text'] for row in lines))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def registered_review_focus(row, component, geometry):
+    import cv2
+    import numpy as np
+    from .local_ocr.text_geometry import polygon
+
+    evidence = row.get('arithmetic_focus')
+    if (component not in ('unit','operator','closing_parenthesis') or not geometry or not isinstance(evidence, dict) or evidence.get('component') != component
+            or evidence.get('basis') != 'bounded_character_alignment'):
+        return None
+    size = geometry['prepared_size']
+    if geometry['orientation_degrees'] in (90, 270):
+        size = size[::-1]
+    try:
+        corners = np.float32(polygon(evidence.get('box'), np.eye(3), size))
+        line = np.float32(row['box'])
+        if any(cv2.pointPolygonTest(line, (float(x), float(y)), True) < -1.5 for x, y in corners):
+            return None
+        if cv2.contourArea(corners) > .62 * cv2.contourArea(line):
+            return None
+        frame_size = geometry['frame_size']
+        projected = polygon(corners, np.linalg.inv(geometry['frame_to_ocr']), frame_size)
+    except (ValueError, TypeError, KeyError, np.linalg.LinAlgError, cv2.error):
+        return None
+
+    def bounds(points):
+        left, top = np.min(points, axis=0)
+        right, bottom = np.max(points, axis=0)
+        return dict(x=float(left), y=float(top), width=float(right-left), height=float(bottom-top))
+
+    result = dict(component=component, basis=evidence['basis'], region=bounds(corners),
+                  frame_region=bounds(np.asarray(projected) / frame_size))
+    observations = {'unit':'shorter_than_same_line_digit', 'closing_parenthesis':'same_line_closing_parenthesis',
+                    'operator':'separate_lower_mark'}
+    if evidence.get('stroke_observation') == observations[component]:
+        result['stroke_observation'] = observations[component]
+    return result

@@ -84,7 +84,7 @@ def test_actual_contrast_features_compare_each_stroke_to_local_paper_and_ignore_
 @pytest.mark.parametrize('change,number,disputed',[
     ('none',1,False),('one_frame',None,False),('reused_hash',None,False),
     ('other_page',None,False),('wrong_column',None,False),('nearby_conflict',None,True),
-    ('unit_conflict',None,True), ('noisy_neighbour',1,False),('printed_setup',None,False),('unverified_notation',None,False),
+    ('unit_conflict',None,True), ('short_unit_mark',None,True), ('unrelated_unit',None,True), ('noisy_neighbour',1,False),('printed_setup',None,False),('unverified_notation',None,False),
     ('another_number',None,False),('historical_unlabelled',None,False),
 ])
 def test_cross_frame_flat_writing_requires_independent_registered_print_and_readings(change,number,disputed):
@@ -113,6 +113,12 @@ def test_cross_frame_flat_writing_requires_independent_registered_print_and_read
         work['text'] += '(个)'
         for name in sources:
             sources[name]['result']['lines'][2]['text'] = work['text'] if name != 'c' else '84÷4=21(个1)'
+    if change in ('short_unit_mark', 'unrelated_unit'):
+        work['text'] += '(个1)'
+        work['_review_focus'] = dict(component='unit', stroke_observation='shorter_than_same_line_digit')
+        alternate = '84÷4=21(个)' if change=='short_unit_mark' else '84÷4=21(份)'
+        for name in sources:
+            sources[name]['result']['lines'][2]['text'] = work['text'] if name != 'c' else alternate
     if change=='nearby_conflict':sources['c']['result']['lines'][2]['text']='84÷4=27'
     if change=='noisy_neighbour':sources['c']['result']['lines'].append(row('84÷4=27',650,134,160,34))
     if change=='printed_setup':sources['today']['result']['lines'].append(row('设这几份书签共有4组',120,160,170))
@@ -127,6 +133,10 @@ def test_cross_frame_flat_writing_requires_independent_registered_print_and_read
     if disputed:
         assert work['region_question']['number']==1 and work['binding']=='page_only'
         expected = '84÷4=21(个1)' if change=='unit_conflict' else '84÷4=27'
+        if change in ('short_unit_mark', 'unrelated_unit'):
+            expected = alternate
+            assert work['_review_focus'].get('supported_unit') == ('个' if change=='short_unit_mark' else None)
+            assert work['text'].endswith('(个1)')
         assert work['alternative_readings']==[dict(text=expected,source_ids=['c'])]
         if change=='unit_conflict':
             assert work['agreed_equation']=='84÷4=21' and work['disputed_component']=='unit'
@@ -148,3 +158,44 @@ def test_joined_arithmetic_text_retains_whole_line_witness_and_only_a_location_h
     assert work['binding']=='page_only' and work.get('number') is None
     assert bool(work.get('region_question'))==located
     if located: assert work['region_question']==dict(number=1,section='')
+
+
+@pytest.mark.parametrize('change,expected', [
+    ('none',True), ('duplicate_frame',False), ('wrong_number',False), ('beside_not_across',False),
+    ('other_equation',False), ('no_character_provenance',False), ('finished_before_boundary',False),
+])
+def test_bordering_equation_is_only_a_recapture_hint_and_needs_two_registered_photos(change, expected):
+    from home_study_agent.document_page_question_inventory import _printed_number, _strip_head
+    from home_study_agent.document_answer_regions import corroborate_answer_locations
+    first='校园图书角收到一批同学们自己制作的书签，'
+    last='这些书签每份装入四个，最后一共能装多少份？'
+    following='活动小组明天要去校外观察花草，预计需要多少人？'
+    raw='22÷(4+12=9(份)'; alternate='22÷(4+1)=9(份)'
+    def lines(first_text):
+        return [row(first_text,40,40,370),row(last,40,72,350),row(raw,140,180,160,34),row(following,40,205,375)]
+    sources={n:dict(frame_sha256=str(i+1)*64,result=dict(lines=lines(first[4:] if n=='today' else '1.'+first)))
+             for i,n in enumerate(('today','a','b'))}
+    questions=[dict(number=1,section='',source_ids=['a','b'],question_text=first+last),
+               dict(number=2,section='',source_ids=['a','b'],question_text=following)]
+    work=dict(text=raw,region=dict(x=140,y=180,width=160,height=34),binding='page_only',region_scope='ocr_line',
+              confidence=.94,number=None,source_id='today',notation_uncertain=True,notation_reread=dict(text=alternate),
+              _review_focus=dict(component='closing_parenthesis'))
+    if change=='duplicate_frame':
+        sources['b']['frame_sha256']=sources['a']['frame_sha256']
+    if change=='wrong_number':
+        sources['b']['result']['lines'][0]['text']='3.'+first
+    if change=='beside_not_across':
+        sources['today']['result']['lines'][-1]=row(following,280,205,375)
+    if change=='other_equation':
+        sources['a']['result']['lines'][2]['text']='31÷(4+12=1(份)'
+    if change=='no_character_provenance':
+        del work['_review_focus']
+    if change=='finished_before_boundary':
+        for source in sources.values():
+            source['result']['lines'][-1]=row(following,40,230,375)
+    corroborate_answer_locations([work],questions,sources,key=lambda t:t,strip_heading=_strip_head,printed_number=_printed_number)
+    assert work['text']==raw and work['binding']=='page_only' and work['number'] is None
+    assert bool(work.get('boundary_review')) is expected
+    if expected:
+        assert work['boundary_review']==dict(preceding_number=1,following_number=2,section='',
+            basis='overlapping_printed_boundary',corroborating_source_ids=['a','b'])

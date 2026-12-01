@@ -3,6 +3,8 @@ import json
 from uuid import uuid4
 
 from .mistake_learning_intake import _digest, _now, insert_intake_card
+from .parent_paper_vision import add_paper_vision_readings
+from .parent_handwriting_reviews import SCHEMA as HANDWRITING_REVIEW_SCHEMA, add_handwriting_reviews, write_handwriting_review
 
 
 class AssistedPageError(ValueError):
@@ -66,11 +68,16 @@ class ParentAssistedPages:
             CREATE TABLE IF NOT EXISTS parent_assisted_page_action(
               action_id TEXT PRIMARY KEY, child_id TEXT NOT NULL REFERENCES child_profile ON DELETE CASCADE,
               page_id TEXT NOT NULL REFERENCES parent_assisted_page ON DELETE CASCADE, request_hash TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS parent_assisted_page_printed_recapture(
+              page_id TEXT NOT NULL REFERENCES parent_assisted_page ON DELETE CASCADE,
+              child_id TEXT NOT NULL REFERENCES child_profile ON DELETE CASCADE, partial_id TEXT NOT NULL,
+              source_session_id TEXT NOT NULL, preview_id TEXT NOT NULL, frame_sha256 TEXT NOT NULL,
+              PRIMARY KEY(page_id,partial_id));
             CREATE TABLE IF NOT EXISTS parent_assisted_page_reading(
               page_id TEXT PRIMARY KEY REFERENCES parent_assisted_page ON DELETE CASCADE,
               child_id TEXT NOT NULL REFERENCES child_profile ON DELETE CASCADE,
               partial_questions TEXT NOT NULL, written_response_candidates TEXT NOT NULL);
-            """)
+            """ + HANDWRITING_REVIEW_SCHEMA)
 
     def previews(self, child, session, offset, include_published=False):
         with self.database.connect() as c:
@@ -184,6 +191,8 @@ class ParentAssistedPages:
                               (page_id, child)).fetchone()
             if saved:
                 readings = {key: json.loads(saved[key]) for key in saved.keys()}
+                add_paper_vision_readings(c, child, row['session_id'], ids, row['artifact_id'], readings)
+            add_handwriting_reviews(c, child, page_id, readings, {source['source_id'] for source in sources})
         history_ids = {pid for q in questions for pid in q.get('corroborating_preview_ids', [])} - set(ids)
         possible_ids = {pid for part in readings.get('partial_questions', [])
                         for pid in part.get('possible_printed_reading', {}).get('source_ids', [])} - set(ids)
@@ -193,11 +202,28 @@ class ParentAssistedPages:
                     ORDER BY created_at,preview_id''', (child, row['session_id'], _json(sorted(history_ids | possible_ids)))):
                 role = 'printed_corroboration' if source['source_id'] in history_ids else 'possible_printed_reading'
                 sources.append({**dict(source), 'role': role})
+        recaptures = c.execute("""SELECT p.preview_id AS source_id,p.created_at,'printed_recapture' AS role
+            FROM parent_assisted_page_printed_recapture r JOIN document_ocr_preview p ON p.child_id=r.child_id
+                AND p.session_id=r.source_session_id AND p.preview_id=r.preview_id AND p.frame_sha256=r.frame_sha256
+            WHERE r.page_id=? AND r.child_id=? ORDER BY p.created_at,p.preview_id""", (page_id, child))
+        sources.extend(dict(r) for r in recaptures)
         return {**readings, **{k: row[k] for k in ('page_id', 'child_id', 'session_id', 'subject', 'helper', 'artifact_id', 'created_at', 'updated_at', 'expected_count')},
                 'observation': 'completed_with_parent_explanation', 'needs_independent_retest': True,
                 'parent_confirms_same_page': bool(row['parent_confirms_same_page']),
                 'expected_question_numbers': json.loads(row['expected_numbers']), 'preview_ids': ids, 'sources': sources,
                 'recognized_count': len(questions), 'complete': bool(row['complete']), 'pending': json.loads(row['pending']), 'questions': questions}
+
+    def review_handwriting(self, child, page_id, request, guard):
+        with self.database.external_effect_guard(), self.database.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            guard()
+            _child(c, child)
+            page = self._view(c, child, page_id)
+            write_handwriting_review(c, child, page_id, request, page)
+            result = self._view(c, child, page_id)
+            guard()
+            c.commit()
+            return result
 
     def read(self, child, page_id=None):
         with self.database.connect() as c:
@@ -224,7 +250,7 @@ class ParentAssistedPages:
             number = question.get('number')
             slot = _digest([section, number] if number is not None else [section, ' '.join(text.split())])
             provenance = {k: question[k] for k in (
-                'source_ids', 'region_source_id', 'region', 'worksheet_ref', 'corroborating_preview_ids') if question.get(k) is not None}
+                'source_ids', 'region_source_id', 'region', 'worksheet_ref', 'corroborating_preview_ids', 'selected_text_spans', 'printed_recapture_partial_id') if question.get(k) is not None}
             current = c.execute("""SELECT m.prompt_summary,q.slot,q.mistake_id FROM parent_assisted_page_question q
                 JOIN mistake_learning_card m USING(mistake_id) WHERE q.page_id=? AND q.child_id=? AND
                 (q.slot=? OR (q.section=? AND q.number=?))""", (page_id, child, slot, section, number)).fetchone()
@@ -251,9 +277,138 @@ class ParentAssistedPages:
             c.execute('INSERT INTO parent_assisted_page_question VALUES(?,?,?,?,?,?,?)',
                       (page_id, slot, child, number, section, mid, _json(provenance)))
 
-    def save(self, child, req, guard):
+    def _apply_recaptures(self, c, child, page, original_sources, inventory, count, numbers, request):
+        from .document_printed_history import apply_targeted_printed_recapture
+        saved = {r['partial_id']: dict(r) for r in c.execute(
+            'SELECT * FROM parent_assisted_page_printed_recapture WHERE page_id=? AND child_id=?',
+            (page['page_id'], child))}
+        if request:
+            current = saved.get(request['partial_id'])
+            if current and any(current[k] != request[k] for k in ('source_session_id','preview_id')):
+                raise AssistedPageError('ASSISTED_PAGE_RECAPTURE_UNCONFIRMED')
+            saved = {request['partial_id']: current or request}
+        for piece, link in saved.items():
+            required = bool(request and request['partial_id'] == piece)
+            preview = c.execute("""SELECT p.frame_sha256,p.phase,j.result_json,
+                julianday(p.created_at)>julianday(?) AS captured_after_registration
+                FROM document_ocr_preview p JOIN ocr_job j ON j.request_id='document-preview:'||p.client_action_id
+                    AND j.image_hash=p.frame_sha256 AND j.status='completed' AND j.child_id=p.child_id
+                    AND j.session_id=p.session_id AND j.monitor_generation=p.monitor_generation
+                WHERE p.preview_id=? AND p.child_id=? AND p.session_id=?""",
+                (page['created_at'],link['preview_id'],child,link['source_session_id'])).fetchone()
+            if not preview:
+                if required:
+                    raise AssistedPageError('ASSISTED_PAGE_SOURCE_NOT_FOUND')
+                continue
+            # Previously viewed images from the old capture cannot be relabelled
+            # as a fresh close-up, even when copied into a later session.
+            reused = c.execute("""SELECT 1 FROM document_ocr_preview WHERE frame_sha256=? AND child_id=?
+                    AND julianday(created_at)<=julianday(?) LIMIT 1""",
+                    (preview['frame_sha256'],child,page['created_at'])).fetchone()
+            distinct = (not reused and all(s['frame_sha256'] != preview['frame_sha256'] for s in original_sources))
+            accepted = False
+            if (distinct and preview['phase'] == 'homework_capture' and preview['captured_after_registration']
+                    and preview['result_json'] and link.get('frame_sha256', preview['frame_sha256']) == preview['frame_sha256']):
+                source = {'source_id': link['preview_id'], 'frame_sha256': preview['frame_sha256'],
+                          'result': json.loads(preview['result_json'])}
+                accepted = apply_targeted_printed_recapture(inventory, piece, source, original_sources, count, numbers)
+            if required:
+                if not accepted:
+                    raise AssistedPageError('ASSISTED_PAGE_RECAPTURE_UNCONFIRMED')
+                c.execute("""INSERT INTO parent_assisted_page_printed_recapture VALUES(?,?,?,?,?,?)
+                          ON CONFLICT(page_id,partial_id) DO NOTHING""",
+                          (page['page_id'],child,piece,link['source_session_id'],link['preview_id'],preview['frame_sha256']))
+
+    @staticmethod
+    def _inventory(c, child, session, ids, artifact, sources, count, numbers, confirmed):
         from .document_page_question_inventory import inventory_page_questions
         from .document_printed_history import recover_missing_printed_questions
+        inventory = inventory_page_questions(sources, expected_count=count, expected_question_numbers=numbers,
+                                             parent_confirmed_physical_page=confirmed is True)
+        history_seeds = ids
+        aliases = {}
+        if not ids and artifact and inventory['partial_questions']:
+            # A published OCR artifact can refer to a frame also captured as a preview.
+            # The history reader rejects ambiguous scopes if those pixels were seen in several.
+            history_seeds = [r[0] for r in c.execute("""SELECT preview_id FROM document_ocr_preview
+                WHERE child_id=? AND session_id=? AND frame_sha256=?""",
+                (child, session, sources[0]['frame_sha256']))]
+            aliases[artifact] = history_seeds
+        elif artifact:
+            artifact_sha = next(s['frame_sha256'] for s in sources if s['source_kind'] == 'artifact')
+            aliases[artifact] = [s['source_id'] for s in sources if s['source_kind'] == 'preview' and s['frame_sha256'] == artifact_sha]
+        recover_missing_printed_questions(c, child, session, history_seeds, inventory, count, numbers, source_aliases=aliases,
+                                         selected_sources=sources, parent_confirmed=confirmed is True)
+        return inventory
+
+    def recapture(self, child, page_id, req, guard):
+        """Amend exactly one registered printed question. The new scan stays in its own homework session."""
+        signature = _digest(['printed_recapture',page_id,req])
+        action = req['client_action_id']
+        with self.database.external_effect_guard(), self.database.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            guard()
+            _child(c, child)
+            page = c.execute('SELECT * FROM parent_assisted_page WHERE child_id=? AND page_id=?',
+                             (child,page_id)).fetchone()
+            if not page:
+                raise AssistedPageError('ASSISTED_PAGE_NOT_FOUND')
+            if req['parent_confirms_original_page'] is not True:
+                raise AssistedPageError('ASSISTED_PAGE_RECAPTURE_CONFIRMATION_REQUIRED')
+            replay = c.execute('SELECT * FROM parent_assisted_page_action WHERE action_id=?', (action,)).fetchone()
+            if replay:
+                if replay['child_id'] != child or replay['request_hash'] != signature:
+                    raise AssistedPageError('ASSISTED_PAGE_ACTION_CONFLICT')
+                return self._view(c, child, page_id)
+            old = self._view(c, child, page_id, include_readings=False)
+            admitted = c.execute("""SELECT preview_id,source_session_id FROM parent_assisted_page_printed_recapture
+                WHERE child_id=? AND page_id=? AND partial_id=?""",(child,page_id,req['partial_id'])).fetchone()
+            if admitted and dict(admitted) == {k:req[k] for k in admitted.keys()} and any(
+                    q.get('printed_recapture_partial_id') == req['partial_id'] for q in old['questions']):
+                c.execute('INSERT INTO parent_assisted_page_action VALUES(?,?,?,?)',(action,child,page_id,signature))
+                guard()
+                result = self._view(c, child, page_id)
+                c.commit()
+                return result
+            reading = c.execute('SELECT partial_questions FROM parent_assisted_page_reading WHERE child_id=? AND page_id=?',
+                                (child,page_id)).fetchone()
+            parts = json.loads(reading[0]) if reading else []
+            def claim(rows):
+                return next((p.get('possible_printed_reading') for p in rows if p['partial_id'] == req['partial_id']), None)
+            previous = claim(parts)
+            if not previous:
+                raise AssistedPageError('ASSISTED_PAGE_RECAPTURE_UNCONFIRMED')
+            ids, artifact = old['preview_ids'], old['artifact_id']
+            numbers, count, confirmed = old['expected_question_numbers'], old['expected_count'], old['parent_confirms_same_page']
+            _, _, sources = self._sources(c, child, old['session_id'], ids, artifact, confirmed)
+            # Revalidate the historical transcription before projecting anything into the notebook.
+            # Changes in the recognizer may affect other slots; this one-question action must never edit them.
+            fresh = self._inventory(c,child,old['session_id'],ids,artifact,sources,count,numbers,confirmed)
+            verified = claim(fresh['partial_questions'])
+            if not verified or any(previous.get(k) != verified[k] for k in ('number','question_text','source_ids')):
+                raise AssistedPageError('ASSISTED_PAGE_RECAPTURE_UNCONFIRMED')
+            for part in parts:
+                if part['partial_id'] == req['partial_id']:
+                    part['possible_printed_reading'] = verified
+            inventory = {**old, 'partial_questions': parts}
+            self._apply_recaptures(c, child, page, sources, inventory, count, numbers, req)
+            added = inventory['questions'][-1]
+            now = _now()
+            conflicts = []
+            self._record_questions(c,child,old['session_id'],page_id,old['subject'],now,{'questions':[added]},conflicts)
+            if conflicts:
+                raise AssistedPageError('ASSISTED_PAGE_RECAPTURE_UNCONFIRMED')
+            c.execute('UPDATE parent_assisted_page SET pending=?,complete=?,updated_at=? WHERE page_id=? AND child_id=?',
+                      (_json(inventory['pending']),int(inventory['complete']),now,page_id,child))
+            c.execute('UPDATE parent_assisted_page_reading SET partial_questions=? WHERE page_id=? AND child_id=?',
+                      (_json(inventory['partial_questions']),page_id,child))
+            c.execute('INSERT INTO parent_assisted_page_action VALUES(?,?,?,?)',(action,child,page_id,signature))
+            guard()
+            result = self._view(c, child, page_id)
+            c.commit()
+            return result
+
+    def save(self, child, req, guard):
         session = req['session_id']
         ids = sorted(set(req['preview_ids']))
         numbers = sorted(set(req['expected_question_numbers']))
@@ -307,21 +462,9 @@ class ParentAssistedPages:
                 key, roots, sources = self._sources(c, child, session, ids, artifact, confirmed)
             else:
                 page_id = str(uuid4())
-            inventory = inventory_page_questions(sources, expected_count=count, expected_question_numbers=numbers,
-                                                 parent_confirmed_physical_page=confirmed is True)
-            history_seeds = ids
-            aliases = {}
-            if not ids and artifact and inventory['partial_questions']:
-                # A published OCR artifact can refer to a frame also captured as a preview.
-                # The history reader rejects ambiguous scopes if those pixels were seen in several.
-                history_seeds = [r[0] for r in c.execute("""SELECT preview_id FROM document_ocr_preview
-                    WHERE child_id=? AND session_id=? AND frame_sha256=?""",
-                    (child, session, sources[0]['frame_sha256']))]
-                aliases[artifact] = history_seeds
-            elif artifact:
-                artifact_sha = next(s['frame_sha256'] for s in sources if s['source_kind'] == 'artifact')
-                aliases[artifact] = [s['source_id'] for s in sources if s['source_kind'] == 'preview' and s['frame_sha256'] == artifact_sha]
-            recover_missing_printed_questions(c, child, session, history_seeds, inventory, count, numbers, source_aliases=aliases)
+            inventory = self._inventory(c, child, session, ids, artifact, sources, count, numbers, confirmed)
+            if existing:
+                self._apply_recaptures(c, child, existing, sources, inventory, count, numbers, None)
             pending = [{k: p[k] for k in ('number', 'section', 'reason') if k in p} for p in inventory['pending']]
             if existing:
                 # Re-evaluation can withdraw earlier inferred provenance without deleting the

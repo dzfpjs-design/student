@@ -461,7 +461,7 @@ def _word_problem(text):
     return bool(len(_VALUE.findall(clean)) >= 2 and _ASK.search(ask) and _VALUE.search(given or clean))
 
 
-def _work_row(source, candidate, rows, size):
+def _work_row(source, candidate, rows, size, focus_geometry=None):
     if not size or not isinstance(candidate, dict) or candidate.get('review_required') is not True:
         return None
     text = candidate.get('text')
@@ -519,6 +519,19 @@ def _work_row(source, candidate, rows, size):
         work['notation_reread'] = alternative
     if operator:
         work['operator_reread'] = operator
+    if focus_geometry:
+        from .document_answer_regions import registered_review_focus
+        component = None
+        if alternative:
+            component = 'closing_parenthesis'
+        elif operator:
+            component = 'operator'
+        elif re.search(r'\([\u3400-\u9fff]{1,4}\d{1,2}\)$', normalize('NFKC', text)):
+            component = 'unit'
+        if component:
+            focus = registered_review_focus(row, component, focus_geometry)
+            if focus:
+                work['_review_focus'] = focus
     return work
 
 
@@ -541,6 +554,8 @@ def _original_line_reading(region, lines):
 def _separate_responses(source):
     """Require the actual same-frame, individually located OCR rows behind each ink claim."""
     result = source['result']
+    from .document_answer_regions import verified_focus_geometry
+    focus_geometry = verified_focus_geometry(source)
     size = _frame_size(result)
     rows = defaultdict(list)
     for row in result.get('lines') or []:
@@ -568,7 +583,7 @@ def _separate_responses(source):
                     and re.fullmatch(r'[0-9０-９\s.,．+＋\-−－×x*÷/()（）]+[=＝]\s*[-−－]?[0-9０-９.．]+',prefix['text'].strip())):
                 page_rows.setdefault(prefix['text'],[]).append({**row,'_region_scope':'entire_ocr_line'})
     for candidate in result.get('written_response_candidates') or []:
-        work = _work_row(source,candidate,page_rows,size)
+        work = _work_row(source,candidate,page_rows,size,focus_geometry)
         if work:
             if work.get('reading_conflict') and work.get('region_scope') == 'entire_ocr_line':
                 witness = _original_line_reading(work['region'], result.get('lines') or [])
@@ -585,7 +600,7 @@ def _separate_responses(source):
         tail = block.get('written_response_candidates')
         if prefix is not None or tail:
             head = prefix.splitlines() if isinstance(prefix,str) else []
-            works = [_work_row(source,c,rows,size) for c in tail] if isinstance(tail,list) else []
+            works = [_work_row(source,c,rows,size,focus_geometry) for c in tail] if isinstance(tail,list) else []
             checked = (bool(head and works and all(works))
                        and block.get('block_kind') == 'question' and block.get('needs_manual_boundary_check') is False
                        and parts[:len(head)] == head and parts[len(head):] == [w['text'] for w in works]
@@ -674,7 +689,13 @@ def _bind_response_rows(works, questions, sources, confirmed_page):
             _bind_reread_segment(work, segment)
     if confirmed_page is True:
         corroborate_answer_locations(works, questions, sources, key=_key, strip_heading=_strip_head, printed_number=_printed_number)
+    for work in works:
+        focus = work.pop('_review_focus', None)
+        if focus and (focus['component'] != 'unit' or work.get('disputed_component') == 'unit'
+                      or focus.get('stroke_observation') == 'shorter_than_same_line_digit'):
+            work['review_focus'] = focus
     return _group_observations(works, lambda p: (
+        p['region_source_id'] if 'review_focus' in p else None,
         p['text'], p['number'], p['section'], p['basis'], p['binding'], p['region_scope'],
         p.get('binding_basis'), p.get('authorship'), p.get('reading_conflict'),
         p.get('notation_uncertain', False), tuple((p.get('region_question') or {}).items()),

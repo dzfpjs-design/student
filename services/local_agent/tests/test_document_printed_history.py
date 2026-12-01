@@ -109,3 +109,81 @@ def test_shared_print_and_reused_token_never_certify_history(boundary):
         set() if boundary == 'known_different_page' else {'replacement', 'replacement-again'})
     recover_missing_printed_questions(db,'c','s',['parent'],inv,3,None)
     assert not inv['complete'] and inv['recognized_count'] == 2
+
+
+@pytest.mark.parametrize('case', ['numbered_overlap','no_capture','printed_copy','different_number','uncovered_gap',
+                                  'changed_premise','competing_heading','wrong_region','faint','same_image','wrong_section'])
+def test_targeted_header_recapture_requires_all_words_on_the_selected_page(case):
+    from home_study_agent.document_page_question_inventory import inventory_page_questions
+    db, insert, inv = fixture()
+    insert('copy-a', root='copy-a')
+    insert('copy-b', root='copy-b')
+    tail = inv['partial_questions'][0]
+    tail.update(region_source_id='parent', region=dict(x=40, y=80, width=720, height=20))
+    tail_source = source('parent', [('fragment',TAIL,True)])
+    selected = [tail_source]
+    prefix = STEM[:-10]
+    if case == 'uncovered_gap':
+        prefix = '一本故事书共有'
+    if case == 'changed_premise':
+        prefix = prefix.replace('九十','八十')
+    number = 4 if case == 'different_number' else 3
+    recapture = source('closer', [('question', f'{number}. ' + prefix, False)])
+    if case not in ('no_capture', 'printed_copy'):
+        # The crop went through the same structured OCR inventory as a new
+        # capture. Its first row is readable, while the question's end is absent.
+        candidates = inventory_page_questions([recapture])['partial_questions']
+        assert len(candidates) == 1
+        inv['partial_questions'].extend(candidates)
+        selected.append(recapture)
+        if case == 'wrong_region':
+            candidates[0]['region']['x'] += 50
+        if case == 'faint':
+            recapture['result']['lines'][0]['confidence'] = .82
+        if case == 'same_image':
+            recapture['frame_sha256'] = tail_source['frame_sha256']
+        if case == 'wrong_section':
+            candidates[0]['section'] = '另一部分'
+        if case == 'competing_heading':
+            rival = source('rival',[('question','3. '+prefix.replace('九十','七十'),False)])
+            selected.append(rival)
+            inv['partial_questions'].extend(inventory_page_questions([rival])['partial_questions'])
+    else:
+        # History includes printed duplicates, but no selected header.
+        selected.append(tail_source)
+    recover_missing_printed_questions(db, 'c', 's', ['parent'], inv, 3, None, selected_sources=selected,
+                                     parent_confirmed=case != 'printed_copy')
+    if case != 'numbered_overlap':
+        assert inv['recognized_count'] == 2 and not inv['complete']
+        assert tail['possible_printed_reading']['recapture_overlap'] == TAIL[:16]
+        return
+    assert inv['complete'] and inv['recognized_count'] == 3 and not inv['partial_questions']
+    q = inv['questions'][-1]
+    assert q['question_text'] == '3. ' + STEM
+    assert q['region'] is None and q['region_source_id'] is None
+    assert [(s['source_id'],s['role']) for s in q['selected_text_spans']] == [('closer','numbered_opening'),('parent','ending')]
+    assert set(q['corroborating_preview_ids']) == {'copy-a','copy-b'}
+
+
+@pytest.mark.parametrize('case', ['full','ambiguous','different_tail','not_attested'])
+def test_complete_recapture_closes_only_its_unique_previous_crop(case):
+    from home_study_agent.document_page_question_inventory import inventory_page_questions
+    db, _, inv = fixture()
+    old = source('older-photo',[('fragment',TAIL,True)])
+    new = source('new-photo',[('question','3. '+STEM,False)])
+    complete = inventory_page_questions([new])['questions']
+    if case == 'ambiguous':
+        complete.append({**complete[0], 'number': 4})
+    inv['questions'].extend(complete)
+    inv['recognized_count'] = len(inv['questions'])
+    inv['pending'] = [dict(reason='unresolved_fragment',number=None)]
+    tail = inv['partial_questions'][0]
+    tail.update(region_source_id='older-photo',source_ids=['older-photo'], region=dict(x=40,y=55,width=720,height=20))
+    if case == 'different_tail':
+        tail['observed_text'] = TAIL.replace('二十五','二十三')
+    recover_missing_printed_questions(db,'c','s',['parent'],inv,len(inv['questions']),None,
+                                      selected_sources=[old,new], parent_confirmed=case != 'not_attested')
+    assert inv['complete'] == (case == 'full')
+    if case == 'full':
+        assert inv['questions'][-1]['source_ids'] == ['new-photo','older-photo']
+        assert not inv['pending'] and not inv['partial_questions']

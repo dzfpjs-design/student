@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { requestParentLocal } from './api'
 import { bookSubjects } from './MistakeBookBrowse'
 import type { ChildProfile } from './types'
@@ -10,24 +10,31 @@ type FormalPage = { artifact_id: string; created_at: string; text: string | null
 type PaperRecord = Preview | FormalPage
 const recordId = (record: PaperRecord) => 'artifact_id' in record ? record.artifact_id : record.preview_id
 type Helper = 'mother' | 'father' | 'guardian'
+type CloudReading = { status: 'agrees' | 'conflicts' | 'partial' | 'unreadable'; reading: string }
+type ReviewFocus = { component: 'unit' | 'closing_parenthesis' | 'operator'; stroke_observation?: 'same_line_closing_parenthesis' | 'shorter_than_same_line_digit' | 'separate_lower_mark'; supported_unit?: string; frame_region?: {x: number; y: number; width: number; height: number} }
+
+type ParentRow = {text: string; question_mistake_id: string | null; number: number | null; section: string; updated_at: string}
+type RowRevision = {line_key?: string; parent_review_revision?: number; parent_review?: ParentRow | null}
 type Page = {
   page_id: string; child_id: string; session_id: string; subject: string; helper: Helper
   expected_count: number | null; recognized_count: number; complete: boolean; created_at: string
   needs_independent_retest: boolean; observation: string
   preview_ids?: string[]; artifact_id?: string | null; expected_question_numbers?: number[]; parent_confirms_same_page?: boolean
   sources?: { source_id: string; created_at: string }[]
-  questions: { mistake_id: string; number: number | null; section: string; question_text: string; corroborating_preview_ids?: string[]; source_ids?: string[] }[]
+  questions: { mistake_id: string; number: number | null; section: string; question_text: string; corroborating_preview_ids?: string[]; source_ids?: string[]; selected_text_spans?: { source_id: string; role: string }[] }[]
   pending: { reason: string; number?: number | null; section?: string }[]
-  partial_questions?: { partial_id: string; observed_text: string; missing: string[]; number?: number | null
-    possible_printed_reading?: { number: number; question_text: string; source_ids: string[]; page_association: 'unconfirmed' } }[]
-  written_response_candidates?: {
+  partial_questions?: { partial_id: string; observed_text: string; missing: string[]; number?: number | null; region_source_id?: string; cloud_readings?: CloudReading[]
+    possible_printed_reading?: { number: number; question_text: string; source_ids: string[]; page_association: 'unconfirmed'; recapture_overlap?: string } }[]
+  unmatched_cloud_work?: {source_id: string; count: number}[]
+  detached_parent_reviews?: RowRevision[]
+  written_response_candidates?: (RowRevision & {
     text: string; basis: string; binding: string; binding_basis?: string; authorship?: string; number?: number | null
     reading_conflict?: boolean; notation_uncertain?: boolean; agreed_equation?: string; disputed_component?: 'unit'
-    region_question?: { number: number; section: string }; alternative_readings?: { text: string }[]
-    source_line_readings?: { text: string }[]
+    boundary_review?: { preceding_number: number; following_number: number }; region_question?: { number: number; section: string }; alternative_readings?: { text: string }[]
+    source_line_readings?: { text: string }[]; region_source_id?: string; review_focus?: ReviewFocus; cloud_readings?: CloudReading[]
     notation_reread?: { text: string; original_symbol: string; alternate_symbol: string; review_required: boolean }
     operator_reread?: { original_symbol: string; alternate_symbols: string[]; review_required: boolean }
-  }[]
+  })[]
 }
 const helpers = { mother: '妈妈', father: '爸爸', guardian: '家长' }
 const time = (value: string): string => new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
@@ -71,23 +78,248 @@ const missingParts: Record<string, string> = {
   question_structure_unconfirmed: '数量和问句已读到，题意待核对', layout_gap_unconfirmed: '此处有较大留白，分题待核对'
 }
 
-function PageReceipt({ page }: { page: Page }) {
+function CloudReadings({ readings }: { readings?: CloudReading[] }) {
+  return <>{readings?.map(({ status, reading }, i) => <small className="assisted-page-source" key={i}>
+    {status === 'unreadable' ? '云端也未读清这处笔迹，请补拍。' : status === 'agrees' ? '云端与本地读法一致' :
+      status === 'conflicts' ? '云端与本地读法有分歧' : '云端只读清了一部分'}{status !== 'unreadable' && reading && `　${reading}`}
+  </small>)}</>
+}
+
+function FocusHint({ focus }: { focus?: ReviewFocus }) {
+  if (!focus) return null
+  const r = focus.frame_region
+  const horizontal = r && r.x + r.width / 2
+  const vertical = r && r.y + r.height / 2
+  const where = horizontal !== undefined && vertical !== undefined && horizontal >= 0 && horizontal <= 1 && vertical >= 0 && vertical <= 1
+    ? `（原画面${vertical < 1/3 ? '上' : vertical > 2/3 ? '下' : '中'}部${horizontal < 1/3 ? '偏左' : horizontal > 2/3 ? '偏右' : '中央'}）` : ''
+  const observation = focus.stroke_observation === 'same_line_closing_parenthesis' ? '与同一行清晰的笔迹比较，这里更像右括号。' :
+    focus.stroke_observation === 'shorter_than_same_line_digit' ? '单位末尾的竖笔比这一行写的数字 1 短。' :
+    focus.stroke_observation === 'separate_lower_mark' ? '运算符下方可见一笔分开的墨迹。' : ''
+  return <small className="assisted-page-source">{observation}{focus.supported_unit && `另一张画面的读法也支持单位「${focus.supported_unit}」。`}补拍时请对准{focus.component === 'unit' ? '算式末尾的单位和括号' :
+    focus.component === 'operator' ? '运算符和两侧数字' : '括号、等号和相邻题号'}{where}。</small>
+}
+
+type InkScopeRow = {role: 'work' | 'printed'; local_text: string; line_index: number; focus_component?: string}
+type InkScope = {status:'ready'; preview_id:string; source_frame_sha256:string; source_ocr_sha256:string; manifest_sha256:string; skipped_regions?:number; rows:InkScopeRow[]}
+type InkReceipt = {request_id:string; region_review?: {source_frame_sha256?:string; source_ocr_sha256?:string; manifest_sha256?:string; skipped_regions?:number; rows?:{status:string}[]}}
+
+function CloudPaperRecheck({ childId, sourceId, label, request, refresh }: {
+  childId: string; sourceId: string; label: string; request: Request; refresh: () => void
+}) {
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [scope, setScope] = useState<InkScope | null>(null)
+  const active = useRef<AbortController | null>(null)
+  useEffect(() => () => active.current?.abort(), [childId, sourceId])
+  async function run(approved?: InkScope) {
+    if (active.current) return
+    const controller = new AbortController()
+    active.current = controller
+    setBusy(true)
+    setMessage('')
+    const route = `/v1/parent/children/${encodeURIComponent(childId)}/document-previews/${encodeURIComponent(sourceId)}/cloud-review`
+    try {
+      let receipt: InkReceipt
+      if (approved) {
+        receipt = await request<InkReceipt>(route,{method:'POST',signal:controller.signal,
+          body:JSON.stringify({manifest_sha256:approved.manifest_sha256})})
+      } else {
+        const item = await request<InkScope | {status:'reviewed'; preview_id:string; result:InkReceipt}>(route,{signal:controller.signal})
+        if (controller.signal.aborted) return
+        if (item.preview_id !== sourceId) throw Error('scope')
+        if (item.status === 'ready') {
+          if (!/^[a-f0-9]{64}$/.test(item.manifest_sha256) || !item.rows?.length ||
+              !item.rows.every(r => r.local_text && (r.role === 'work' || r.role === 'printed'))) throw Error('scope')
+          setScope(item)
+          return
+        }
+        if (item.status !== 'reviewed') throw Error('scope')
+        receipt = item.result
+      }
+      if (controller.signal.aborted) return
+      const review = receipt?.region_review
+      if (!review?.rows?.length || ![`preview:${sourceId}`, `preview:${sourceId}:retry1`, `preview:${sourceId}:retry2`].includes(receipt.request_id) ||
+          (approved && (review.manifest_sha256 !== approved.manifest_sha256 || review.rows.length !== approved.rows.length ||
+            review.source_frame_sha256 !== approved.source_frame_sha256 || review.source_ocr_sha256 !== approved.source_ocr_sha256))) throw Error('scope')
+      const labels: Record<string,string> = {agrees:'与本地一致',conflicts:'两种读法有分歧',partial:'只读清部分',unreadable:'未读清'}
+      if (!review.rows.every(r => Object.prototype.hasOwnProperty.call(labels,r.status))) throw Error('scope')
+      const counts = Object.entries(labels).flatMap(([code,label]) => {
+        const n = review.rows!.filter(r=>r.status===code).length
+        return n ? [`${n} 处${label}`] : []
+      })
+      const skipped = review.skipped_regions ? `另有 ${review.skipped_regions} 处未发送，仍需补拍。` : ''
+      setMessage(`云端复读了 ${review.rows.length} 处，${counts.join('，')}。${skipped}`)
+      setScope(null)
+      refresh()
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setScope(null)
+        const code = (error as {code?: string})?.code
+        setMessage(code === 'DOCUMENT_VISION_RECAPTURE_REQUIRED' || code === 'DOCUMENT_VISION_SCOPE_CHANGED' || code === 'DOCUMENT_VISION_CANCELLED'
+          ? '笔迹范围已变化或采集已结束。请重新查看范围，必要时补拍原卷。'
+          : code === 'DOCUMENT_VISION_RESPONSE_TRUNCATED' ? '云端在输出完整读数前已停止。请重新查看范围后重试。'
+          : code === 'DOCUMENT_VISION_NOT_CONFIGURED' || code === 'DOCUMENT_VISION_CLOUD_NOT_ALLOWED' || code === 'DOCUMENT_VISION_PERMISSION_REQUIRED'
+            ? '请在家长设置中检查云端纸面识别及墨迹授权。' : '本次复读结果待核对。请重新查看这张采集记录。')
+      }
+    } finally { active.current = null; if (!controller.signal.aborted) setBusy(false) }
+  }
+  return <div>{scope ? <section aria-label="待发送笔迹区域">
+    <p>确认后将发送以下 {scope.rows.length} 个区域的黑白笔迹图。下列文字是本机对各区域的读数。</p>
+    {!!scope.skipped_regions && <p>另有 {scope.skipped_regions} 处未取得可发送的笔迹区域，仍需补拍。</p>}
+    <ol>{scope.rows.map((r,i)=><li key={i}>{r.role === 'work' ? '作答笔迹' : '印刷题文'} · {r.local_text}
+      {!!r.focus_component && <small>（含局部放大）</small>}</li>)}</ol>
+    <button type="button" className="secondary-button" disabled={busy} onClick={()=>void run(scope)}>确认发送这 {scope.rows.length} 个区域</button>
+    <button type="button" className="secondary-button" disabled={busy} onClick={()=>setScope(null)}>取消</button>
+    </section> : <button className="secondary-button" type="button" onClick={()=>void run()} disabled={busy}>
+      查看云端复读范围（{label}）</button>}
+    {message && <p role="status">{message}</p>}</div>
+}
+
+
+function PrintedRecapture({ page, partialId, request, refresh }: { page: Page; partialId: string; request: Request; refresh: () => void }) {
+  const [open, setOpen] = useState(false)
+  const [session, setSession] = useState('')
+  const [preview, setPreview] = useState('')
+  const [offset, setOffset] = useState(0)
+  const [confirmed, setConfirmed] = useState(false)
+  const [feedback, setFeedback] = useState('')
+  const [busy, setBusy] = useState(false)
+  const flight = useRef<AbortController | null>(null)
+  useEffect(() => () => flight.current?.abort(), [])
+  const base = `/v1/parent/children/${encodeURIComponent(page.child_id)}/mistake-learning`
+  const list = `${base}/assisted-page-previews`
+  const sessions = useRead<{sessions: Session[]}>(request,open ? list : '')
+  const selectedSession = session || sessions.data?.sessions[0]?.session_id || ''
+  const captures = useRead<{items: Preview[]; has_more: boolean}>(request,open && selectedSession ?
+    `${list}?session_id=${encodeURIComponent(selectedSession)}&offset=${offset}` : '')
+  const options = captures.data?.items.filter(f => !page.preview_ids?.includes(f.preview_id) && Date.parse(f.created_at) >= Date.parse(page.created_at)) ?? []
+  const chosen = options.find(f => f.preview_id === preview)
+  function change() { setPreview(''); setConfirmed(false); setFeedback('') }
+  async function submit() {
+    if (!chosen || !confirmed || flight.current) return
+    const controller = new AbortController()
+    flight.current = controller
+    setBusy(true)
+    setFeedback('')
+    try {
+      const payload = {partial_id: partialId, source_session_id: selectedSession, preview_id:chosen.preview_id, parent_confirms_original_page:true}
+      const client_action_id = await actionId(page.child_id, {page_id:page.page_id,...payload})
+      const saved = await request<Page>(`${base}/assisted-pages/${encodeURIComponent(page.page_id)}/printed-recapture`,
+        {method:'POST',body:JSON.stringify({...payload,client_action_id}),signal:controller.signal})
+      if (saved.child_id !== page.child_id || saved.page_id !== page.page_id) throw Error('scope')
+      if (!controller.signal.aborted) { setFeedback('已保存本题，正在读回题卡。'); refresh() }
+    } catch (err) {
+      if (!controller.signal.aborted) setFeedback((err as {code?:string})?.code === 'ASSISTED_PAGE_RECAPTURE_UNCONFIRMED' ?
+        '这张补拍和原片段还对不上。请把题号、题首和上面引号中的文字一起拍入。' : '暂未读回补拍结果，可以重试同一张。')
+    } finally { flight.current=null; if (!controller.signal.aborted) setBusy(false) }
+  }
+  return <div><button type="button" className="secondary-button" disabled={busy} aria-expanded={open} onClick={() => setOpen(!open)}>
+    {open ? '收起补拍' : '用新拍的题首补全这道题'}</button>{open && <fieldset disabled={busy}>
+    <legend>核对原卷补拍</legend>
+    {sessions.failed ? <Retry onClick={sessions.retry}>作业日期读取失败。</Retry> : sessions.data?.sessions.length ?
+      <label>补拍作业日期<select value={selectedSession} onChange={e=>{setSession(e.target.value);setOffset(0);change()}}>
+        {sessions.data.sessions.map(item=><option key={item.session_id} value={item.session_id}>{time(item.started_at)}</option>)}</select></label>
+      : <p>{sessions.data ? '还没有保存的作业采集。' : '正在读取作业日期…'}</p>}
+    {captures.failed ? <Retry onClick={captures.retry}>补拍记录读取失败。</Retry> : captures.data &&
+      (options.length ? <label>选择补拍画面<select value={preview} onChange={e=>{change();setPreview(e.target.value)}}>
+        <option value="">请选择</option>{options.map(f=><option key={f.preview_id} value={f.preview_id}>{time(f.created_at)}　{f.text.slice(0,60)}</option>)}</select></label>
+       : <p>这一组里没有新补拍。拍好题首后可刷新。</p>)}
+    {chosen && <p>{chosen.text}</p>}
+    <div className="assisted-page-actions">
+      {offset > 0 && <button type="button" onClick={()=>{change();setOffset(Math.max(0,offset-20))}}>较新的补拍</button>}
+      {captures.data?.has_more && <button type="button" onClick={()=>{change();setOffset(offset+20)}}>较早的补拍</button>}
+      <button type="button" onClick={()=>{change();setSession('');setOffset(0);sessions.retry();captures.retry()}}>刷新补拍记录</button>
+    </div>
+    <label><input type="checkbox" disabled={!chosen} checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>
+      我已对照原卷，补拍的是上面这道题。</label>
+    <button type="button" className="primary-button" disabled={!confirmed || !chosen} onClick={submit}>{busy ? '正在核对…' : '核对并补全题干'}</button>
+    {feedback && <p role="status">{feedback}</p>}</fieldset>}</div>
+}
+
+function ParentRowReview({ row, page, initial, detached, request, refresh, onReviewed }: {
+  row: RowRevision; page: Page; initial: string; detached?: boolean; request: Request; refresh: () => void
+  onReviewed: (lineKey: string) => void
+}) {
+  const [open,setOpen] = useState(false)
+  const [answer,setAnswer] = useState(row.parent_review?.text ?? initial)
+  const [question,setQuestion] = useState(row.parent_review?.question_mistake_id ?? '')
+  const [feedback,setFeedback] = useState('')
+  const [busy,setBusy] = useState(false)
+  const flight = useRef<AbortController | null>(null)
+  useEffect(() => () => flight.current?.abort(), [])
+  if (!row.line_key) return null
+  async function save(action: 'save'|'revoke') {
+    if (flight.current || !row.line_key || (action === 'save' && !answer.trim())) return
+    const controller = new AbortController()
+    flight.current=controller
+    setBusy(true)
+    setFeedback('')
+    try {
+      const body = {line_key:row.line_key,expected_revision:row.parent_review_revision ?? 0,action,
+        ...(action === 'save' ? {text:answer.trim(),question_mistake_id:question || null} : {})}
+      const client_action_id=await actionId(page.child_id,{page_id:page.page_id,...body})
+      const saved=await request<Page>(`/v1/parent/children/${encodeURIComponent(page.child_id)}/mistake-learning/assisted-pages/${encodeURIComponent(page.page_id)}/handwriting-reviews`,
+        {method:'POST',body:JSON.stringify({...body,client_action_id}),signal:controller.signal})
+      if (saved.child_id !== page.child_id || saved.page_id !== page.page_id) throw Error('scope')
+      if (!controller.signal.aborted) { onReviewed(row.line_key); setOpen(false); refresh() }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        if ((err as {status?:number})?.status === 409) {
+          setFeedback('记录已有更新，请先刷新再核对。')
+        } else setFeedback('暂未读回核对记录，可以重试。')
+      }
+    } finally {flight.current=null;if (!controller.signal.aborted) setBusy(false)}
+  }
+  const saved=row.parent_review
+  return <div data-review-line={detached ? row.line_key : undefined}>{saved && <p>家长对照原卷记录　{saved.text} · {saved.number == null ? '题号待核对' : `${saved.section || ''}第 ${saved.number} 题`}</p>}
+    {!detached && <button type="button" className="secondary-button" aria-expanded={open} disabled={busy} onClick={()=>setOpen(!open)}>
+      {open ? '收起核对' : '对照原卷核对这行'}</button>}
+    {open && <fieldset disabled={busy}><legend>按原卷记录，不计入孩子独立作答</legend>
+      <label>原卷上的笔迹<input maxLength={300} value={answer} onChange={e=>setAnswer(e.target.value)}/></label>
+      <label>这行属于哪道题<select value={question} onChange={e=>setQuestion(e.target.value)}><option value="">暂时无法确定</option>
+        {page.questions.filter(q=>q.number!=null).map(q=><option key={q.mistake_id} value={q.mistake_id}>{q.section}第 {q.number} 题　{q.question_text.slice(0,35)}</option>)}
+      </select></label><button type="button" disabled={!answer.trim()} onClick={()=>save('save')}>保存家长核对</button></fieldset>}
+    {saved && <button type="button" disabled={busy} onClick={()=>save('revoke')}>撤销这条家长核对</button>}
+    {feedback && <p role="status">{feedback}<button type="button" onClick={refresh}>刷新核对记录</button></p>}</div>
+}
+
+function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; request: Request; refresh: () => void; onReviewed: (lineKey: string) => void }) {
+  const pending = new Map<string, {work:number[]; printed:number[]}>()
+  function mark(id:string, role:'work'|'printed', index:number) {
+    const entry = pending.get(id) ?? {work:[],printed:[]}
+    entry[role].push(index + 1)
+    pending.set(id,entry)
+  }
+  page.partial_questions?.forEach((part,index) => {
+    const id = part.region_source_id
+    if (id && page.preview_ids?.includes(id) && !part.cloud_readings?.length) mark(id,'printed',index)
+  })
+  page.written_response_candidates?.forEach((line, index) => {
+    const id = line.region_source_id
+    if (id && page.preview_ids?.includes(id) && !line.cloud_readings?.length && !page.unmatched_cloud_work?.some(r=>r.source_id===id) &&
+        (line.reading_conflict || line.notation_uncertain || line.operator_reread || line.disputed_component || line.review_focus)) {
+      mark(id,'work',index)
+    }
+  })
+
   const sources = new Map(page.sources?.map(s => [s.source_id, time(s.created_at)]))
   return <article className="assisted-page-receipt" aria-label="错题本入本结果">
     <h4>{page.subject || '纸面作业'} · 已入错题本 {page.recognized_count} 道{page.expected_count != null && ` / 全页 ${page.expected_count} 道`}</h4>
     <p>{page.observation === 'completed_with_parent_explanation' && `${helpers[page.helper] || '家长'}讲解后完成`}{page.needs_independent_retest && ' · 待独立复测'}</p>
     {page.questions.length > 0 && <ol>{page.questions.map(q => <li key={q.mistake_id}>{q.section && `${q.section} `}{q.number != null && `第 ${q.number} 题　`}{q.question_text}
-      {!!q.corroborating_preview_ids?.length && <small className="assisted-page-source">从同次采集的 {q.corroborating_preview_ids.length} 张画面找回了完整题干。</small>}
+      {q.selected_text_spans?.length ? <small className="assisted-page-source">已在所选原页画面中核对题号、开头和后半题文。</small> : !!q.corroborating_preview_ids?.length && <small className="assisted-page-source">从同次采集的 {q.corroborating_preview_ids.length} 张画面找回了完整题干。</small>}
       {!!q.source_ids?.some(id => sources.has(id)) && <small className="assisted-page-source">采集时间　{q.source_ids.map(id => sources.get(id)).filter(Boolean).join('、')}</small>}</li>)}</ol>}
     {!!page.partial_questions?.length && <section aria-label="读到的题干片段"><h5>读到的题干片段</h5>
       <ul>{page.partial_questions.map(p => <li key={p.partial_id}>{p.number != null && `第 ${p.number} 题　`}{p.observed_text}
         <small className="assisted-page-source">{p.missing.map(code => missingParts[code] || '待核对原卷').join(' · ')}</small>
-        {p.possible_printed_reading && <details><summary>其他画面读到了相似题文，点开与原卷核对</summary>
+        {p.possible_printed_reading?.recapture_overlap && <p>请补拍原卷第 {p.possible_printed_reading.number} 题的题号和开头，并在同一画面带上「{p.possible_printed_reading.recapture_overlap}」。</p>}
+        {p.possible_printed_reading?.recapture_overlap && <PrintedRecapture page={page} partialId={p.partial_id} request={request} refresh={refresh}/>}
+        <CloudReadings readings={p.cloud_readings}/>{p.possible_printed_reading && <details><summary>其他画面读到了相似题文，点开与原卷核对</summary>
           <p>{p.possible_printed_reading.question_text}</p>
           <small>{p.possible_printed_reading.source_ids.length} 张画面的读值一致，是否属于本页仍待核对。</small>
         </details>}</li>)}</ul></section>}
     {!!page.written_response_candidates?.length && <section aria-label="纸面作答待核对"><h5>纸面作答待核对</h5>
-      <ul>{page.written_response_candidates.map((line, index) => <li key={index}>{line.text}
+      <ul>{page.written_response_candidates.map((line, index) => <li key={line.line_key ?? index} data-review-line={line.line_key}>{line.text}
         <small className="assisted-page-source">{line.binding === 'question' && line.number != null ? `第 ${line.number} 题` : line.region_question ? `位于第 ${line.region_question.number} 题下方，读数待核对` : '所属题目待核对'}
           {line.binding === 'question' && line.binding_basis === 'same_frame_print_and_work_region' && '下方的算式'}
           {line.binding_basis === 'same_frame_reread_segment' && '下方的算式（已按笔迹区域复读）'}
@@ -99,8 +331,21 @@ function PageReceipt({ page }: { page: Page }) {
         {line.agreed_equation && line.disputed_component === 'unit' && <small className="assisted-page-source">数与算符复读一致　{line.agreed_equation} · 单位待核对</small>}
         {line.notation_reread?.review_required && <small className="assisted-page-source">局部复读为 {line.notation_reread.text}，其中「{line.notation_reread.original_symbol}」也可能是「{line.notation_reread.alternate_symbol}」，请对照原卷确认。</small>}
         {line.operator_reread?.review_required && <small className="assisted-page-source">运算符待核对，同一处笔迹读作「{[line.operator_reread.original_symbol, ...line.operator_reread.alternate_symbols].join('」「')}」。</small>}
+        {line.boundary_review && <small className="assisted-page-source">这行位于第 {line.boundary_review.preceding_number}、{line.boundary_review.following_number} 题交界，补拍时请带上两道题的题号。</small>}
+        <CloudReadings readings={line.cloud_readings}/><FocusHint focus={line.review_focus}/>
         {line.alternative_readings?.map(r => <small key={r.text} className="assisted-page-source">其他帧读作　{r.text}</small>)}
-        {line.source_line_readings?.map(r => <small key={r.text} className="assisted-page-source">原图整行读作　{r.text}</small>)}</li>)}</ul></section>}
+        {line.source_line_readings?.map(r => <small key={r.text} className="assisted-page-source">原图整行读作　{r.text}</small>)}
+        {(line.parent_review || line.review_focus || line.reading_conflict || line.notation_uncertain || line.operator_reread || line.binding === 'page_only') &&
+          <ParentRowReview key={`${line.line_key}:${line.parent_review_revision}`} row={line} page={page} initial={line.text} request={request} refresh={refresh} onReviewed={onReviewed}/>}
+      </li>)}</ul></section>}
+    {[...pending].map(([id,entry]) => {
+      const label = [entry.work.length ? `作答第 ${entry.work.join('、')} 行` : '',
+        entry.printed.length ? `题干片段 ${entry.printed.join('、')}` : ''].filter(Boolean).join('和')
+      return <CloudPaperRecheck key={id} childId={page.child_id} sourceId={id} label={label} request={request} refresh={refresh}/>
+    })}
+    {!!page.unmatched_cloud_work?.length && <p>还有 {page.unmatched_cloud_work.reduce((sum,r)=>sum+r.count,0)} 处云端读值无法与单行笔迹对齐。请单独补拍有分歧的算式。</p>}
+    {!!page.detached_parent_reviews?.length && <section aria-label="较早笔迹的家长核对"><h5>较早笔迹的家长核对</h5>
+      {page.detached_parent_reviews.map(r=><ParentRowReview key={`${r.line_key}:${r.parent_review_revision}`} row={r} page={page} initial="" detached request={request} refresh={refresh} onReviewed={onReviewed}/>)}</section>}
     {page.complete ? <p>已核齐本页题目。</p> : <><strong>待补录</strong>
       {page.pending.length > 0 ? <ul>{page.pending.map((p, i) => <li key={i}>{p.section && `${p.section} `}{p.number != null && `第 ${p.number} 题 · `}{pendingReasons[p.reason] ?? '请核对原卷，补充能看清题干和题号的采集记录'}</li>)}</ul> : <p>请核对原卷，补充清晰的采集记录。</p>}</>}
   </article>
@@ -259,23 +504,43 @@ function PageDesk({ child, request, today }: { child: ChildProfile; request: Req
   const history = useRead<{ items: Page[] }>(request, `${base}/assisted-pages`, revision)
   const [session, setSession] = useState('')
   const [page, setPage] = useState('')
+  const desk = useRef<HTMLDivElement>(null)
+  const reviewedLines = useRef(new Map<string, string>())
+  const returnToLine = useRef<{pageId: string; lineKey: string} | null>(null)
+  function selectReceipt(id: string) {
+    if (page === id) return
+    const lineKey = reviewedLines.current.get(id)
+    returnToLine.current = page && lineKey ? {pageId: id, lineKey} : null
+    setPage(id)
+  }
   const receipt = useRead<Page>(request, page ? `${base}/assisted-pages/${encodeURIComponent(page)}` : '', revision)
   const available = [...(sessions.data?.sessions ?? [])]
   if (today && !available.some(s => s.session_id === today.session_id)) available.unshift(today)
   const selectedSession = available.find(s => s.session_id === session)?.session_id ?? available[0]?.session_id ?? ''
   const receiptInScope = receipt.data?.child_id === child.child_id && receipt.data?.page_id === page
-  return <div className="assisted-page-desk">
+  useLayoutEffect(() => {
+    const destination = returnToLine.current
+    if (!receiptInScope || destination?.pageId !== page) return
+    returnToLine.current = null
+    const row = Array.from(desk.current?.querySelectorAll<HTMLElement>('[data-review-line]') ?? [])
+      .find(node => node.dataset.reviewLine === destination.lineKey)
+    if (!row) return
+    const rect = row.getBoundingClientRect()
+    if (rect.top < 0 || rect.bottom > window.innerHeight) row.scrollIntoView({block:'center',behavior:'auto'})
+  }, [page, receiptInScope, receipt.data])
+  return <div className="assisted-page-desk" ref={desk}>
     {sessions.failed && <Retry onClick={sessions.retry}>作业日期列表读取失败。</Retry>}
     {selectedSession ? <><label>选择作业日期<select value={selectedSession} onChange={e => setSession(e.target.value)}>
       {available.map(s => <option key={s.session_id} value={s.session_id}>{time(s.started_at)}{s.status === 'active' ? ' · 进行中' : ''}</option>)}</select></label>
-      <PageForm key={selectedSession} child={child} base={base} session={selectedSession} request={request} onSaved={id => { setPage(id); refresh(n => n + 1) }}/></>
+      <PageForm key={selectedSession} child={child} base={base} session={selectedSession} request={request} onSaved={id => { returnToLine.current = null; setPage(id); refresh(n => n + 1) }}/></>
     : sessions.data ? <p>还没有可录入的纸面作业。</p> : !sessions.failed && <p role="status">正在读取作业日期…</p>}
     <h4>已提交的纸面作业</h4>
     {history.failed ? <Retry onClick={history.retry}>入本记录读取失败。</Retry> : !history.data ? <p role="status">正在读取入本记录…</p> :
       history.data.items.length ? <div className="assisted-page-actions">{history.data.items.filter(p => p.child_id === child.child_id).map(p =>
-        <button type="button" className="secondary-button" aria-pressed={p.page_id === page} key={p.page_id} onClick={() => setPage(p.page_id)}>{time(p.created_at)} · {p.subject || '纸面作业'} · 已入 {p.recognized_count} 道</button>)}</div> : <p>尚未提交过纸面作业。</p>}
+        <button type="button" className="secondary-button" aria-pressed={p.page_id === page} key={p.page_id} onClick={() => selectReceipt(p.page_id)}>{time(p.created_at)} · {p.subject || '纸面作业'} · 已入 {p.recognized_count} 道</button>)}</div> : <p>尚未提交过纸面作业。</p>}
     {page && (receipt.failed || (receipt.data && !receiptInScope) ? <Retry onClick={receipt.retry}>暂时无法核对保存结果。</Retry> : receipt.data && receiptInScope ?
-      <><PageReceipt page={receipt.data}/><RecheckPaper key={page} page={receipt.data} base={base} request={request} onSaved={() => refresh(n => n + 1)}/></> : <p role="status">正在从错题本核对题目…</p>)}
+      <><PageReceipt page={receipt.data} request={request} refresh={() => refresh(n => n + 1)}
+        onReviewed={lineKey => reviewedLines.current.set(page, lineKey)}/><RecheckPaper key={page} page={receipt.data} base={base} request={request} onSaved={() => refresh(n => n + 1)}/></> : <p role="status">正在从错题本核对题目…</p>)}
     <button className="secondary-button" type="button" onClick={() => refresh(n => n + 1)}>刷新入本记录</button>
   </div>
 }

@@ -120,3 +120,37 @@ def test_old_missing_geometry_remains_a_single_frame():
                 json.dumps({**source, 'frame_size': [0, 0]})):
         assert stored_observation(raw, digest) is None
     assert stored_observation(json.dumps(source), 'other source') is None
+
+
+@pytest.mark.parametrize('case', ['separate_to_full','full_to_separate','reversed_words','operand_changed','outside_row','mixed_frames','joined_digits'])
+def test_exact_printed_segmentation_uses_the_original_baseline_and_polygons(case):
+    from home_study_agent.document_text_continuity import _combine_readings
+    import numpy as np
+    # The page is upside down in original camera coordinates, as it often is
+    # while the child's book faces the child.
+    def line(text, x, right, y, source):
+        return dict(text=text, canonical_polygon=[[right,y+.02],[x,y+.02],[x,y],[right,y]],
+                    confidence=.98, preview_id=source, conflict=False)
+    left='学校组织了六个班的同学'
+    right='参加植树活动。'
+    parts=[line(left,.4,.8,.45,'pieces'),line(right,.2,.4,.45,'pieces')]
+    whole=[line(left+right,.2,.8,.45,'whole')]
+    if case == 'reversed_words':
+        whole[0]['text'] = right+left
+    if case == 'operand_changed':
+        whole[0]['text'] = (left+right).replace('六','七')
+    if case == 'mixed_frames':
+        parts[1]['preview_id'] = 'other-image'
+    if case == 'joined_digits':
+        parts[0]['text'] += '12'
+        parts[1]['text'] = '34' + right
+        whole[0]['text'] = left+'1234'+right
+    if case == 'outside_row':
+        parts[1] = line(right,.2,.4,.55,'pieces')
+    previous,current = (whole,parts) if case=='full_to_separate' else (parts,whole)
+    kept,separate = _combine_readings(previous,current,[[0,0],[1,0],[1,1],[0,1]],np.ones(2))
+    if case in {'full_to_separate','separate_to_full'}:
+        assert not separate and kept == current
+        assert all(l['corroborating_preview_ids'] == [previous[0]['preview_id']] for l in kept)
+    else:
+        assert not any('corroborating_preview_ids' in l for l in kept)
