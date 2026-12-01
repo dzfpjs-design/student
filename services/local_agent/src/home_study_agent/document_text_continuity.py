@@ -1,0 +1,241 @@
+"""Source-preserving OCR reading views when a pixel registration is unavailable."""
+from collections import Counter
+import json
+from math import atan2, degrees, hypot
+import re
+
+import cv2
+import numpy as np
+
+from .document_preview_accumulator import MAX_LINES, _scale, partition_registered_observations
+from .document_text_overlap import polygon_intersections, text_key
+from .document_visual_registration import (
+    _body_corroboration, _body_readings, _incompatible_readings, _registration_support, _similarity_least_squares,
+)
+
+
+METHOD = 'ocr_text_geometry_v1'
+# A reading view is a new direct comparison of original observations. Never
+# project coordinates from an earlier view, even on a long continuous capture.
+MAX_PRIOR_FRAMES = 3
+_STOP_STATUSES = {'conflicting_page', 'ambiguous_anchor', 'pose_outside_limits', 'holdout_unstable',
+                  'unconfirmed_alignment'}
+
+
+def stored_observation(raw, digest):
+    """Older previews may have only text, or incomplete geometry after recovery."""
+    if not raw:
+        return None
+    try:
+        frame = json.loads(raw)
+        if not isinstance(frame, dict) or frame.get('frame_sha256') != digest:
+            return None
+        size = np.asarray(frame['frame_size'], dtype=float)
+        lines = frame['lines']
+        if size.shape != (2,) or not np.isfinite(size).all() or np.any(size <= 0) or not 0 < len(lines) <= MAX_LINES:
+            return None
+        shapes = np.asarray([l['original_polygon'] for l in lines], dtype=float)
+        confidence = np.asarray([l['confidence'] for l in lines], dtype=float)
+        if (shapes.shape != (len(lines), 4, 2) or not np.isfinite(shapes).all() or np.any((shapes < 0) | (shapes > 1))
+                or not np.isfinite(confidence).all() or np.any((confidence < 0) | (confidence > 1))
+                or any(not isinstance(l['text'], str) or not isinstance(l['confidence'], (int, float)) for l in lines)):
+            return None
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+    return frame
+
+
+def _distinct_body_centres(readings, scale):
+    counts = Counter(text for text, _ in readings)
+    return {text: polygon.mean(axis=0) * scale for text, polygon in readings if counts[text] == 1
+            and sum(c.isalnum() for c in text) >= 8 and len({c.casefold() for c in text if c.isalnum()}) >= 4}
+
+
+def fit_text_observations(anchor, frame):
+    """Return a text-coordinate candidate, never a receipt for physical identity."""
+    if not anchor or not frame or anchor['frame_sha256'] == frame['frame_sha256']:
+        return None
+    fixed_scale, moving_scale = _scale(anchor), _scale(frame)
+    if abs((moving_scale[0] / moving_scale[1]) / (fixed_scale[0] / fixed_scale[1]) - 1) > .05:
+        return None
+    previous, current = _body_readings(anchor), _body_readings(frame)
+    fixed = _distinct_body_centres(previous, fixed_scale)
+    moving = _distinct_body_centres(current, moving_scale)
+    keys = sorted(fixed.keys() & moving.keys())
+    if len(keys) < 6:
+        return None
+    target = np.array([fixed[key] for key in keys])
+    source = np.array([moving[key] for key in keys])
+    matrix, mask = cv2.estimateAffinePartial2D(source, target, method=cv2.RANSAC, ransacReprojThreshold=.004)
+    if matrix is None or mask is None or not np.isfinite(matrix).all():
+        return None
+    inliers = mask.ravel().astype(bool)
+    if inliers.sum() < 6 or inliers.mean() < .80:
+        return None
+    # Six copies of one numbered instruction are a form, even at distinct locations.
+    if len({re.sub(r'\d+', '#', key.casefold()) for key, use in zip(keys, inliers) if use}) < 4:
+        return None
+    length = hypot(matrix[0, 0], matrix[1, 0])
+    angle = abs(degrees(atan2(matrix[1, 0], matrix[0, 0])))
+    shift = np.linalg.norm(matrix[:, :2] @ (moving_scale / 2) + matrix[:, 2] - fixed_scale / 2)
+    if not .9 <= length <= 1.1 or angle > 5 or shift > .08:
+        return None
+    source, target = source[inliers], target[inliers]
+    if not _registration_support(source, moving_scale) or not _registration_support(target, fixed_scale):
+        return None
+    midpoint = (source.min(axis=0) + source.max(axis=0)) / 2
+    cells = (source[:, 0] > midpoint[0]).astype(int) + 2 * (source[:, 1] > midpoint[1])
+    occupied = np.unique(cells)
+    if len(occupied) < 3:
+        return None
+    worst = 0.
+    for cell in occupied:
+        training = cells != cell
+        if training.sum() < 3:
+            return None
+        fold = _similarity_least_squares(source[training], target[training])
+        if fold is None:
+            return None
+        error = np.linalg.norm(source[~training] @ fold[:, :2].T + fold[:, 2] - target[~training], axis=1)
+        worst = max(worst, float(error.max()))
+    if worst > .004:
+        return None
+    aligned = _body_readings(frame, matrix, fixed_scale)
+    evidence = {}
+    if not _body_corroboration(previous, aligned, fixed_scale, evidence) or _incompatible_readings(previous, aligned):
+        return None
+    # The support is the actual ink area of the agreeing rows. Extrapolation
+    # to a distant adjoining page cannot earn a historical line a position.
+    by_key = {key: polygon for key, polygon in previous if key in fixed}
+    checked = {k for k, use in zip(keys, inliers) if use}
+    matched = [by_key[k] for k, polygon in aligned if k in checked
+               and np.max(np.linalg.norm((polygon - by_key[k]) * fixed_scale, axis=1)) <= .020]
+    support = cv2.convexHull(np.float32(matched).reshape(-1, 2)).reshape(-1, 2)
+    evidence.update(support_polygon=support.tolist(), method=METHOD, status='candidate', anchor_frame_sha256=anchor['frame_sha256'],
+                    source_frame_sha256=frame['frame_sha256'], holdout_regions=len(occupied),
+                    holdout_max_diagonal=round(worst, 6))
+    return matrix, evidence
+
+
+def _combine_readings(previous, incoming, support, scale):
+    """Display a competing value only on a well-supported one-to-one region."""
+    intersections, old_areas, new_areas = polygon_intersections(previous, incoming)
+    smaller = np.minimum(new_areas[:, None], old_areas)
+    larger = np.maximum(new_areas[:, None], old_areas)
+    # Any appreciable overlap makes a partly covered reading ambiguous. A
+    # conflict requires a much stricter near-complete footprint in BOTH frames.
+    neighbours = (smaller > 0) & (intersections >= .20 * smaller)
+    comparable = (larger > 0) & (intersections >= .70 * larger)
+    new_keys = [text_key(line['text']) for line in incoming]
+    hull = np.float32(np.asarray(support) * scale)
+    kept, separate = list(incoming), []
+    for o, source in enumerate(previous):
+        line = {**source, 'status': 'historical'}
+        key = text_key(line['text'])
+        if any(key == new_keys[n] for n in np.flatnonzero(comparable[:, o])):
+            continue
+        shape = np.asarray(line['canonical_polygon']) * scale
+        nearby = np.flatnonzero(neighbours[:, o])
+        if line['confidence'] < .9:
+            reason = 'low_ocr_confidence'
+        elif (cv2.pointPolygonTest(hull, tuple(shape.mean(0)), True) < -.025
+              or any(cv2.pointPolygonTest(hull, tuple(point), True) < -.055 for point in shape)):
+            reason = 'outside_text_support'
+        elif not len(nearby):
+            kept.append(line)
+            continue
+        else:
+            strong = np.flatnonzero(comparable[:, o])
+            if len(strong) == 1:
+                n = int(strong[0])
+                other = new_keys[n]
+                if comparable[n].sum() == 1 and incoming[n]['confidence'] >= .9:
+                    # Only the exact observed longer printed reading may supply
+                    # its missing suffix/prefix. A change to a numeric answer
+                    # remains a competing reading even if one value is a prefix.
+                    if (min(len(key), len(other)) >= 8 and (key in other or other in key)
+                            and not (key.isdecimal() or other.isdecimal())):
+                        longer, shorter = sorted((key, other), key=len, reverse=True)
+                        extra = longer.replace(shorter, '', 1)
+                        if not any(c.isdigit() for c in extra):
+                            if longer == key and any(c.isalnum() for c in extra):
+                                kept.append(line)
+                            continue
+                    incoming[n]['conflict'] = line['conflict'] = True
+                    kept.append(line)
+                    continue
+            reason = 'ambiguous_text_overlap'
+        line.pop('canonical_polygon')
+        separate.append({**line, 'reason': reason})
+    return kept, separate
+
+
+def _reading_view(sources):
+    anchor_id, anchor = sources[0]
+    lines, _ = partition_registered_observations(anchor_id, anchor)
+    unmapped, comparisons = [], []
+    for source_id, frame in sources[1:]:
+        match = fit_text_observations(anchor, frame)
+        if match is None:
+            return None
+        matrix, evidence = match
+        mapped, outside = partition_registered_observations(source_id, frame, anchor=anchor, matrix=matrix)
+        if not mapped:
+            return None
+        lines, uncertain = _combine_readings(lines, mapped, evidence['support_polygon'], _scale(anchor))
+        unmapped.extend(uncertain)
+        if source_id != sources[-1][0]:
+            for line in outside:
+                line['status'] = 'historical'
+        unmapped.extend(outside)
+        if lines is None or len(lines) + len(unmapped) > MAX_LINES:
+            return None
+        comparisons.append({**evidence, 'source_preview_id': source_id})
+    lines.sort(key=lambda line: (round(min(y for _, y in line['canonical_polygon']), 2),
+                                 min(x for x, _ in line['canonical_polygon'])))
+    return {**comparisons[-1], 'anchor_preview_id': anchor_id, 'frame_count': len(sources),
+            'comparisons': comparisons, 'lines': lines, 'unmapped_lines': unmapped}
+
+
+def attach_text_continuity(connection, scope, page_token, preview_id, frame, draft, observed_at, *, before_rowid=None):
+    """Read a bounded contiguous capture window, always inside the same user's page scope."""
+    if (not frame or not page_token or draft.get('merged') or draft.get('reason') not in
+            {'insufficient_anchors', 'anchor_started'} or (draft.get('registration') or {}).get('status') in _STOP_STATUSES):
+        return
+    session_id, child_id, phase, lease, generation = scope
+    parameters = (phase, lease, generation, page_token, observed_at, session_id, child_id)
+    before = ''
+    if before_rowid is not None:
+        before = ' AND rowid < ?'
+        parameters += (before_rowid,)
+    rows = connection.execute(f"""SELECT preview_id,frame_sha256,
+        CASE WHEN phase=? AND lease_id=? AND monitor_generation=? AND page_token=? THEN geometry_json END AS geometry_json,
+        (julianday(?) - julianday(created_at)) * 86400 AS age_seconds,
+        json_extract(page_draft_json,'$.reason') AS reason,
+        json_extract(page_draft_json,'$.registration.status') AS visual_status FROM document_ocr_preview
+        WHERE session_id=? AND child_id=?
+        {before} ORDER BY rowid DESC LIMIT ?""", (*parameters, MAX_PRIOR_FRAMES))
+    sources = [(preview_id, frame)]
+    seen_hashes = {frame['frame_sha256']}
+    for row in rows:
+        if (row['age_seconds'] is None or not 0 <= row['age_seconds'] <= 300
+                or not row['geometry_json']):
+            break
+        if row['frame_sha256'] == frame['frame_sha256']:
+            return
+        if row['frame_sha256'] in seen_hashes:
+            break
+        prior = stored_observation(row['geometry_json'], row['frame_sha256'])
+        if prior is None:
+            break
+        sources.insert(0, (row['preview_id'], prior))
+        seen_hashes.add(row['frame_sha256'])
+        # A conflict starts a new reference. It cannot connect to anything earlier.
+        if row['visual_status'] in _STOP_STATUSES or row['reason'] == 'conflicting_page':
+            break
+    while len(sources) >= 2:
+        view = _reading_view(sources)
+        if view:
+            draft['text_continuity'] = view
+            return
+        sources.pop(0)

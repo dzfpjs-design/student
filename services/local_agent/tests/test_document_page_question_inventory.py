@@ -406,6 +406,19 @@ def test_publisher_example_headings_without_punctuation_are_true_structural_boun
     assert not printed_example_heading('例2个符合条件的项目')
 
 
+def test_decimal_example_number_touches_a_quantified_start_without_consuming_it():
+    from home_study_agent.document_page_question_inventory import printed_example_heading
+    for title,body,number in [('例７','一盒粉笔',7),('例题12','十二支彩笔',12)]:
+        assert printed_example_heading(title+body)==(number,len(title))
+    for ambiguous in ('例1001一盒粉笔','例3十二、练习','例三2个盒子','请举例7一件物品'):
+        assert printed_example_heading(ambiguous) is None
+    prompt='例7一盒粉笔有24支，分给每组4支。\n能分给多少组？'
+    data=inventory_page_questions([source('full',[('fragment',prompt,True)])])
+    assert [(q['number'],q['question_text']) for q in data['questions']]==[(7,prompt)]
+    partial=source('tail',[('fragment','能分给多少组？',True)])
+    assert not inventory_page_questions([partial],expected_question_numbers=[7])['questions']
+
+
 def test_single_receipt_geometric_resegmentation_of_two_publisher_examples_with_soft_wraps():
     # Invented examples share only the structure, never content from a household.
     q3='例3小林与4名同学比赛，四位同学的成绩是71分、76\n分、83分、89分。小林比五人的平均成绩高6分，他排第几名？'

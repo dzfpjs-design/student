@@ -14,11 +14,20 @@ type Page = {
   page_id: string; child_id: string; session_id: string; subject: string; helper: Helper
   expected_count: number | null; recognized_count: number; complete: boolean; created_at: string
   needs_independent_retest: boolean; observation: string
+  preview_ids?: string[]; artifact_id?: string | null; expected_question_numbers?: number[]; parent_confirms_same_page?: boolean
   sources?: { source_id: string; created_at: string }[]
-  questions: { mistake_id: string; number: number | null; section: string; question_text: string; source_ids?: string[] }[]
+  questions: { mistake_id: string; number: number | null; section: string; question_text: string; corroborating_preview_ids?: string[]; source_ids?: string[] }[]
   pending: { reason: string; number?: number | null; section?: string }[]
-  partial_questions?: { partial_id: string; observed_text: string; missing: string[]; number?: number | null }[]
-  written_response_candidates?: { text: string; basis: string; binding: string; binding_basis?: string; authorship?: string; number?: number | null; reading_conflict?: boolean; notation_uncertain?: boolean; region_question?: { number: number; section: string }; alternative_readings?: { text: string }[]; source_line_readings?: { text: string }[] }[]
+  partial_questions?: { partial_id: string; observed_text: string; missing: string[]; number?: number | null
+    possible_printed_reading?: { number: number; question_text: string; source_ids: string[]; page_association: 'unconfirmed' } }[]
+  written_response_candidates?: {
+    text: string; basis: string; binding: string; binding_basis?: string; authorship?: string; number?: number | null
+    reading_conflict?: boolean; notation_uncertain?: boolean; agreed_equation?: string; disputed_component?: 'unit'
+    region_question?: { number: number; section: string }; alternative_readings?: { text: string }[]
+    source_line_readings?: { text: string }[]
+    notation_reread?: { text: string; original_symbol: string; alternate_symbol: string; review_required: boolean }
+    operator_reread?: { original_symbol: string; alternate_symbols: string[]; review_required: boolean }
+  }[]
 }
 const helpers = { mother: '妈妈', father: '爸爸', guardian: '家长' }
 const time = (value: string): string => new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
@@ -48,6 +57,7 @@ const pendingReasons: Record<string, string> = {
   incomplete_course_question: '课程练习的题文不完整', structured_reading_unavailable: '采集记录里还没有可核对的完整题目',
   orphan_subquestion: '小问缺少对应的大题题干', shared_exercise_boundary: '相邻题目的分界需要核对',
   unresolved_fragment: '有一段文字尚未匹配到题目', unconfirmed_fragment: '有一段题文缺少足够的来源支持',
+  historical_support_unavailable: '先前补入的题干需要重新核对，已暂停复测',
   conflicting_readings: '不同采集记录的题文有出入', conflicting_question: '新读到的题文与已入本内容有出入',
   incomplete_question: '题干有缺失', expected_question_unresolved: '还缺完整的题目文字',
   expected_count_mismatch: '已识别数量与本页总题数不符', expected_numbers_mismatch: '已识别题号与原卷不符',
@@ -67,19 +77,28 @@ function PageReceipt({ page }: { page: Page }) {
     <h4>{page.subject || '纸面作业'} · 已入错题本 {page.recognized_count} 道{page.expected_count != null && ` / 全页 ${page.expected_count} 道`}</h4>
     <p>{page.observation === 'completed_with_parent_explanation' && `${helpers[page.helper] || '家长'}讲解后完成`}{page.needs_independent_retest && ' · 待独立复测'}</p>
     {page.questions.length > 0 && <ol>{page.questions.map(q => <li key={q.mistake_id}>{q.section && `${q.section} `}{q.number != null && `第 ${q.number} 题　`}{q.question_text}
+      {!!q.corroborating_preview_ids?.length && <small className="assisted-page-source">从同次采集的 {q.corroborating_preview_ids.length} 张画面找回了完整题干。</small>}
       {!!q.source_ids?.some(id => sources.has(id)) && <small className="assisted-page-source">采集时间　{q.source_ids.map(id => sources.get(id)).filter(Boolean).join('、')}</small>}</li>)}</ol>}
     {!!page.partial_questions?.length && <section aria-label="读到的题干片段"><h5>读到的题干片段</h5>
       <ul>{page.partial_questions.map(p => <li key={p.partial_id}>{p.number != null && `第 ${p.number} 题　`}{p.observed_text}
-        <small className="assisted-page-source">{p.missing.map(code => missingParts[code] || '待核对原卷').join(' · ')}</small></li>)}</ul></section>}
+        <small className="assisted-page-source">{p.missing.map(code => missingParts[code] || '待核对原卷').join(' · ')}</small>
+        {p.possible_printed_reading && <details><summary>其他画面读到了相似题文，点开与原卷核对</summary>
+          <p>{p.possible_printed_reading.question_text}</p>
+          <small>{p.possible_printed_reading.source_ids.length} 张画面的读值一致，是否属于本页仍待核对。</small>
+        </details>}</li>)}</ul></section>}
     {!!page.written_response_candidates?.length && <section aria-label="纸面作答待核对"><h5>纸面作答待核对</h5>
       <ul>{page.written_response_candidates.map((line, index) => <li key={index}>{line.text}
         <small className="assisted-page-source">{line.binding === 'question' && line.number != null ? `第 ${line.number} 题` : line.region_question ? `位于第 ${line.region_question.number} 题下方，读数待核对` : '所属题目待核对'}
           {line.binding === 'question' && line.binding_basis === 'same_frame_print_and_work_region' && '下方的算式'}
+          {line.binding_basis === 'same_frame_reread_segment' && '下方的算式（已按笔迹区域复读）'}
           {line.binding_basis === 'corroborated_print_and_work_region' && '下方的算式（多帧核对）'}
           {line.authorship === 'unverified' && ' · 书写者待核对'}
           {' · '}{line.basis === 'separate_ink' ? '按笔迹颜色识别' : '按书写位置识别'}
           {line.reading_conflict && ' · 同一处笔迹有不同读数'}
           {line.notation_uncertain && ' · 算式符号待核对'}</small>
+        {line.agreed_equation && line.disputed_component === 'unit' && <small className="assisted-page-source">数与算符复读一致　{line.agreed_equation} · 单位待核对</small>}
+        {line.notation_reread?.review_required && <small className="assisted-page-source">局部复读为 {line.notation_reread.text}，其中「{line.notation_reread.original_symbol}」也可能是「{line.notation_reread.alternate_symbol}」，请对照原卷确认。</small>}
+        {line.operator_reread?.review_required && <small className="assisted-page-source">运算符待核对，同一处笔迹读作「{[line.operator_reread.original_symbol, ...line.operator_reread.alternate_symbols].join('」「')}」。</small>}
         {line.alternative_readings?.map(r => <small key={r.text} className="assisted-page-source">其他帧读作　{r.text}</small>)}
         {line.source_line_readings?.map(r => <small key={r.text} className="assisted-page-source">原图整行读作　{r.text}</small>)}</li>)}</ul></section>}
     {page.complete ? <p>已核齐本页题目。</p> : <><strong>待补录</strong>
@@ -198,6 +217,41 @@ function PageForm({ child, session, base, request, onSaved }: {
   </form>
 }
 
+function RecheckPaper({ page, base, request, onSaved }: { page: Page; base: string; request: Request; onSaved: () => void }) {
+  const [status, setStatus] = useState<'idle' | 'saving' | 'failed'>('idle')
+  const pending = useRef(false)
+  const action = useRef<string | undefined>(undefined)
+  const mounted = useRef(true)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  if (!page.preview_ids?.length && !page.artifact_id) return null
+  async function recheck() {
+    if (pending.current) return
+    pending.current = true
+    setStatus('saving')
+    try {
+      action.current ??= crypto.randomUUID()
+      const body = { session_id: page.session_id, preview_ids: page.preview_ids ?? [], artifact_id: page.artifact_id,
+        expected_count: page.expected_count, expected_question_numbers: page.expected_question_numbers ?? [],
+        whole_page_assisted: true, parent_confirms_same_page: page.parent_confirms_same_page === true,
+        helper: page.helper, subject: page.subject, client_action_id: action.current }
+      const saved = await request<Page>(`${base}/assisted-pages`, { method: 'POST', body: JSON.stringify(body) })
+      if (saved.page_id !== page.page_id || saved.child_id !== page.child_id || saved.session_id !== page.session_id) throw Error('scope')
+      if (mounted.current) {
+        action.current = undefined
+        setStatus('idle')
+        onSaved()
+      }
+    } catch {
+      if (mounted.current) setStatus('failed')
+    } finally {
+      pending.current = false
+    }
+  }
+  return <><button type="button" className="secondary-button" disabled={status === 'saving'} onClick={recheck}>
+    {status === 'saving' ? '正在核对已保存的采集…' : '用已保存的采集重新核对本页'}
+  </button>{status === 'failed' && <p role="alert">核对结果暂未读回，可以重试。</p>}</>
+}
+
 function PageDesk({ child, request, today }: { child: ChildProfile; request: Request; today?: Session }) {
   const base = `/v1/parent/children/${encodeURIComponent(child.child_id)}/mistake-learning`
   const [revision, refresh] = useState(0)
@@ -221,7 +275,7 @@ function PageDesk({ child, request, today }: { child: ChildProfile; request: Req
       history.data.items.length ? <div className="assisted-page-actions">{history.data.items.filter(p => p.child_id === child.child_id).map(p =>
         <button type="button" className="secondary-button" aria-pressed={p.page_id === page} key={p.page_id} onClick={() => setPage(p.page_id)}>{time(p.created_at)} · {p.subject || '纸面作业'} · 已入 {p.recognized_count} 道</button>)}</div> : <p>尚未提交过纸面作业。</p>}
     {page && (receipt.failed || (receipt.data && !receiptInScope) ? <Retry onClick={receipt.retry}>暂时无法核对保存结果。</Retry> : receipt.data && receiptInScope ?
-      <PageReceipt page={receipt.data}/> : <p role="status">正在从错题本核对题目…</p>)}
+      <><PageReceipt page={receipt.data}/><RecheckPaper key={page} page={receipt.data} base={base} request={request} onSaved={() => refresh(n => n + 1)}/></> : <p role="status">正在从错题本核对题目…</p>)}
     <button className="secondary-button" type="button" onClick={() => refresh(n => n + 1)}>刷新入本记录</button>
   </div>
 }

@@ -1382,12 +1382,12 @@ export function ContinuousDocumentMonitor({
               <button className="secondary-button" onClick={refreshLocalPreviews}>刷新预览记录</button>}
             {localPreviewHistory.items.map(item => <details key={item.preview_id}>
               <summary><time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString()}</time> · {item.question_count} 个题目候选</summary>
-              {item.page_draft?.lines.length ? <DocumentPageDraft draft={item.page_draft} />
+              {item.page_draft && (item.page_draft.lines.length > 0 || (item.page_draft.text_continuity?.lines.length ?? 0) > 0) ? <DocumentPageDraft draft={item.page_draft} />
                 : <div className="document-ocr-preview-text">{item.text || '这次未读出可核对的文字。'}</div>}
               {item.page_draft && item.page_draft.lines.length > 0 && ['source_limit', 'line_limit'].includes(item.page_draft.reason) && <>
                 <div className="document-ocr-preview-text">{item.text || '这次未读出可核对的文字。'}</div>
               </>}
-              {item.page_draft && !item.page_draft.lines.length && item.text && <small>本次文字缺少可配准的位置来源，单独保留，未参与跨帧累计。</small>}
+              {item.page_draft && !item.page_draft.lines.length && !item.page_draft.text_continuity?.lines.length && item.text && <small>本次文字缺少可配准的位置来源，单独保留，未参与跨帧累计。</small>}
             </details>)}
           </section>}
         {cloudFeedback && <div aria-label="云端页面解析">

@@ -10,13 +10,17 @@ import numpy as np
 class PageLighting(NamedTuple):
     background: np.ndarray
     ink_centers: np.ndarray
+    gain_floor: int = 48
 
 
-def _deep_shadow_rows(sample: np.ndarray, background: np.ndarray) -> np.ndarray:
+def _deep_shadow_rows(sample: np.ndarray, background: np.ndarray, *, dim_scene: bool = False) -> np.ndarray:
     """Look for actual rows of strokes beyond a bright-side page boundary."""
     empty = np.empty((0, 2), np.float64)
-    dark_paper = (background >= 12) & (background < 35)
-    if np.count_nonzero(dark_paper) < sample.size * .05 or np.count_nonzero(background > 95) < sample.size * .10:
+    low, high = (8, 45) if dim_scene else (12, 35)
+    dark_paper = (background >= low) & (background < high)
+    if np.count_nonzero(dark_paper) < sample.size * .05:
+        return empty
+    if not dim_scene and np.count_nonzero(background > 95) < sample.size * .10:
         return empty
     smooth = cv2.medianBlur(sample, 3)
     noise = np.median(cv2.absdiff(sample, smooth)[dark_paper])
@@ -57,7 +61,22 @@ def estimate_page_lighting(gray: np.ndarray) -> PageLighting | None:
     # at bounded resolution, then apply the correction to full-resolution ink.
     background = cv2.morphologyEx(sample, cv2.MORPH_CLOSE, np.ones((17, 17), np.uint8))
     dim = (background >= 35) & (background <= 145)
-    deep_centers = _deep_shadow_rows(sample, background)
+    dim_scene = np.count_nonzero(background >= 64) < sample.size * .05
+    deep_centers = _deep_shadow_rows(sample, background, dim_scene=dim_scene)
+    gain_floor = 48
+    if dim_scene and len(deep_centers):
+        x, y = deep_centers.astype(int).T
+        levels = background[y, x]
+        near_black = levels[levels <= 16]
+        paper_level = float(np.percentile(background, 95))
+        # In a uniformly underexposed frame, or on the dark side of a dim
+        # sheet, actual printed rows may occupy the lowest four sensor bits.
+        # Require multiple aligned marks there before amplifying that range.
+        if (len(near_black) >= max(8, .25 * len(levels)) and
+                (paper_level <= 16 or paper_level >= 2 * np.median(near_black))):
+            gain_floor = max(6, round(paper_level * .30))
+        else:
+            deep_centers = np.empty((0, 2), np.float64)
     if np.count_nonzero(dim) < sample.size * .05 and not len(deep_centers):
         return None
     strokes = (dim & (cv2.subtract(background, sample) >= 12)).astype(np.uint8)
@@ -72,10 +91,10 @@ def estimate_page_lighting(gray: np.ndarray) -> PageLighting | None:
     # Points are in original camera coordinates so we can check whether a
     # bright rectangle chosen by the global threshold cuts off darker text.
     ink_centers *= [gray.shape[1] / sample.shape[1], gray.shape[0] / sample.shape[0]]
-    return PageLighting(cv2.GaussianBlur(background, (0, 0), 3), ink_centers)
+    return PageLighting(cv2.GaussianBlur(background, (0, 0), 3), ink_centers, gain_floor)
 
 
 def compensate_lighting(gray: np.ndarray, lighting: PageLighting) -> np.ndarray:
     field = cv2.resize(lighting.background, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR)
     # Bound gain in clipped blacks. Occlusion is still assessed on the unmodified image.
-    return cv2.divide(gray, np.maximum(field, 48), scale=222)
+    return cv2.divide(gray, np.maximum(field, lighting.gain_floor), scale=222)

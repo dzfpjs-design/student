@@ -57,14 +57,14 @@ class DocumentPreviewRecoveryService:
             child_id, lease_id, phase = DocumentOcrPreviewService._capture_scope(
                 connection, session_id, generation, expected_lease_id, expected_phase)
             scope = self._scope_digest(child_id, session_id, generation, lease_id, phase, page_token, inspection_turn_id)
-            saved = connection.execute('SELECT * FROM document_ocr_preview WHERE client_action_id=?',
+            saved = connection.execute('SELECT *,rowid AS capture_order FROM document_ocr_preview WHERE client_action_id=?',
                                        (client_action_id,)).fetchone()
             if saved is not None:
                 if ((saved['child_id'], saved['session_id'], saved['monitor_generation'], saved['lease_id'],
                      saved['phase'], saved['page_token'], saved['inspection_turn_id']) !=
                         (child_id, session_id, generation, lease_id, phase, page_token, inspection_turn_id)):
                     raise ValueError('DOCUMENT_PREVIEW_ACTION_CONFLICT')
-                return dict(status='saved', **result, preview=DocumentOcrPreviewService._readback(saved))
+                return dict(status='saved', **result, preview=DocumentOcrPreviewService._readback(connection, saved))
 
             fence = connection.execute('SELECT scope_digest FROM document_preview_recovery_fence WHERE request_digest=?',
                                        (digest,)).fetchone()

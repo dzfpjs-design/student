@@ -9,8 +9,8 @@ const draft: DocumentPreviewPageDraft = {
     conflict: i === 1, frame_sha256: 'a'.repeat(64), preview_id: `p${i}`, confidence: .97,
     original_polygon: [[0, 0], [1, 0], [1, .1], [0, .1]], canonical_polygon: [[0, 0], [1, 0], [1, .1], [0, .1]] }))
 }
+afterEach(cleanup)
 describe('accumulated paper text', () => {
-  afterEach(cleanup)
   it('shows both actual reads and distinguishes history and conflicts', () => {
     render(<DocumentPageDraft draft={draft} />)
     expect(screen.getByText('先前看清的第一题')).toBeTruthy()
@@ -51,4 +51,15 @@ describe('accumulated paper text', () => {
     expect(screen.getByText('2468÷2=1234')).toBeTruthy()
     expect(screen.getByText('墨迹复读，待核对 · 原识别：24682=1234')).toBeTruthy()
   })
+})
+
+it('shows a complementary observed line for a text-coordinate candidate without claiming pixel registration', () => {
+  const combined = [{...draft.lines[0], text:'上一帧可见的试题行',status:'historical' as const,conflict:false},
+    {...draft.lines[1], text:'本次看到的下一行',conflict:false}]
+  render(<DocumentPageDraft draft={{...draft,merged:false,text_continuity:{method:'ocr_text_geometry_v1',
+    status:'candidate',frame_count:2,lines:combined}}}/>)
+  expect(screen.getByText('按题文位置合看的草稿')).toBeTruthy()
+  expect(screen.getByText('上一帧可见的试题行')).toBeTruthy()
+  expect(screen.getByText('本次看到的下一行')).toBeTruthy()
+  expect(screen.queryByText('累计纸面文字，待核对')).toBeNull()
 })

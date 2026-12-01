@@ -84,7 +84,7 @@ def test_actual_contrast_features_compare_each_stroke_to_local_paper_and_ignore_
 @pytest.mark.parametrize('change,number,disputed',[
     ('none',1,False),('one_frame',None,False),('reused_hash',None,False),
     ('other_page',None,False),('wrong_column',None,False),('nearby_conflict',None,True),
-    ('noisy_neighbour',1,False),('printed_setup',None,False),('unverified_notation',None,False),
+    ('unit_conflict',None,True), ('noisy_neighbour',1,False),('printed_setup',None,False),('unverified_notation',None,False),
     ('another_number',None,False),('historical_unlabelled',None,False),
 ])
 def test_cross_frame_flat_writing_requires_independent_registered_print_and_readings(change,number,disputed):
@@ -109,6 +109,10 @@ def test_cross_frame_flat_writing_requires_independent_registered_print_and_read
     if change=='other_page':sources['today']['result']['lines'][0]['text']='学校准备开展另外一项活动，'
     if change=='wrong_column':
         for name in ('a','b'):sources[name]['result']['lines'][2]=row('84÷4=21',650,134,160,34)
+    if change=='unit_conflict':
+        work['text'] += '(个)'
+        for name in sources:
+            sources[name]['result']['lines'][2]['text'] = work['text'] if name != 'c' else '84÷4=21(个1)'
     if change=='nearby_conflict':sources['c']['result']['lines'][2]['text']='84÷4=27'
     if change=='noisy_neighbour':sources['c']['result']['lines'].append(row('84÷4=27',650,134,160,34))
     if change=='printed_setup':sources['today']['result']['lines'].append(row('设这几份书签共有4组',120,160,170))
@@ -122,7 +126,10 @@ def test_cross_frame_flat_writing_requires_independent_registered_print_and_read
         assert work['corroborating_source_ids']==['a','b','c'] and work['authorship']=='unverified'
     if disputed:
         assert work['region_question']['number']==1 and work['binding']=='page_only'
-        assert work['alternative_readings']==[dict(text='84÷4=27',source_ids=['c'])]
+        expected = '84÷4=21(个1)' if change=='unit_conflict' else '84÷4=27'
+        assert work['alternative_readings']==[dict(text=expected,source_ids=['c'])]
+        if change=='unit_conflict':
+            assert work['agreed_equation']=='84÷4=21' and work['disputed_component']=='unit'
 
 
 @pytest.mark.parametrize('case,located',[('mixed',True),('competing_column',False),('wrong_row',False)])

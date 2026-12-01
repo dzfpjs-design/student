@@ -205,3 +205,37 @@ def test_formal_artifact_reads_its_own_completed_job_and_requires_same_image_for
     with TestClient(create_app(settings), client=('127.0.0.1', 4170)) as restarted:
         restored = restarted.get(path+'/'+first['page_id'], headers=unlock(restarted, setup=False))
         assert restored.status_code == 200 and restored.json() == joined.json()
+
+
+def test_recheck_retires_only_the_old_unverifiable_history_card(tmp_path, monkeypatch):
+    from home_study_agent.parent_assisted_pages import ParentAssistedPages
+    settings = Settings(data_dir=tmp_path, database_path=tmp_path/'app.db',
+                        maintenance_enabled=False, session_token=LOCAL['X-HSC-Session'])
+    with TestClient(create_app(settings), client=('127.0.0.1', 4166)) as client:
+        client.headers.update(LOCAL)
+        route, db, generation = start_homework(client)
+        headers = unlock(client, setup=True)
+        sid = route.split('/')[3]
+        primary = create_reading(client, monkeypatch, route, generation, 'clear-primary-record',
+                                 items=[('question', '1. '+A, False)])
+        body = dict(session_id=sid, preview_ids=[primary], expected_count=2, whole_page_assisted=True,
+                    helper='mother', subject='数学', client_action_id='save-old-sheet')
+        path = BASE+'/assisted-pages'
+        saved = client.post(path, json=body, headers=headers).json()
+        # Migrate a legacy receipt which credited a second card to supplementary frames.
+        old_extra = dict(number=2, section='', question_text='2. '+B, source_ids=['older-extra'],
+                         corroborating_preview_ids=['older-extra'])
+        with db.connect() as c:
+            ParentAssistedPages._record_questions(c, CHILD, sid, saved['page_id'], '数学', saved['created_at'],
+                                                  {'questions':[old_extra]}, [])
+            c.commit()
+        old = client.get(path+'/'+saved['page_id'], headers=headers).json()
+        assert len(old['questions']) == 2
+        checked = client.post(path, json={**body,'client_action_id':'recheck-old-sheet'}, headers=headers).json()
+        assert not checked['complete'] and checked['questions'] == saved['questions']
+        assert {'section':'','number':2,'reason':'historical_support_unavailable'} in checked['pending']
+        active = client.get(f'/v1/children/{CHILD}/mistake-learning').json()['items']
+        assert [card['mistake_id'] for card in active] == [saved['questions'][0]['mistake_id']]
+        with db.connect() as c:
+            assert c.execute('SELECT COUNT(*) FROM parent_assisted_page_question WHERE page_id=?',
+                             (saved['page_id'],)).fetchone()[0] == 2

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import re
 from unicodedata import normalize
 
+import cv2
 import numpy as np
 
 
@@ -84,16 +85,27 @@ class Overlap:
     matched_new: frozenset
 
 
+def polygon_intersections(previous, incoming):
+    """Measure actual OCR quadrilaterals, including oblique printed lines."""
+    old, new = (np.asarray([r['canonical_polygon'] for r in rows], dtype=np.float32) for rows in (previous, incoming))
+    old_polygons, new_polygons = ([cv2.convexHull(p) for p in shapes] for shapes in (old, new))
+    old_areas, new_areas = (np.asarray([cv2.contourArea(p) for p in shapes]) for shapes in (old_polygons, new_polygons))
+    box_overlap = (np.minimum(new.max(1)[:, None], old.max(1)) > np.maximum(new.min(1)[:, None], old.min(1))).all(2)
+    intersections = np.zeros((len(new), len(old)))
+    for n, o in zip(*np.nonzero(box_overlap)):
+        intersections[n, o] = max(0., cv2.intersectConvexConvex(new_polygons[n], old_polygons[o])[0])
+    return intersections, old_areas, new_areas
+
+
 def compare(previous, incoming):
     """Return one decision per bipartite physical-overlap component."""
     if not previous or not incoming:
         return []
     old_low, old_high = _bounds(previous)
     new_low, new_high = _bounds(incoming)
-    intersection = np.prod(np.maximum(np.minimum(new_high[:, None], old_high) -
-                                      np.maximum(new_low[:, None], old_low), 0), axis=2)
-    smaller = np.minimum(np.prod(new_high - new_low, axis=1)[:, None], np.prod(old_high - old_low, axis=1))
-    overlaps = intersection >= .52 * smaller
+    intersection, old_areas, new_areas = polygon_intersections(previous, incoming)
+    smaller = np.minimum(new_areas[:, None], old_areas)
+    overlaps = (smaller > 0) & (intersection >= .52 * smaller)
     old_keys, new_keys = [text_key(line['text']) for line in previous], [text_key(line['text']) for line in incoming]
     parent = list(range(len(previous) + len(incoming)))
     def find(n):

@@ -46,7 +46,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 17
+OCR_PIPELINE_VERSION = 18
 
 
 class OcrEngineUnavailable(RuntimeError):
@@ -100,6 +100,22 @@ class RapidOcrEngine:
         # Crop-level 180 correction hides a wrong full-page trial and reverses
         # paragraph order. Direct capture keeps its existing crop correction.
         return self._recognize(image, use_cls=False)
+
+    def read_rectified_line(self, crop):
+        """Read a small, already-detected text line and locate its decoded characters."""
+        from rapidocr.ch_ppocr_rec import TextRecInput
+        if self._engine is None:
+            return None
+        result = self._engine.text_rec(TextRecInput(img=[crop], return_word_box=True))
+        if not result.txts or not result.word_results:
+            return None
+        alignment = result.word_results[0]
+        decoded = ''.join(''.join(group) for group in alignment.words)
+        columns = [index for group in alignment.word_cols for index in group]
+        # The recognizer inserts layout whitespace between groups after alignment.
+        if ''.join(decoded.split()) != ''.join(result.txts[0].split()) or len(columns) != len(decoded):
+            return None
+        return (decoded, float(result.scores[0]), columns, float(alignment.line_txt_len))
 
     def _recognize(self, image: np.ndarray, *, use_cls: bool) -> list[dict]:
         if self._engine is None:
@@ -401,6 +417,33 @@ class LocalOcrService:
                 raise
             except Exception:
                 local_arithmetic = {'attempted': True, 'unavailable': True, 'lines': []}
+            read_line = getattr(engine, 'read_rectified_line', None)
+            if read_line and engine.name not in self._quarantined_engines:
+                from .arithmetic_region import locate_equation_segments, reread_open_group, reread_compound_operator
+                deadline = monotonic() + min(self.timeout_seconds, 3.0)
+                pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ocr-line')
+
+                def read_current_line(crop):
+                    if cancelled():
+                        raise OcrJobCancelled('ocr_job_cancelled')
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        return None
+                    return pool.submit(read_line, crop).result(timeout=remaining)
+
+                try:
+                    locate_equation_segments(prepared_color, local_arithmetic['lines'], read_current_line)
+                    reread_open_group(prepared_color, lines, read_current_line)
+                    reread_compound_operator(prepared_color, lines, read_current_line)
+                except OcrJobCancelled:
+                    raise
+                except TimeoutError:
+                    self._quarantined_engines.add(engine.name)
+                    local_arithmetic['line_alignment_timed_out'] = True
+                except Exception:
+                    local_arithmetic['line_alignment_unavailable'] = True
+                finally:
+                    pool.shutdown(wait=False, cancel_futures=True)
         from .text_geometry import build
         try:
             text_geometry = build(lines, frame_sha256=sha256(image_bytes).hexdigest(),

@@ -28,7 +28,13 @@ _QEND = re.compile(r'[?？]')
 _UNIT_END = re.compile(r'(?:多少|几)(?:千米|公里|小时|分钟|平方(?:米|分米|厘米)|千克|厘米|米|元|人|个|本|只|袋|箱|组|次)(?:呢)?$')
 _NUMBERED_SUM = re.compile(r'[（(]?[\d.]+(?:\s*[-+×÷*/＋－]\s*[\d.]+)+[）)]?\s*[=＝]\s*$')
 _OPTIONS = re.compile(r'(?:^|\s)([A-F])[.．、)）]\s*\S', re.M)
-_EXAMPLE = re.compile(r'^\s*[【〔\[(（]?\s*例(?:\s*[题題])?\s*([0-9０-９]{1,3}|[一二三四五六七八九十]{1,3})(?![0-9０-９一二三四五六七八九十])\s*(?:[】〕\])）、.．：:]\s*)?')
+_CN_NUMBER = '一二三四五六七八九十'
+_EXAMPLE = re.compile(
+    rf'^\s*[【〔\[(（]?\s*例(?:\s*[题題])?\s*'
+    rf'([0-9０-９]{{1,3}}|[{_CN_NUMBER}]{{1,3}})(?![0-9０-９])'
+    r'\s*(?:[】〕\])）、.．：:]\s*)?'
+)
+_QUANTIFIED_START = re.compile(rf'[{_CN_NUMBER}]+[个位份件册列台只名周场块套天家年幅座张所支本条杯架枝棵段班盒种箱组辆艘袋队项]')
 _DIGITS = '零一二三四五六七八九'
 
 
@@ -40,6 +46,11 @@ def printed_example_heading(text):
     if not match or re.match(r'^(?:个|种|项|本|名|人)(?:符合|说明|苹果|参加|不同|[，。])',text[match.end():]):
         return None
     token=match[1]
+    rest=text[match.end(1):]
+    # OCR may drop the space between a decimal label and a quantified noun.
+    # Keep the noun's numeral, and reject mixed or unbounded numeral labels.
+    if rest and rest[0] in _CN_NUMBER and not (token.isdecimal() and _QUANTIFIED_START.match(rest)):
+        return None
     if token.isdecimal():
         n=int(token)
     elif '十' in token:
@@ -473,10 +484,42 @@ def _work_row(source, candidate, rows, size):
     sid = source['source_id']
     box,row = matching[0]
     conflict = candidate.get('reading_conflict') is True or row.get('local_reread_conflict') is True
-    return dict(text=text, basis=basis, **({'notation_uncertain':True} if candidate.get('notation_uncertain') is True else {}), reading_conflict=conflict,region_scope=row.get('_region_scope','ocr_line'), confidence=score, binding='page_only', number=None, section='',
-                review_required=True, source_id=sid, source_ids=[sid], region_source_id=sid,
-                _location=(x,y,right-x,bottom-y),
+    alternative = row.get('notation_reread')
+    if (not candidate.get('notation_uncertain') or not isinstance(alternative,dict)
+            or alternative.get('basis') != 'two_same_frame_group_crops' or alternative.get('review_required') is not True
+            or not isinstance(alternative.get('text'),str) or type(alternative.get('index')) is not int):
+        alternative = None
+    if alternative:
+        original = ''.join(normalize('NFKC',text).split())
+        i = alternative['index']
+        if (not 0 <= i < len(original)-1 or original[i:i+2] != str(alternative.get('original_symbol'))+'='
+                or alternative.get('alternate_symbol') != ')' or alternative['text'] != original[:i]+')'+original[i+1:]):
+            alternative = None
+    operator = row.get('operator_reread')
+    if isinstance(operator,dict):
+        raw = ''.join(normalize('NFKC',text).split())
+        index = operator.get('index')
+        symbols = operator.get('alternate_symbols')
+        if (type(index) is not int or not 0 <= index < len(raw) or raw[index] != '÷'
+                or operator.get('original_symbol') != '÷' or operator.get('basis') != 'same_frame_operator_crops'
+                or operator.get('review_required') is not True or not isinstance(symbols,list)
+                or not 1 <= len(symbols) <= 2 or not all(isinstance(s,str) and s in ('+','×','*','/','−','#','-') for s in symbols)):
+            operator = None
+    else:
+        operator = None
+    work = dict(text=text, basis=basis, reading_conflict=conflict, region_scope=row.get('_region_scope','ocr_line'),
+                confidence=score, binding='page_only', number=None, section='', review_required=True,
+                source_id=sid, source_ids=[sid], region_source_id=sid, _location=(x,y,right-x,bottom-y),
                 region=dict(zip(('x','y','width','height'),box)))
+    if row.get('equation_crop'):
+        work['_segment'] = row['equation_crop']
+    if candidate.get('notation_uncertain') is True:
+        work['notation_uncertain'] = True
+    if alternative:
+        work['notation_reread'] = alternative
+    if operator:
+        work['operator_reread'] = operator
+    return work
 
 
 def _original_line_reading(region, lines):
@@ -586,6 +629,33 @@ def _separate_responses(source):
     return {**source,'result':{**result,'question_blocks':blocks}},list(seen.values())
 
 
+def _bind_reread_segment(work, segment):
+    """A whole-row disagreement may be confined to writing beyond this precise crop."""
+    from .local_ocr.arithmetic_region import _UNIT_DELIMITED, _form
+    if (not isinstance(segment,dict) or segment.get('basis') != 'rectified_line_and_two_bounded_reads'
+            or not _confidence(segment.get('confidence')) or not isinstance(segment.get('text'),str)):
+        return
+    span = _UNIT_DELIMITED.fullmatch(segment['text'])
+    full = _UNIT_DELIMITED.match(work['source_line_readings'][0]['text'])
+    if (not span or not full or _form(span.group('expr')) != _form(work['text'])
+            or _form(span.group()) != _form(full.group())):
+        return
+    observed = _line_box(segment)
+    line = work['region']
+    if not observed:
+        return
+    x,y,w,h = observed
+    # Limit the localized prefix to the same left-to-right original line.
+    if (abs(x-line['x']) > 5 or y < line['y']-5 or y+h > line['y']+line['height']+5
+            or not .15*line['width'] <= w <= .92*line['width'] or h < .45*line['height']):
+        return
+    identity = work.pop('region_question')
+    work.update(binding='question', binding_basis='same_frame_reread_segment', authorship='unverified',
+                **identity, text=segment['text'], confidence=min(work['confidence'],segment['confidence']),
+                reading_conflict=False, region_scope='equation_crop', source_line_region=line,
+                region=dict(zip(('x','y','width','height'), observed)))
+
+
 def _bind_response_rows(works, questions, sources, confirmed_page):
     for work in works:
         prompt = work.pop('_prompt',None)
@@ -598,6 +668,10 @@ def _bind_response_rows(works, questions, sources, confirmed_page):
         local_work = [w for w in works if w['source_id']==sid]
         locate_review_work(source['result'], sid, local_work, questions, confirmed_page=confirmed_page,
                            key=_key, strip_heading=_strip_head, printed_number=_printed_number)
+    for work in works:
+        segment = work.pop('_segment', None)
+        if segment and work.get('region_question') and work.get('source_line_readings'):
+            _bind_reread_segment(work, segment)
     if confirmed_page is True:
         corroborate_answer_locations(works, questions, sources, key=_key, strip_heading=_strip_head, printed_number=_printed_number)
     return _group_observations(works, lambda p: (
@@ -606,6 +680,7 @@ def _bind_response_rows(works, questions, sources, confirmed_page):
         p.get('notation_uncertain', False), tuple((p.get('region_question') or {}).items()),
         tuple(e['text'] for e in p.get('source_line_readings', [])),
         tuple(e['text'] for e in p.get('alternative_readings', [])),
+        (p.get('notation_reread') or {}).get('text'), tuple((p.get('operator_reread') or {}).get('alternate_symbols', [])),
     ))
 
 

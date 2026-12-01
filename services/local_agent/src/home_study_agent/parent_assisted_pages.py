@@ -184,6 +184,15 @@ class ParentAssistedPages:
                               (page_id, child)).fetchone()
             if saved:
                 readings = {key: json.loads(saved[key]) for key in saved.keys()}
+        history_ids = {pid for q in questions for pid in q.get('corroborating_preview_ids', [])} - set(ids)
+        possible_ids = {pid for part in readings.get('partial_questions', [])
+                        for pid in part.get('possible_printed_reading', {}).get('source_ids', [])} - set(ids)
+        if history_ids or possible_ids:
+            for source in c.execute('''SELECT preview_id AS source_id,created_at FROM document_ocr_preview
+                    WHERE child_id=? AND session_id=? AND preview_id IN (SELECT value FROM json_each(?))
+                    ORDER BY created_at,preview_id''', (child, row['session_id'], _json(sorted(history_ids | possible_ids)))):
+                role = 'printed_corroboration' if source['source_id'] in history_ids else 'possible_printed_reading'
+                sources.append({**dict(source), 'role': role})
         return {**readings, **{k: row[k] for k in ('page_id', 'child_id', 'session_id', 'subject', 'helper', 'artifact_id', 'created_at', 'updated_at', 'expected_count')},
                 'observation': 'completed_with_parent_explanation', 'needs_independent_retest': True,
                 'parent_confirms_same_page': bool(row['parent_confirms_same_page']),
@@ -205,7 +214,7 @@ class ParentAssistedPages:
         # A later frame can disprove a previously accepted reading. Keep its
         # provenance and old work, but withhold the card from independent review.
         for disputed in pending:
-            if disputed.get('reason') == 'conflicting_readings':
+            if disputed.get('reason') in ('conflicting_readings', 'historical_support_unavailable'):
                 c.execute("""UPDATE mistake_learning_card SET status='deleted' WHERE child_id=? AND mistake_id IN
                     (SELECT mistake_id FROM parent_assisted_page_question WHERE page_id=? AND section=? AND number IS ?)""",
                           (child, page_id, disputed.get('section') or '', disputed.get('number')))
@@ -215,7 +224,7 @@ class ParentAssistedPages:
             number = question.get('number')
             slot = _digest([section, number] if number is not None else [section, ' '.join(text.split())])
             provenance = {k: question[k] for k in (
-                'source_ids', 'region_source_id', 'region', 'worksheet_ref') if question.get(k) is not None}
+                'source_ids', 'region_source_id', 'region', 'worksheet_ref', 'corroborating_preview_ids') if question.get(k) is not None}
             current = c.execute("""SELECT m.prompt_summary,q.slot,q.mistake_id FROM parent_assisted_page_question q
                 JOIN mistake_learning_card m USING(mistake_id) WHERE q.page_id=? AND q.child_id=? AND
                 (q.slot=? OR (q.section=? AND q.number=?))""", (page_id, child, slot, section, number)).fetchone()
@@ -244,6 +253,7 @@ class ParentAssistedPages:
 
     def save(self, child, req, guard):
         from .document_page_question_inventory import inventory_page_questions
+        from .document_printed_history import recover_missing_printed_questions
         session = req['session_id']
         ids = sorted(set(req['preview_ids']))
         numbers = sorted(set(req['expected_question_numbers']))
@@ -299,7 +309,31 @@ class ParentAssistedPages:
                 page_id = str(uuid4())
             inventory = inventory_page_questions(sources, expected_count=count, expected_question_numbers=numbers,
                                                  parent_confirmed_physical_page=confirmed is True)
+            history_seeds = ids
+            aliases = {}
+            if not ids and artifact and inventory['partial_questions']:
+                # A published OCR artifact can refer to a frame also captured as a preview.
+                # The history reader rejects ambiguous scopes if those pixels were seen in several.
+                history_seeds = [r[0] for r in c.execute("""SELECT preview_id FROM document_ocr_preview
+                    WHERE child_id=? AND session_id=? AND frame_sha256=?""",
+                    (child, session, sources[0]['frame_sha256']))]
+                aliases[artifact] = history_seeds
+            elif artifact:
+                artifact_sha = next(s['frame_sha256'] for s in sources if s['source_kind'] == 'artifact')
+                aliases[artifact] = [s['source_id'] for s in sources if s['source_kind'] == 'preview' and s['frame_sha256'] == artifact_sha]
+            recover_missing_printed_questions(c, child, session, history_seeds, inventory, count, numbers, source_aliases=aliases)
             pending = [{k: p[k] for k in ('number', 'section', 'reason') if k in p} for p in inventory['pending']]
+            if existing:
+                # Re-evaluation can withdraw earlier inferred provenance without deleting the
+                # original audit or review attempts. Only currently supported cards stay due.
+                supported = {(q.get('section') or '', q.get('number')) for q in inventory['questions']}
+                disputed = {(p.get('section') or '', p.get('number')) for p in pending if p['reason'] == 'conflicting_readings'}
+                earlier = c.execute('''SELECT section,number,provenance FROM parent_assisted_page_question
+                    WHERE page_id=? AND child_id=?''', (page_id, child))
+                for row in earlier:
+                    slot = (row['section'], row['number'])
+                    if slot not in supported and slot not in disputed and json.loads(row['provenance']).get('corroborating_preview_ids'):
+                        pending.append({'section': row['section'], 'number': row['number'], 'reason': 'historical_support_unavailable'})
             if not count and not numbers and not pending:
                 pending.append({'reason': 'question_total_unconfirmed'})
             complete = bool(inventory['complete'] and (count or numbers) and not pending)

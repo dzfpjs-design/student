@@ -548,6 +548,15 @@ def corroborate_answer_locations(works, questions, sources, *, key, strip_headin
                     next_prompt_line_index=lane.next_prompt['i'])
         identity = dict(number=question['number'], section=question['section'])
         if conflicts:
+            # Preserve a shared expression separately when *only* its bracketed
+            # unit differs. Never choose a unit by vote, or evaluate the equation.
+            readings = [work['text'], *conflicts]
+            units = [re.fullmatch(r'([0-9.]+(?:[+*/÷−-][0-9.]+)+=[0-9.]+)\(([^()]{1,8})\)',
+                                  _formula_reading(t,key)) for t in readings]
+            if (all(units) and len({m.group(1) for m in units}) == 1
+                    and len({m.group(2) for m in units}) > 1
+                    and all(re.search(r'[\u3400-\u9fff]',m.group(2)) for m in units)):
+                work.update(agreed_equation=re.split('[（(]', work['text'], 1)[0], disputed_component='unit')
             work.update(reading_conflict=True, region_question=identity, alternative_readings=[
                 dict(text=text, source_ids=sorted(frame_ids)) for text, frame_ids in sorted(conflicts.items())
             ])

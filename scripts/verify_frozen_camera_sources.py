@@ -10,9 +10,10 @@ CAMERA_MODULES = (
     'app', 'config', 'agent_runtime', 'document_lighting', 'daily_observed_report_source', 'daily_visual_evidence',
     'document_monitoring', 'document_ocr_preview', 'document_operation_receipts',
     'document_report_source_guard', 'document_vision', 'visual_capture_producer',
-    'document_preview_accumulator', 'document_visual_registration', 'document_voice_source',
+    'document_preview_accumulator', 'document_text_continuity', 'document_text_overlap',
+    'document_preview_recovery', 'document_visual_registration', 'document_voice_source',
     'document_answer_regions', 'document_page_question_inventory', 'observed_question_regions',
-    'parent_assisted_pages', 'parent_assisted_page_http', 'tutor_ocr_confirmation',
+    'document_printed_history', 'parent_assisted_pages', 'parent_assisted_page_http', 'tutor_ocr_confirmation',
     'local_ocr.service', 'local_ocr.arithmetic_ink', 'local_ocr.arithmetic_region',
     'local_ocr.written_responses', 'local_ocr.faint_ink',
 )

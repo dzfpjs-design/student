@@ -1,0 +1,122 @@
+from copy import deepcopy
+import json
+
+import pytest
+
+from home_study_agent.document_text_continuity import fit_text_observations
+from test_app import client_for
+from test_document_body_registration import document
+from test_document_ocr_preview import start_homework
+from test_document_preview_accumulator import (
+    ANCHORS, ANOTHER_PAGE, HIDDEN_LEFT, HIDDEN_RIGHT, NEW_ANSWER, OLD_ANSWER,
+    cpu_observations, upload,
+)
+
+
+@pytest.mark.parametrize('case', ['different_content', 'shared_form', 'numbered_repeat', 'two_replacements',
+                                  'strip', 'region_distorted', 'sparse', 'duplicate'])
+def test_no_text_association_without_independent_multiregion_evidence(case):
+    a, b = document('old'), document('new')
+    if case == 'duplicate':
+        b = deepcopy(a)
+    elif case == 'different_content':
+        for line in b['lines']:
+            line['text'] += '新内容'
+    elif case == 'shared_form':
+        a, b = document('old', template=True), document('new', template=True)
+    elif case == 'numbered_repeat':
+        for index, (old, new) in enumerate(zip(a['lines'], b['lines'])):
+            old['text'] = new['text'] = f'第{index}小题需要在横线上写下完整的答案'
+    elif case == 'two_replacements':
+        b = document('new', replacements={0: '桥梁跨越了宽广的山谷', 11: '船舶经过天边的海峡'})
+    elif case == 'strip':
+        a, b = document('old', crowded=True), document('new', crowded=True)
+    elif case == 'region_distorted':
+        for row in b['lines']:
+            if row['original_polygon'][0][0] > .5 and row['original_polygon'][0][1] > .42:
+                for point in row['original_polygon']:
+                    point[0] += .04
+    else:
+        b['lines'] = b['lines'][:5]
+    assert fit_text_observations(a, b) is None
+
+
+def test_http_text_reading_preserves_complementary_lines_and_versions_without_visual_receipt(
+        tmp_path, monkeypatch, cpu_observations):
+    from home_study_agent import document_ocr_preview as previews
+    monkeypatch.setattr(previews, 'extract_landmarks', lambda *_args, **_kwargs: None)
+    with client_for(tmp_path) as client:
+        root, db, gen = start_homework(client)
+        route = root + '/previews'
+        first, _ = upload(client, route, gen, cpu_observations, [*ANCHORS, HIDDEN_LEFT, OLD_ANSWER], 140)
+        second, _ = upload(client, route, gen, cpu_observations, [*ANCHORS, HIDDEN_RIGHT, NEW_ANSWER], 141)
+        assert first.status_code == second.status_code == 200
+        first, second = first.json(), second.json()
+        original = second['page_draft']
+        assert original['merged'] is False and original['anchor_preview_id'] is None
+        assert original.get('alignment_method') is None and original.get('registration', {}).get('status') != 'verified'
+        view = original['text_continuity']
+        assert view['status'] == 'candidate' and view['method'] == 'ocr_text_geometry_v1'
+        assert view['anchor_preview_id'] == first['preview_id'] and view['source_preview_id'] == second['preview_id']
+        assert view['frame_count'] == 2 and view['body_agreement_lines'] == 6
+        by_text = {line['text']: line for line in view['lines']}
+        assert by_text[HIDDEN_LEFT[0]]['status'] == 'historical' and by_text[HIDDEN_RIGHT[0]]['status'] == 'current'
+        assert by_text[OLD_ANSWER[0]]['conflict'] and by_text[NEW_ANSWER[0]]['conflict']
+        assert {line['preview_id'] for line in view['lines']} == {first['preview_id'], second['preview_id']}
+        next_frame, _ = upload(client, route, gen, cpu_observations, ANCHORS, 142)
+        assert next_frame.json()['page_draft']['text_continuity']['frame_count'] == 3
+        other, _ = upload(client, route, gen, cpu_observations, ANCHORS, 143, token=ANOTHER_PAGE)
+        assert 'text_continuity' not in other.json()['page_draft']
+        returned, _ = upload(client, route, gen, cpu_observations, ANCHORS, 144)
+        assert 'text_continuity' not in returned.json()['page_draft']
+    with client_for(tmp_path) as restarted:
+        saved = {p['preview_id']: p for p in restarted.get(route).json()['items']}
+        assert saved[second['preview_id']] == second
+        with db.connect() as connection:
+            stored = connection.execute('SELECT page_draft_json FROM document_ocr_preview WHERE preview_id=?',
+                                        (second['preview_id'],)).fetchone()[0]
+            assert json.loads(stored)['text_continuity'] == view
+            # An older client stored only its single-frame OCR. Reopening
+            # reconstructs its reading from prior captures, without rewriting it.
+            connection.execute("""UPDATE document_ocr_preview SET page_draft_json =
+                json_remove(page_draft_json,'$.text_continuity','$.text_continuity_checked') WHERE preview_id=?""",
+                               (second['preview_id'],))
+            connection.commit()
+        old = {p['preview_id']: p for p in restarted.get(route).json()['items']}
+        assert old[second['preview_id']]['page_draft']['text_continuity'] == view
+        with db.connect() as connection:
+            assert connection.execute("""SELECT json_type(page_draft_json,'$.text_continuity')
+                FROM document_ocr_preview WHERE preview_id=?""", (second['preview_id'],)).fetchone()[0] is None
+
+
+def test_slanting_lines_with_intersecting_bounding_boxes_remain_independent():
+    from home_study_agent.document_text_overlap import compare
+    upper = [[.10, .10], [.60, .40], [.59, .42], [.09, .12]]
+    lower = [[x, y + .07] for x, y in upper]
+    old = [dict(text='Prior row remains readable', confidence=.98, canonical_polygon=upper)]
+    new = [dict(text='Current row at another position', confidence=.98, canonical_polygon=lower)]
+    assert compare(old, new) == []
+
+
+def test_observed_suffix_and_numeric_revision_stay_distinct():
+    from home_study_agent.document_text_continuity import _reading_view
+    a, b = document('old'), document('new')
+    for idx, before, after in [(4, '请记录上午水位的变化情况', '请记录上午水位的变化'),
+                               (5, 'The child recorded 93', 'The child recorded 9')]:
+        a['lines'][idx]['text'] = before
+        b['lines'][idx]['text'] = after
+    view = _reading_view([('old', a), ('new', b)])
+    lines = {x['text']: x for x in view['lines']}
+    assert lines[a['lines'][4]['text']]['status'] == 'historical' and not lines[a['lines'][4]['text']]['conflict']
+    assert lines[a['lines'][5]['text']]['conflict'] and lines[b['lines'][5]['text']]['conflict']
+
+
+def test_old_missing_geometry_remains_a_single_frame():
+    from home_study_agent.document_text_continuity import stored_observation
+    source = document('old')
+    digest = source['frame_sha256']
+    assert stored_observation(json.dumps(source), digest) == source
+    for raw in (None, '{', 'null', '[]', '{}', json.dumps({**source, 'lines': [{'text': 'missing geometry'}]}),
+                json.dumps({**source, 'frame_size': [0, 0]})):
+        assert stored_observation(raw, digest) is None
+    assert stored_observation(json.dumps(source), 'other source') is None

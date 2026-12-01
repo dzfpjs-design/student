@@ -9,15 +9,16 @@ const frame = (id: string, text: string, anchor = 'paper') => ({ preview_id: id,
 const receipt = {
   page_id: 'sheet-1', session_id: 'session-1', child_id: child.child_id, subject: '数学', helper: 'mother',
   observation: 'completed_with_parent_explanation', needs_independent_retest: true, expected_count: 3, recognized_count: 1,
-  complete: false, created_at: now, questions: [{ mistake_id: 'mistake-1', number: 12, section: '应用题', question_text: '服务端核对后的完整题干' }],
+  complete: false, created_at: now, questions: [{ mistake_id: 'mistake-1', number: 12, section: '应用题', question_text: '服务端核对后的完整题干', corroborating_preview_ids: ['prev-1','prev-2'] }],
   pending: [{ reason: 'expected_question_unresolved', number: 13 }],
-  partial_questions: [{ partial_id: 'f1', observed_text: '还要走多少米？', missing: ['missing_givens'] }],
+  partial_questions: [{ partial_id: 'f1', observed_text: '还要走多少米？', missing: ['missing_givens'], possible_printed_reading: {number:13, question_text:'其他拍摄记录中完整的一道题',source_ids:['prev-1','prev-2'],page_association:'unconfirmed'} }],
   written_response_candidates: [
-    { text: '24+18=42', binding: 'page_only', basis: 'response_layout' },
+    { text: '24+18=42', binding: 'page_only', basis: 'response_layout', notation_reread: { text: '(24+18)=42', original_symbol:'8', alternate_symbol:')', review_required:true } },
     { text: '63÷7=9', binding: 'page_only', basis: 'response_layout', reading_conflict: true,
       region_question: { number: 12, section: '' }, alternative_readings: [{ text: '63÷7=8' }] },
     { text: '56÷8=7', number: 12, binding: 'question', basis: 'response_layout',
-      binding_basis: 'same_frame_print_and_work_region', authorship: 'unverified' }
+      binding_basis: 'same_frame_print_and_work_region', authorship: 'unverified',
+      operator_reread: {original_symbol:'÷', alternate_symbols:['+'], review_required:true} }
   ]
 }
 beforeEach(() => vi.stubGlobal('crypto', webcrypto))
@@ -65,11 +66,15 @@ it('confirms the paper, selects complementary frames, retries the same action an
   expect(within(shown).getByText(/服务端核对后的完整题干/)).toBeInTheDocument()
   expect(within(shown).getByText('妈妈讲解后完成 · 待独立复测')).toBeInTheDocument()
   expect(within(shown).getByText(/第 13 题/)).toBeInTheDocument()
+  expect(within(shown).getByText(/是否属于本页仍待核对/)).toBeInTheDocument()
   expect(within(shown).getByRole('region', { name: '读到的题干片段' })).toHaveTextContent('还要走多少米？缺已知条件')
   const work = within(shown).getByRole('region', { name: '纸面作答待核对' })
   expect(work).toHaveTextContent('24+18=42所属题目待核对')
   expect(work).toHaveTextContent('63÷7=9位于第 12 题下方，读数待核对')
   expect(work).toHaveTextContent('其他帧读作 63÷7=8')
+  expect(work).toHaveTextContent('运算符待核对，同一处笔迹读作「÷」「+」')
+  expect(work).toHaveTextContent('局部复读为 (24+18)=42')
+  expect(within(shown).getByText(/从同次采集的 2 张画面找回/)).toBeTruthy()
   expect(within(shown).getByRole('region', { name: '纸面作答待核对' })).toHaveTextContent('56÷8=7第 12 题下方的算式 · 书写者待核对')
   expect(attempts).toHaveLength(2)
   expect(attempts[0]).toEqual(attempts[1])
@@ -120,4 +125,33 @@ it('ignores delayed results after switching children and binds the empty view to
   await act(async () => deliver({ items: [frame('private', '上一名孩子的题干')], has_more: false }))
   expect(screen.queryByText('上一名孩子的题干')).not.toBeInTheDocument()
   expect(seen.some(path => path.includes('/sibling/'))).toBe(true)
+})
+
+it('rechecks a persisted partial page with its original consent and preserves the action across a lost reply', async () => {
+  const old = { ...receipt, preview_ids: ['source'], expected_question_numbers: [12,13,14], parent_confirms_same_page: false }
+  const attempts: Record<string,unknown>[] = []
+  let result = old
+  async function request<T>(path: string, options?: RequestInit): Promise<T> {
+    if (options?.method === 'POST') {
+      attempts.push(JSON.parse(options.body as string))
+      result = { ...old, recognized_count: 3, complete:true }
+      if (attempts.length === 1) throw Error('lost reply')
+      return result as T
+    }
+    if (path.endsWith('include_published=true')) return { sessions: [] } as T
+    if (path.endsWith('/sheet-1')) return result as T
+    return {items:[result]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('button', {name:/已入 1 道/}))
+  const recheck = await screen.findByRole('button', {name:'用已保存的采集重新核对本页'})
+  fireEvent.click(recheck)
+  await screen.findByText('核对结果暂未读回，可以重试。')
+  fireEvent.click(recheck)
+  await screen.findByText('已核齐本页题目。')
+  expect(attempts).toHaveLength(2)
+  expect(attempts[1]).toEqual(attempts[0])
+  expect(attempts[1]).toMatchObject({preview_ids:['source'],helper:'mother',parent_confirms_same_page:false,
+    expected_question_numbers:[12,13,14],expected_count:3})
 })

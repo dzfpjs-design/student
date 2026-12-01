@@ -204,3 +204,158 @@ def reread_arithmetic_region(color, baseline, bbox, recognize, *, budget_seconds
         info['lines'].append(row)
         disputed.update(index for index,_ in rivals)
     return info, disputed
+
+
+def locate_equation_segments(image, rows, read_line):
+    """Locate a whole equation inside two joined readings by independently rereading its crop."""
+    for row in rows[:4]:
+        prefix = row.get('observed_equation_prefix')
+        if not prefix or not row.get('review_only'):
+            continue
+        segment = _equation_segment(image, row, read_line)
+        if segment:
+            row['equation_crop'] = segment
+
+
+def _equation_segment(image, row, read_line):
+    prefix = _UNIT_DELIMITED.match(row['text'])
+    if not prefix or not row['text'][prefix.end():].lstrip()[:1].isdecimal():
+        return None
+    expected = _form(prefix.group())
+    located = _rectified_work(image, row)
+    if not located:
+        return None
+    crop, full, points = located
+    height, width = crop.shape[:2]
+    reading = read_line(crop)
+    if not reading or reading[1] < .84:
+        return None
+    text, score, columns, scale = reading
+    match = _UNIT_DELIMITED.match(text)
+    if not match or _form(match.group()) != expected:
+        return None
+    # Character positions refer to the recognizer's actual alignment. A new
+    # entry must be visible after the unit. An end guessed from string length
+    # would cut through wide digits, remove brackets, or swallow adjacent work.
+    next_index = match.end()
+    while next_index < len(text) and text[next_index].isspace():
+        next_index += 1
+    if (next_index >= len(text) or not text[next_index].isdecimal() or len(columns) != len(text)
+            or not np.isfinite(scale) or not 1 <= scale <= 512):
+        return None
+    last, following = columns[match.end()-1], columns[next_index]
+    if not 0 <= last < following < scale:
+        return None
+    low, high = [round(width * (last + fraction * (following - last)) / scale) for fraction in (.40, .68)]
+    if not height < low < high < width - height / 3:
+        return None
+    exact = []
+    for region in (crop[:, :low], _review_view(crop[:, :high])):
+        item = read_line(region)
+        if not item or item[1] < .86 or _form(item[0]) != expected:
+            return None
+        exact.append(item)
+    quad = full.copy()
+    quad[1:3, 0] = high-1
+    box = cv2.perspectiveTransform(quad[None], cv2.getPerspectiveTransform(full, points))[0].round().astype(int)
+    return {'text': exact[0][0], 'confidence': round(min(score, *(x[1] for x in exact)), 4),
+            'box': box.tolist(), 'basis':'rectified_line_and_two_bounded_reads'}
+
+
+def _rectified_work(image, row):
+    points = np.asarray(row['box'], dtype=np.float32)
+    if (points.shape != (4, 2) or not np.isfinite(points).all() or not cv2.isContourConvex(points)
+            or np.any(points < 0) or np.any(points >= np.array(image.shape[:2][::-1]))):
+        return None
+    width = round(float(np.linalg.norm(points[1] - points[0])))
+    height = round(float(np.linalg.norm(points[3] - points[0])))
+    if not 18 <= height <= 240 or not 3 * height <= width <= min(1800, 30 * height):
+        return None
+    full = np.float32([[0,0], [width-1,0], [width-1,height-1], [0,height-1]])
+    matrix = cv2.getPerspectiveTransform(points, full)
+    crop = cv2.warpPerspective(image, matrix, (width, height))
+    return crop, full, points
+
+
+def reread_open_group(image, rows, read_line):
+    """Record an alternate only when two different pixel windows read the entire closing mark."""
+    checked = 0
+    for row in rows:
+        raw = _form(row['text'])
+        if (checked >= 3 or len(raw) > 80 or not re.fullmatch(
+                r'[0-9.+*/×÷−-]+\([0-9.]+(?:[+*/×÷−-][0-9.]+)+=[0-9.]+(?:\([\u3400-\u9fff]{1,5}\))?',raw)):
+            continue
+        checked += 1
+        located = _rectified_work(image, row)
+        if not located:
+            continue
+        crop = located[0]
+        full = read_line(crop)
+        if not full or _form(full[0]) != raw or full[1] < .85:
+            continue
+        text, _, cols, scale = full
+        if len(text) != len(raw) or len(cols) != len(raw) or not 1 <= scale <= 512:
+            continue
+        opening, equals = raw.index('('),raw.index('=')
+        # The first crop ends before the equals sign and sees the entire LHS;
+        # the second sees the group and equals sign, from a different left edge.
+        width = crop.shape[1]
+        def edge(index):
+            return round((cols[index-1]+cols[index])*width/(2*scale))
+        left, end, past = edge(opening),edge(equals),edge(equals+1)
+        if not 0 < left < end < past < width:
+            continue
+        lhs = read_line(crop[:, :end])
+        group = read_line(_review_view(crop[:, left:past]))
+        if not lhs or not group or min(lhs[1],group[1]) < .84:
+            continue
+        alternative = _form(lhs[0])
+        if (not alternative.endswith(')') or _form(group[0]) != alternative[opening:]+'='
+                or alternative[:-1] != raw[:equals-1] or not raw[equals-1].isdecimal()):
+            continue
+        row['notation_reread'] = dict(text=alternative+raw[equals:], basis='two_same_frame_group_crops',
+                                      original_symbol=raw[equals-1], alternate_symbol=')', index=equals-1,
+                                      review_required=True)
+
+def reread_compound_operator(image, rows, read_line):
+    """Keep disagreements about a division glyph without changing the observed equation or its owner."""
+    checked = 0
+    for row in rows:
+        raw = _form(row['text'])
+        body = re.fullmatch(r'([0-9]+(?:[+×÷*/−-][0-9]+){2,5})=[0-9]+(?:\([\u3400-\u9fff]{1,5}\))?', raw)
+        if checked >= 3 or not body or body[1].count('÷') != 1:
+            continue
+        checked += 1
+        term = re.search(r'[0-9]+÷[0-9]+', body[1])
+        if not term:
+            continue
+        located = _rectified_work(image,row)
+        if not located:
+            continue
+        crop = located[0]
+        line = read_line(crop)
+        if not line or _form(line[0]) != raw or line[1] < .82:
+            continue
+        text, _, cols, scale = line
+        if len(text) != len(raw) or len(cols) != len(raw) or not 1 <= scale <= 512:
+            continue
+        width = crop.shape[1]
+        def edge(i):
+            return round((cols[i-1]+cols[i])*width/(2*scale)) if i else 0
+        left, right = edge(term.start()), edge(term.end())
+        shift = max(1, round(width/scale/8))
+        if not 0 <= left < right < width-shift:
+            continue
+        reads = (read_line(crop[:, left:right]), read_line(_review_view(crop[:, left+shift:right+shift])))
+        values = []
+        before,after = term.group().split('÷')
+        for item in reads:
+            if not item or item[1] < .73:
+                break
+            match = re.fullmatch(re.escape(before)+r'([+×÷*/−#-])'+re.escape(after), _form(item[0]))
+            if not match or match[1] == '÷':
+                break
+            values.append(match[1])
+        if len(values) == 2:
+            row['operator_reread'] = dict(index=raw.index('÷'), original_symbol='÷',
+                alternate_symbols=sorted(set(values)), basis='same_frame_operator_crops',review_required=True)

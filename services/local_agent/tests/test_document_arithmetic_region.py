@@ -161,3 +161,45 @@ def test_dim_review_view_preserves_dark_pencil_intermediate_tones():
     result = _review_view(cv2.cvtColor(gray,cv2.COLOR_GRAY2BGR))[:,:,0]
     assert int(result[12,115]) > int(result[50,115]) > int(result[24,115]) > 20
     assert result[12,115]-result[50,115] > 11
+
+
+def test_confirmed_subline_requires_unit_and_complete_equation_in_both_crops():
+    from home_study_agent.local_ocr.arithmetic_region import locate_equation_segments
+    color,_ = paper()
+    line = row('18+7=21（辆）56÷8=8',500,400,620,85)
+    line.update(observed_equation_prefix={'text':'18+7=21'},review_only=True)
+    def aligned(text):return text, .95, list(range(len(text))),len(text)
+    for rival, accepted in [('18+7=21(辆)', True),('18+7=25(辆)',False),('18+7=21',False)]:
+        rows=[line.copy()]
+        sizes = []
+        reads=iter([aligned(line['text']),aligned('18+7=21（辆）'),aligned(rival)])
+        def reread(crop):
+            sizes.append(crop.shape[1])
+            return next(reads)
+        locate_equation_segments(color, rows, reread)
+        assert bool(rows[0].get('equation_crop')) is accepted
+        assert sizes[1] < sizes[2] < sizes[0]
+        if accepted:
+            assert rows[0]['equation_crop']['text']=='18+7=21（辆）'
+            assert rows[0]['equation_crop']['box'][1][0] < line['box'][1][0]
+
+
+def test_notation_rereads_require_pixels_of_the_same_operands_and_keep_both_readings():
+    from home_study_agent.local_ocr.arithmetic_region import reread_open_group, reread_compound_operator
+    color,_ = paper()
+    for method, raw, first, second, field, expected in [
+        (reread_open_group,'25÷(4+22=7(组)','25÷(4+2)','(4+2)=','notation_reread',True),
+        (reread_open_group,'25÷(4+22=7(组)','25÷(4+2)','(4+9)=','notation_reread',False),
+        (reread_compound_operator,'21+6÷2=25(组)','6#2','6+2','operator_reread',True),
+        (reread_compound_operator,'21+6÷2=25(组)','6#2','6÷2','operator_reread',False),
+        (reread_compound_operator,'21+6÷2=25(组)','6#2','8+2','operator_reread',False),
+    ]:
+        record = row(raw,400,500,500,70)
+        reads = iter((raw,first,second))
+        def reread(_):
+            text=next(reads)
+            return text,.95,list(range(len(text))),len(text)
+        method(color,[record],reread)
+        assert record['text']==raw and bool(record.get(field)) is expected
+        if expected:
+            assert record[field]['review_required'] is True

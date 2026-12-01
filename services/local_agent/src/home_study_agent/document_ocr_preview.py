@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from .document_monitoring import DOCUMENT_ANALYSIS_STATES
 from .document_preview_accumulator import build_page_draft, verified_frame
+from .document_text_continuity import attach_text_continuity, stored_observation
 from .document_visual_registration import LandmarkCache, METHOD, extract_landmarks, register, register_cache
 from .local_ocr.cache_lifecycle import assert_current, request_digest
 from .repository import utc_now
@@ -191,27 +192,33 @@ class DocumentOcrPreviewService:
         return preview
 
     @staticmethod
-    def _readback(row):
-        return {
-            **{key: row[key] for key in ('preview_id', 'client_action_id', 'created_at', 'text', 'question_count',
-                                        'frame_signature', 'phase')},
-            'generation': row['monitor_generation'],
-            **({'page_draft': json.loads(row['page_draft_json'])} if row['page_draft_json'] else {}),
-        }
+    def _readback(connection, row):
+        result = {**{key: row[key] for key in ('preview_id', 'client_action_id', 'created_at', 'text', 'question_count',
+                                               'frame_signature', 'phase')}, 'generation': row['monitor_generation']}
+        if row['page_draft_json']:
+            draft = json.loads(row['page_draft_json'])
+            if draft and 'text_continuity_checked' not in draft and row['geometry_json']:
+                # Earlier releases stored the original OCR and image decision.
+                # Recreate this view without altering either audit record.
+                frame = stored_observation(row['geometry_json'], row['frame_sha256'])
+                if frame is not None:
+                    scope = (row['session_id'], row['child_id'], row['phase'], row['lease_id'], row['monitor_generation'])
+                    attach_text_continuity(connection, scope, row['page_token'], row['preview_id'], frame,
+                                           draft, row['created_at'], before_rowid=row['capture_order'])
+            result['page_draft'] = draft
+        return result
 
     def latest(self, session_id):
         with self.database.connect() as connection:
             connection.execute('BEGIN')
             child_id, _ = self._active_scope(connection, session_id)
-            rows = connection.execute("""SELECT preview_id,client_action_id,created_at,text,question_count,
-                monitor_generation,frame_signature,phase,page_draft_json
-                FROM document_ocr_preview WHERE session_id=? AND child_id=?
-                ORDER BY created_at DESC,preview_id DESC LIMIT 10""", (session_id, child_id))
-            return {'items': [self._readback(row) for row in rows]}
+            rows = connection.execute("""SELECT *,rowid AS capture_order FROM document_ocr_preview
+                WHERE session_id=? AND child_id=? ORDER BY created_at DESC,preview_id DESC LIMIT 10""", (session_id, child_id))
+            return {'items': [self._readback(connection, row) for row in rows]}
 
     @staticmethod
     def _existing(connection, client_action_id, session_id, child_id, lease_id, generation, frame_sha, frame_signature, inspection_turn_id, phase, page_token):
-        row = connection.execute("SELECT * FROM document_ocr_preview WHERE client_action_id=?",
+        row = connection.execute("SELECT *,rowid AS capture_order FROM document_ocr_preview WHERE client_action_id=?",
                                  (client_action_id,)).fetchone()
         if row:
             previous_scope = (row['session_id'], row['child_id'], row['lease_id'], row['monitor_generation'],
@@ -315,7 +322,7 @@ class DocumentOcrPreviewService:
                 saved = self._existing(connection, client_action_id, session_id, child_id, lease_id, generation,
                                        frame_sha, frame_signature, inspection_turn_id, phase, page_token)
                 if saved:
-                    return self._inspection_response(self._readback(saved), inspection_turn_id)
+                    return self._inspection_response(self._readback(connection, saved), inspection_turn_id)
             preview_signature = frame_signature
             if inspection_turn_id is not None or phase != 'homework_capture':
                 preview_signature = sha256(json.dumps([frame_signature, inspection_turn_id, phase]).encode()).hexdigest()
@@ -357,7 +364,7 @@ class DocumentOcrPreviewService:
                 connection.commit()
                 raise
             if saved:
-                return self._inspection_response(self._readback(saved), inspection_turn_id)
+                return self._inspection_response(self._readback(connection, saved), inspection_turn_id)
             preview = dict(preview_id=str(uuid4()), client_action_id=client_action_id, created_at=utc_now(),
                            text=text, question_count=question_count, generation=generation,
                            frame_signature=frame_signature, phase=phase)
@@ -368,6 +375,8 @@ class DocumentOcrPreviewService:
                 if (landmarks is None and draft['reason'] in {'insufficient_anchors', 'geometry_unavailable'}
                         and not draft['merged']):
                     draft['registration'] = landmark_diagnostics
+                attach_text_continuity(connection, scope, page_token, preview['preview_id'], frame, draft, preview['created_at'])
+                draft['text_continuity_checked'] = True
                 preview['page_draft'] = draft
             connection.execute("""INSERT INTO document_ocr_preview
                 (preview_id,child_id,session_id,lease_id,monitor_generation,frame_sha256,frame_signature,client_action_id,

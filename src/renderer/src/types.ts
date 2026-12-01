@@ -1444,6 +1444,15 @@ export type DocumentPreviewPageDraft = {
   reason: string
   has_archived_alternatives?: boolean
   alignment_method?: string
+  text_continuity?: {
+    method: 'ocr_text_geometry_v1'
+    status: 'candidate'
+    frame_count: number
+    lines: DocumentPreviewPageDraft['lines']
+    unmapped_lines?: (DocumentPreviewObservation & {
+      reason: string
+    })[]
+  }
   registration?: { method: string; status: string; mapped_line_count?: number; unmapped_line_count?: number }
   lines: (DocumentPreviewObservation & {
     canonical_polygon: number[][]

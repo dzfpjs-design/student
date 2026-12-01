@@ -591,7 +591,7 @@ def test_correction_stroke_cannot_jump_page_gutter() -> None:
     assert _marked_question_candidates(frame, blocks) == []
 
 
-@pytest.mark.parametrize("legacy_version", [None, 2])
+@pytest.mark.parametrize("legacy_version", [None, 2, 17])
 def test_new_requests_do_not_reuse_pre_fix_segmentation_cache(tmp_path: Path, legacy_version) -> None:
     service = LocalOcrService(tmp_path / "ocr.db", [FakeEngine()])
     payload = image_bytes()
