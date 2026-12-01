@@ -132,7 +132,7 @@ class VisualCaptureProducer:
                     self._pending[batch.artifact_id] = batch
         return details
 
-    def record_revision(self, session_id, artifact_id, content_signature, client_action_id, *, expected_generation):
+    def record_revision(self, session_id, artifact_id, content_signature, client_action_id, *, expected_generation, _before_record=None):
         staged = []
         staged_sources = []
         staged_commit = ExitStack()
@@ -209,7 +209,7 @@ class VisualCaptureProducer:
         try:
             with staged_commit:
                 result = self.monitor.record_revision(session_id, artifact_id, content_signature, client_action_id,
-                    expected_generation=expected_generation, _on_recorded=bind)
+                    expected_generation=expected_generation, _before_record=_before_record, _on_recorded=bind)
         except BaseException:
             for identity in staged:
                 self.host.discard_prepared(identity)

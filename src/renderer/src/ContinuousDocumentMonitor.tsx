@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { FileScan, Pause, Play, RotateCw } from 'lucide-react'
 import { ApiError, localApi } from './api'
 import { recoverDocumentOperations } from './documentOperationRecovery'
-import { DocumentFrameMonitor, PAGE_MOVEMENT_THRESHOLD, documentFrameDiagnosticBands, extractDocumentFrameFeatures, fingerprintSignature, type DocumentFrameDecision, type DocumentFrameFeatures } from './documentFrameMonitor'
+import { DocumentFrameMonitor, PAGE_MOVEMENT_THRESHOLD, contentChanged, documentFrameDiagnosticBands, extractDocumentFrameFeatures, fingerprintSignature, type DocumentFrameDecision, type DocumentFrameFeatures } from './documentFrameMonitor'
 import { configureDocumentCameraAutofocus, mediaDeviceFailure, mediaDeviceRegistration, openDocumentCameraStream, resolveBoundVideoDevice } from './mediaDevices'
 import type { DocumentMonitorState, DocumentMonitorStatus, DocumentOcrPreviewPhase, DocumentPageRevision } from './types'
 import { CAMERA_DEVICE_COMMAND, CAMERA_DEVICE_STATUS, CameraFrameClock, type CameraDeviceCommand, type CameraStatusRequest, type DocumentInspectionOutput, requestCameraDevice, waitForCameraFrame } from './cameraDeviceRuntime'
@@ -22,6 +22,8 @@ const BLACK_FRAME_CONFIRMATION_MS = 1_000
 const BLACK_FRAME_MAX_GAP_MS = 1_250
 const BLACK_FRAME_REOPEN_MS = 30_000
 const BLACK_FRAME_REARM_MS = 5_000
+// The formal OCR deadline is three minutes. Allow two more for local result recovery.
+const LATE_HOMEWORK_LOOKUP_LIMIT_MS = 5 * 60_000
 const BLACK_VIDEO_MESSAGE = '高拍仪画面接近全黑，暂时无法识别。请检查镜头是否被挡住，或打开补光、增加桌面照明。画面恢复后会自动识别。'
 type MonitorDiagnostic = 'frame_state' | 'frame_stalled' | 'ocr_started' | 'ocr_pending' | 'ocr_result' | 'ocr_discarded' | 'ocr_retry_considered' | 'revision_saved' | 'revision_inflight_interrupted' | 'revision_historical' | 'ocr_failed' | 'ocr_unconfirmed' | 'revision_failed' | 'revision_unconfirmed' | 'post_revision_failed'
 function monitorDiagnostic(event: MonitorDiagnostic, details: Record<string, unknown> = {}, level: 'info' | 'warn' = 'info'): void {
@@ -123,7 +125,9 @@ export function ContinuousDocumentMonitor({
   const lastStallDiagnosticAtRef = useRef(Number.NEGATIVE_INFINITY)
   const lastFramingGuidanceRef = useRef({ state: '' as DocumentMonitorState | '', at: Number.NEGATIVE_INFINITY })
   const forceCaptureRef = useRef(false)
-  const captureRecovery = useRef<'ready' | 'unconfirmed' | 'unavailable'>('ready')
+  const receiptsReadable = useRef(false)
+  const receiptRetryTimer = useRef<number | undefined>(undefined)
+  const lateHomeworkRead = useRef<AbortController | null>(null)
   const pendingInspectRef = useRef<(((success: boolean, output?: DocumentInspectionOutput) => void) & {
     deferReview?: boolean; inspectionTurnId?: string; partialClaimed?: boolean
   }) | null>(null)
@@ -166,6 +170,7 @@ export function ContinuousDocumentMonitor({
   const previewPhaseRef = useRef(localOcrPreviewPhase)
   useLayoutEffect(() => {
     if (previewPhaseRef.current === localOcrPreviewPhase) return
+    lateHomeworkRead.current?.abort()
     previewPhaseRef.current = localOcrPreviewPhase
     const inspection = pendingInspectRef.current
     if (inspection?.inspectionTurnId) {
@@ -182,6 +187,7 @@ export function ContinuousDocumentMonitor({
   useLayoutEffect(() => {
     analysisActiveRef.current = analysisActive
     if (!analysisActive) {
+      lateHomeworkRead.current?.abort()
       blackFramesRef.current = null
       if (blackRecoveryRef.current) blackRecoveryRef.current.stableSince = null
       setBlackVideo(false)
@@ -321,6 +327,9 @@ export function ContinuousDocumentMonitor({
   }, [])
 
   const release = useCallback((reason: string): Promise<boolean> => {
+    lateHomeworkRead.current?.abort()
+    window.clearTimeout(receiptRetryTimer.current)
+    receiptsReadable.current = false
     invalidatePreviewPage()
     blackFramesRef.current = null
     if (blackRecoveryRef.current) blackRecoveryRef.current.stableSince = null
@@ -386,7 +395,7 @@ export function ContinuousDocumentMonitor({
   const captureStablePage = useCallback(async (): Promise<void> => {
     const video = videoRef.current
     const stream = streamRef.current, lease = leaseRef.current
-    if (!runningRef.current || !stream || !lease || !video || video.videoWidth < 320 || processingRef.current || captureRecovery.current !== 'ready' || !monitorRef.current.canCaptureAt(Date.now())) return
+    if (!runningRef.current || !stream || !lease || !video || video.videoWidth < 320 || processingRef.current || !receiptsReadable.current || !monitorRef.current.canCaptureAt(Date.now())) return
     const generation = generationRef.current
     const freshnessEpoch = freshnessEpochRef.current
     const lifecycleEpoch = lifecycleEpochRef.current
@@ -410,6 +419,8 @@ export function ContinuousDocumentMonitor({
     let revisionStarted = false
     let revisionCompleted = false
     let ocrStartedAt = 0
+    let submittedContent: DocumentFrameFeatures['contentFingerprint']
+    let submittedSignature = ''
     let ocrPendingTimer: number | null = null
     let discardLogged = false
     let inspectionOutput: DocumentInspectionOutput | undefined
@@ -465,6 +476,9 @@ export function ContinuousDocumentMonitor({
       const imageBase64 = canvas.toDataURL('image/jpeg', 0.94).split(',', 2)[1]
       const trialFrameId = await retainTrialFrame(imageBase64, 'ocr_capture')
       if (!currentOrRetry()) return
+      lateHomeworkRead.current?.abort()
+      submittedContent = snapshotFeatures.contentFingerprint
+      submittedSignature = fingerprintSignature(snapshotFeatures.fingerprint)
       ocrStarted = true
       ocrStartedAt = Date.now()
       monitorDiagnostic('ocr_started')
@@ -483,7 +497,7 @@ export function ContinuousDocumentMonitor({
         && artifact.extracted_text.trim()) {
         monitorRef.current.markStaleCaptureAttempt(Date.now())
         revisionStarted = true
-        await localApi.recordDocumentMonitorRevision(sessionId, artifact.artifact_id, fingerprintSignature(snapshotFeatures.fingerprint))
+        await localApi.recordDocumentMonitorRevision(sessionId, artifact.artifact_id, submittedSignature)
         revisionCompleted = true
         monitorDiagnostic('revision_historical', { latency_ms: Math.max(0, Math.min(300_000, Date.now() - ocrStartedAt)) })
         if (ownsSnapshot()) setMessage('刚才拍清的作业已保存，继续读取当前纸面。')
@@ -510,7 +524,7 @@ export function ContinuousDocumentMonitor({
       const textCandidate = selectOcrTextCandidate(artifact)
       revisionStarted = true
       const saved = await localApi.recordDocumentMonitorRevision(
-        sessionId, artifact.artifact_id, fingerprintSignature(snapshotFeatures.fingerprint)
+        sessionId, artifact.artifact_id, submittedSignature
       )
       revisionCompleted = true
       monitorDiagnostic('revision_saved', { latency_ms: Math.max(0, Math.min(300_000, Date.now() - ocrStartedAt)) })
@@ -574,14 +588,31 @@ export function ContinuousDocumentMonitor({
       const unconfirmed = cause instanceof ApiError && cause.code === 'DOCUMENT_OPERATION_RESULT_UNCONFIRMED'
       if (ocrStarted) monitorDiagnostic(revisionStarted ? revisionCompleted ? 'post_revision_failed' : unconfirmed ? 'revision_unconfirmed' : 'revision_failed' : unconfirmed ? 'ocr_unconfirmed' : 'ocr_failed',
         { latency_ms: Math.max(0, Math.min(300_000, Date.now() - ocrStartedAt)) }, 'warn')
-      if (live() && cause instanceof ApiError && cause.code === 'DOCUMENT_OPERATION_RESULT_UNCONFIRMED') {
-        captureRecovery.current = 'unconfirmed'
-        forceCaptureRef.current = false
-        const pending = pendingInspectRef.current
-        pendingInspectRef.current = null
-        pending?.(false)
-        setAnalysisBlocked(true)
-        setMessage('这次页面操作没有确认保存结果，不会自动重发；需要时请再说“检查当前页”。')
+      if (unconfirmed && ownsSnapshot()) {
+        if (submittedContent) monitorRef.current.markUnconfirmedCapture(submittedContent)
+        setRecoveryNotice('刚才一次纸面识别的保存结果待核对。继续书写或翻页后，高拍仪会自动保存新画面。')
+        setMessage('正在等待下一次清晰的纸面变化。')
+        const actionId = cause.details?.document_action_id
+        if (!explicitlyRequested && capturePhase === 'homework_capture' && !revisionStarted && submittedContent
+            && typeof actionId === 'string' && actionId && pageBoundaryEpochRef.current === capturePageEpoch) {
+          const owner = new AbortController()
+          lateHomeworkRead.current = owner
+          owner.signal.addEventListener('abort', () => {
+            if (lateHomeworkRead.current === owner) lateHomeworkRead.current = null
+          }, { once: true })
+          recoverLateHomeworkOcr(sessionId, actionId, submittedSignature, owner,
+            () => ownsSnapshot() && pageBoundaryEpochRef.current === capturePageEpoch,
+            () => {
+              const now = readLiveFeatures()
+              return now !== null && !!now.contentFingerprint && !contentChanged(now.contentFingerprint, submittedContent)
+                && (deviceFrameClock.current.frameAgeMs() ?? Infinity) < 750
+                && monitorRef.current.matchesStableFrame(now, Date.now(), deviceFrameClock.current.frameToken(), true)
+            },
+            () => {
+              setRecoveryNotice('上一次拍摄的作业识别结果已找回，已保存到本节课的纸面记录。')
+              monitorDiagnostic('revision_historical', { latency_ms: Math.max(0, Math.min(300_000, Date.now() - ocrStartedAt)) })
+            })
+        }
         return
       }
       if (!current()) return
@@ -678,22 +709,29 @@ export function ContinuousDocumentMonitor({
       if (!current()) return
       trialPolicyRef.current = monitor.trial_capture_policy
       monitorGenerationRef.current = monitor.generation
-      try {
-        const recovered = await recoverDocumentOperations(sessionId, localApi.pendingDocumentReceipts, localApi.acknowledgeDocumentReceipt, current)
+      let retryDelay = 5_000
+      const recover = async (): Promise<void> => {
         if (!current()) return
-        captureRecovery.current = recovered.unconfirmed ? 'unconfirmed' : 'ready'
-        setAnalysisBlocked(recovered.unconfirmed > 0)
-        const notice = recovered.unconfirmed ? '上次页面操作还有未确认的结果。需要重新检查整页时，可以说“检查当前页”。'
-          : recovered.historical ? '先前有一次识别未收到保存回执。高拍仪已重新连接，会自动识别并保存新拍的作业页。'
-          : recovered.saved ? '上次页面操作的保存结果已找回，没有重新识别图片；这还不代表题目已核对或掌握。' : null
-        setRecoveryNotice(notice)
-        if (notice && (recovered.unconfirmed || recovered.saved)) window.dispatchEvent(new CustomEvent('hsc-agent-intervention', { detail: { sessionId, sourceType: 'document_monitor', message: notice } }))
-      } catch {
-        if (!current()) return
-        captureRecovery.current = 'unavailable'
-        setAnalysisBlocked(true)
-        setRecoveryNotice('上次页面操作的恢复状态暂时无法读取，不会自动重发；可以稍后再请我检查当前页。')
+        try {
+          const recovered = await recoverDocumentOperations(sessionId, localApi.pendingDocumentReceipts, localApi.acknowledgeDocumentReceipt, current)
+          if (!current()) return
+          receiptsReadable.current = true
+          setAnalysisBlocked(false)
+          const notice = recovered.unconfirmed ? '先前一次纸面识别的保存结果待核对。高拍仪会自动识别并保存新拍的作业页。'
+            : recovered.historical ? '先前有一次识别未收到保存回执。高拍仪已重新连接，会自动识别并保存新拍的作业页。'
+            : recovered.saved ? '上次页面操作的保存结果已找回，没有重新识别图片；这还不代表题目已核对或掌握。' : null
+          setRecoveryNotice(notice)
+          if (notice && (recovered.unconfirmed || recovered.saved)) window.dispatchEvent(new CustomEvent('hsc-agent-intervention', { detail: { sessionId, sourceType: 'document_monitor', message: notice } }))
+        } catch {
+          if (!current()) return
+          receiptsReadable.current = false
+          setAnalysisBlocked(true)
+          setRecoveryNotice('上次页面操作的恢复状态暂时无法读取，正在自动重查。')
+          receiptRetryTimer.current = window.setTimeout(() => { void recover() }, retryDelay)
+          retryDelay = Math.min(60_000, retryDelay * 2)
+        }
       }
+      void recover()
       if (!current()) return
       const binding = (await localApi.deviceBindings()).find((item) => item.device_type === 'document_camera')
       if (!current()) return
@@ -879,7 +917,7 @@ export function ContinuousDocumentMonitor({
     runningRef.current = shouldRun
     setRevision(null)
     setRecoveryNotice(null)
-    captureRecovery.current = 'ready'
+    receiptsReadable.current = false
     setAnalysisBlocked(false)
     setCloudFeedback(null)
     setFrameState('stabilizing')
@@ -1016,6 +1054,7 @@ export function ContinuousDocumentMonitor({
         releaseDocumentCapture()
         if ((deviceFrameClock.current.frameAgeMs() ?? Infinity) >= 1250) cancelFramePreview()
         if ((deviceFrameClock.current.frameAgeMs() ?? Infinity) >= 1500 && !freshnessInvalidRef.current) {
+          lateHomeworkRead.current?.abort()
           invalidatePreviewPage()
           freshnessInvalidRef.current = true
           lifecycleEpochRef.current += 1
@@ -1027,7 +1066,10 @@ export function ContinuousDocumentMonitor({
       }
       freshnessInvalidRef.current = false
       if (decision.state === 'page_changed' || decision.state === 'no_page'
-        || (decision.state === 'stabilizing' && decision.motionScore >= PAGE_MOVEMENT_THRESHOLD)) pageBoundaryEpochRef.current += 1
+        || (decision.state === 'stabilizing' && decision.motionScore >= PAGE_MOVEMENT_THRESHOLD)) {
+        pageBoundaryEpochRef.current += 1
+        lateHomeworkRead.current?.abort()
+      }
       if (decision.state !== 'stable' && processingRef.current) {
         visualInterruptionEpochRef.current += 1
         freshnessEpochRef.current += 1
@@ -1091,18 +1133,16 @@ export function ContinuousDocumentMonitor({
           inspectionOwner(Boolean(output), output)
         }
         if (frameToken !== null && frameAge !== null && frameAge < 1250 && lease && stream && serverGeneration !== undefined) {
-          if (inspectionOwner?.inspectionTurnId && !processingRef.current && captureRecovery.current === 'ready'
+          if (inspectionOwner?.inspectionTurnId && !processingRef.current && receiptsReadable.current
               && isWarmLocalPreviewCandidate(features, decision.motionScore)) {
             inspectionOwner.partialClaimed = true
           }
           const inspectionTurnId = inspectionOwner?.partialClaimed ? inspectionOwner.inspectionTurnId : undefined
           observePreview({ video, features, motion: decision.motionScore, token: frameToken, generation: serverGeneration, leaseId: lease,
             cameraKey: JSON.stringify([generation, serverGeneration, lease]),
-            // An unconfirmed official operation keeps its own no-replay fence.
-            // Fresh local drafts have independent action IDs and cannot submit a revision.
-            allowClear: decision.state === 'stable' && (!decision.captureRecommended || captureRecovery.current === 'unconfirmed') && !forceCaptureRef.current,
+            allowClear: decision.state === 'stable' && !decision.captureRecommended && !forceCaptureRef.current,
             pageChanged: decision.changed && decision.state === 'page_changed',
-            available: !processingRef.current && (!forceCaptureRef.current || Boolean(inspectionTurnId)) && captureRecovery.current !== 'unavailable',
+            available: !processingRef.current && (!forceCaptureRef.current || Boolean(inspectionTurnId)) && receiptsReadable.current,
             ...(inspectionTurnId ? { inspection: { turnId: inspectionTurnId, report: finishInspection, unavailable: () => finishInspection() } } : {}),
             current: () => runningRef.current && analysisActiveRef.current && generationRef.current === generation
               && streamRef.current === stream && leaseRef.current === lease && monitorGenerationRef.current === serverGeneration
@@ -1231,7 +1271,10 @@ export function ContinuousDocumentMonitor({
             return
           }
         }
-        captureRecovery.current = 'ready'
+        if (!receiptsReadable.current) {
+          detail.resolve?.(false)
+          return
+        }
         forceCaptureRef.current = true
         setMessage('请移开手并保持页面稳定，我会立即检查。')
         const finish = (success: boolean, output?: DocumentInspectionOutput): void => { clearTimeout(watchdog); detail.signal?.removeEventListener('abort', abort); if (output) detail.report?.(output); detail.resolve?.(success) }
@@ -1316,9 +1359,7 @@ export function ContinuousDocumentMonitor({
           <span>重连：{reconnectAttempt > 0 ? `第 ${reconnectAttempt} 次` : '无需重连'}</span>
         </div>
         {recoveryNotice && <p>{recoveryNotice}</p>}
-        <small>{showBlackVideo ? '高拍仪仍在检查新画面。' : analysisActive && status === 'active' && localOcrPreviewPhase && captureRecovery.current === 'unconfirmed'
-          ? '高拍仪会继续自动读取新画面，将识别文字存为本机待核对草稿。'
-          : analysisActive && status === 'active' && !analysisBlocked
+        <small>{showBlackVideo ? '高拍仪仍在检查新画面。' : analysisActive && status === 'active' && !analysisBlocked
           ? '每半秒检查画面；稳定后识别，通常间隔至少15秒；被中断时会尽快重试，不变时约5分钟复查。'
           : !analysisActive ? '进入作业或学习阶段后才会自动识别页面。'
             : analysisBlocked ? '页面识别暂受阻，原因见上方提示。' : '设备连接并恢复页面识别后才会自动检查。'}</small>
@@ -1368,6 +1409,50 @@ function normalizePageOrientation(value: number | undefined): 0 | 90 | 180 | 270
 
 function frameStateLabel(state: DocumentMonitorState): string {
   return ({ no_page: '等待放好书本或作业纸', stabilizing: '等待页面稳定', writing: '正在书写', occluded: '持续观察中', page_changed: '检测到翻页或大幅变化', stable: '页面稳定', capture_failed: '本地识别失败' })[state]
+}
+
+/** A delayed result can complete the original homework snapshot without holding the live camera. */
+function recoverLateHomeworkOcr(sessionId: string, actionId: string, signature: string, owner: AbortController,
+  stillOwned: () => boolean, samePaper: () => boolean, onSaved: () => void): void {
+  const { signal } = owner
+  let timer: number | undefined
+  let delay = 2_000
+  let artifactId: string | undefined
+  const current = (): boolean => !signal.aborted && stillOwned()
+  const deadline = window.setTimeout(() => owner.abort(), LATE_HOMEWORK_LOOKUP_LIMIT_MS)
+  signal.addEventListener('abort', () => {
+    window.clearTimeout(timer)
+    window.clearTimeout(deadline)
+  }, { once: true })
+  function schedule(): void {
+    if (!current()) { owner.abort(); return }
+    timer = window.setTimeout(() => { void check().catch(() => owner.abort()) }, delay)
+    delay = Math.min(60_000, delay * 2)
+  }
+  async function check(): Promise<void> {
+    if (!current()) { owner.abort(); return }
+    if (!artifactId) {
+      try {
+        const artifact = await localApi.readSavedDocumentOcr(sessionId, actionId, signal)
+        if (!current() || !artifact.artifact_id || !artifact.extracted_text.trim()) { owner.abort(); return }
+        artifactId = artifact.artifact_id
+      } catch (error) {
+        const pending = error instanceof ApiError && (
+          (error.status === 409 && (error.code ?? error.message) === 'DOCUMENT_OPERATION_RESULT_UNCONFIRMED')
+          || error.code === 'LOCAL_SERVICE_OFFLINE' || error.status === 408 || (error.status ?? 0) >= 500)
+        if (pending || (error instanceof DOMException && error.name === 'TimeoutError')) schedule()
+        else owner.abort()
+        return
+      }
+    }
+    if (!samePaper()) { schedule(); return }
+    // A revision has its own receipt. A lost response must not create a second revision POST.
+    try {
+      await localApi.recordDocumentMonitorRevision(sessionId, artifactId, signature, signal)
+      if (current()) onSaved()
+    } finally { owner.abort() }
+  }
+  schedule()
 }
 
 function frameStateMessage(state: DocumentMonitorState): string {

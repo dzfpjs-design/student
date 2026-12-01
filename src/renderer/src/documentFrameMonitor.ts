@@ -46,6 +46,7 @@ export class DocumentFrameMonitor {
   private previousFrameToken: number | null = null
   private lastCapturedFingerprint: Uint8Array | null = null
   private lastCapturedContent: DocumentContentFingerprint | null = null
+  private unconfirmedContent: DocumentContentFingerprint | undefined
   private lastCaptureAt: number | null = null
   private lastAttemptAt: number | null = null
   private lastEarlyRetryAt: number | null = null
@@ -114,7 +115,8 @@ export class DocumentFrameMonitor {
       features.contentFingerprint && this.lastCapturedContent
         ? contentChanged(features.contentFingerprint, this.lastCapturedContent)
         : capturedDifference >= 3.5)
-    const captureRecommended = next === 'stable' && this.canCaptureAt(observedAt) && (
+    const captureRecommended = next === 'stable' && this.canCaptureAt(observedAt)
+      && (!this.unconfirmedContent || contentChanged(features.contentFingerprint, this.unconfirmedContent)) && (
       this.lastCapturedFingerprint === null
       || changedSinceCapture
       || elapsed >= this.options.refreshCaptureIntervalMs
@@ -130,10 +132,16 @@ export class DocumentFrameMonitor {
   }
 
   markCaptured(fingerprint: Uint8Array, capturedAt: number, contentFingerprint?: DocumentContentFingerprint): void {
+    this.unconfirmedContent = undefined
     this.lastCapturedFingerprint = new Uint8Array(fingerprint)
     this.lastCapturedContent = copyContent(contentFingerprint) ?? null
     this.lastCaptureAt = capturedAt
     this.lastAttemptAt = capturedAt
+  }
+
+  /** Do not resubmit these pixels on a timed refresh. New writing can start a separate capture. */
+  markUnconfirmedCapture(content: DocumentContentFingerprint): void {
+    this.unconfirmedContent = copyContent(content)
   }
 
   matchesCapturedPage(features: DocumentFrameFeatures): boolean {
@@ -200,6 +208,7 @@ export class DocumentFrameMonitor {
     this.previousFrameToken = null
     this.lastCapturedFingerprint = null
     this.lastCapturedContent = null
+    this.unconfirmedContent = undefined
     this.lastCaptureAt = null
     // Preserve the last attempt across device resets within this component.
     this.earlyRetryNotBefore = null

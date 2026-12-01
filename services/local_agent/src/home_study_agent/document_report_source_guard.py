@@ -16,7 +16,7 @@ def is_report_cloud_page(connection, artifact):
         (artifact['artifact_id'], artifact['child_id'], artifact['session_id'], sha256(b'').hexdigest())).fetchone())
 
 
-def persist_monitor_details(database, session_id, artifact_id, changes, *, baseline):
+def persist_monitor_details(database, session_id, artifact_id, changes, *, baseline, on_saved=None):
     """Merge this capture's fields against its original read; preserve other writers."""
     allowed = {'monitor_frame_sha256', 'monitor_generation', 'monitor_capture_phase', 'cloud_vision_fallback'}
     if not isinstance(changes, dict) or not isinstance(baseline, dict) or not set(changes) <= allowed:
@@ -60,6 +60,8 @@ def persist_monitor_details(database, session_id, artifact_id, changes, *, basel
                 return None
             c.execute('UPDATE capture_artifact SET details_json=? WHERE artifact_id=? AND session_id=?',
                       (encoded, artifact_id, session_id))
+            if on_saved is not None:
+                on_saved(c)
             c.commit()
             return {'details': merged, 'cloud_candidate_publication': publication}
     result = publish(guarded=False)

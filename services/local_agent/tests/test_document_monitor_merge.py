@@ -113,6 +113,9 @@ def test_http_conflict_preserves_latest_candidate_and_same_action_replays(tmp_pa
         current = {**cloud('concurrent answer'), 'privacy': {'original_frame_uploaded': False, 'gate': 'newer'}}
         def provider(_image, *, request_id, **kwargs):
             calls.append(request_id)
+            # A fresh capture may be prepared while the earlier provider reply is in flight.
+            from home_study_agent.document_operation_receipts import DocumentOperationReceipts
+            DocumentOperationReceipts(db).prepare(sid, 'independent-later-ocr', 'ocr', ['merge-ocr'])
             artifact_id = request_id.removeprefix('artifact:')
             with db.connect() as c:
                 details = json.loads(c.execute('SELECT details_json FROM capture_artifact WHERE artifact_id=?', (artifact_id,)).fetchone()[0])
@@ -123,6 +126,7 @@ def test_http_conflict_preserves_latest_candidate_and_same_action_replays(tmp_pa
         monkeypatch.setattr(client.app.state.document_vision, 'analyze_page', provider)
         body = {'image_base64': base64.b64encode(synthetic_image()).decode(), 'client_action_id': 'merge-ocr'}
         route = f'/v1/sessions/{sid}/document-monitor/ocr'
+        assert client.post(f'/v1/sessions/{sid}/document-monitor/receipts/ocr/merge-ocr/prepare').is_success
         first = client.post(route, json=body)
         assert first.status_code == 200, first.text
         saved = first.json()
@@ -137,4 +141,15 @@ def test_http_conflict_preserves_latest_candidate_and_same_action_replays(tmp_pa
         assert replay['artifact_id'] == saved['artifact_id']
         assert replay['cloud_candidate_publication'] == saved['cloud_candidate_publication']
         assert replay['details']['cloud_vision_fallback'] == current
+        duplicate = client.post(route, json={**body, 'client_action_id': 'independent-later-ocr'})
+        assert duplicate.status_code == 409
+        assert duplicate.json()['detail'] == {
+            'code': 'DOCUMENT_OCR_FRAME_ALREADY_SUBMITTED', 'details': {'original_action_id': 'merge-ocr'}}
+        receipt_root = f'/v1/sessions/{sid}/document-monitor/receipts/ocr'
+        for name, predecessors, original in [
+            ('duplicate-again', ['independent-later-ocr'], 'independent-later-ocr'),
+            ('seek-real-result', ['merge-ocr', 'duplicate-again'], 'merge-ocr')]:
+            assert client.post(receipt_root + '/' + name + '/prepare', json={'supersedes': predecessors}).is_success
+            duplicate = client.post(route, json={**body, 'client_action_id': name})
+            assert duplicate.status_code == 409 and duplicate.json()['detail']['details']['original_action_id'] == original
         assert calls == ['artifact:' + saved['artifact_id']]

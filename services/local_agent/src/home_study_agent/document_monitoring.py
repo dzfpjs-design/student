@@ -273,7 +273,7 @@ class DocumentMonitoringService:
 
     def record_revision(
         self, session_id: str, artifact_id: str, content_signature: str, client_action_id: str,
-        *, expected_generation: int | None = None, expected_phase: str | None = None, _on_recorded=None,
+        *, expected_generation: int | None = None, expected_phase: str | None = None, _before_record=None, _on_recorded=None,
     ) -> dict:
         if not content_signature or len(content_signature) > 512:
             raise ValueError("invalid document content signature")
@@ -286,6 +286,8 @@ class DocumentMonitoringService:
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             monitor = self._active_monitor(connection, session_id)
+            if _before_record is not None:
+                _before_record(connection)
             if expected_phase and self._active_study_session(session_id, connection)['state'] != expected_phase:
                 raise ValueError('document observation phase changed')
             # The OCR caller captures this epoch before starting work. Validate

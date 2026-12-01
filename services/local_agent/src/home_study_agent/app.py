@@ -129,7 +129,7 @@ from .device_registry import (
 )
 from .document_monitoring import DocumentMonitoringService
 from .answer_attempt_ledger import AnswerAttemptLedger
-from .document_operation_receipts import DocumentOperationReceipts
+from .document_operation_receipts import DocumentFrameAlreadySubmitted, DocumentOperationReceipts
 from .document_learning import DocumentLearningService
 from .document_vision import DocumentVisionService, DocumentVisionError
 from .pilot_test_telemetry import PilotTestTelemetryService, PilotSubmissionReplay
@@ -1282,6 +1282,10 @@ class DocumentMonitorRevisionRequest(BaseModel):
     artifact_id: str = Field(min_length=8, max_length=128)
     content_signature: str = Field(min_length=1, max_length=512)
     client_action_id: str = Field(min_length=8, max_length=128)
+
+
+class DocumentDeliveryPrepareRequest(BaseModel):
+    supersedes: list[str] = Field(default_factory=list, max_length=128)
 
 
 class ObservationCorrectionRequest(BaseModel):
@@ -6477,28 +6481,34 @@ def _create_app_without_money_owner(
             if payload.capture_kind == 'multiframe_candidate' and payload.trial_frame_id:
                 raise ValueError('composite candidate cannot be a retained original frame')
             document_trial_capture.validate_ocr_frame(session_id, payload.trial_frame_id, frame_digest)
+            document_operation_receipts.require_current_delivery(session_id, payload.client_action_id, 'ocr')
             with database.connect() as connection:
                 existing = connection.execute("SELECT artifact_id,session_id,details_json FROM capture_artifact WHERE client_action_id=?",
                                               (payload.client_action_id,)).fetchone()
             if existing:
+                prior_details = json.loads(existing["details_json"] or "{}")
                 if (existing["session_id"] != session_id
-                        or json.loads(existing["details_json"] or "{}").get("monitor_frame_sha256") != frame_digest
-                        or json.loads(existing["details_json"] or "{}").get("monitor_capture_kind", "single_frame") != payload.capture_kind):
+                        or prior_details.get("monitor_frame_sha256") != frame_digest
+                        or prior_details.get("monitor_capture_kind", "single_frame") != payload.capture_kind):
                     raise HTTPException(status_code=409, detail="DOCUMENT_OCR_ACTION_CONFLICT")
                 if document_operation_receipts.read(session_id, payload.client_action_id, 'ocr')['status'] != 'saved':
                     raise HTTPException(status_code=409, detail='DOCUMENT_OCR_RESULT_UNCONFIRMED')
+                if (prior_details.get('monitor_generation') != monitor_generation
+                        or prior_details.get('monitor_capture_phase', 'study') != capture_phase):
+                    raise ValueError('DOCUMENT_CAPTURE_RESULT_OUT_OF_SCOPE')
                 await run_local(document_trial_capture.bind_ocr, session_id, payload.trial_frame_id, existing['artifact_id'], frame_digest)
                 replayed = media_ai._artifact_for_workflow(existing["artifact_id"])
                 publication = replayed.get('details', {}).get('monitor_cloud_publication')
                 if publication is not None:
                     replayed['cloud_candidate_publication'] = publication
                 return replayed
-            document_operation_receipts.require_current_delivery(session_id, payload.client_action_id, 'ocr')
             if document_ocr_lock.locked():
                 raise HTTPException(status_code=409, detail="DOCUMENT_OCR_BUSY")
             # CPU OCR must not occupy the event loop serving speech and stop.
             async with document_ocr_lock:
                 require_live_monitor()
+                document_operation_receipts.require_current_delivery(session_id, payload.client_action_id, 'ocr',
+                                                                     claim=True, frame_sha256=frame_digest)
                 try:
                     artifact = await asyncio.to_thread(
                         ocr_workflow.process, session_id, image_bytes, payload.client_action_id, False,
@@ -6585,18 +6595,30 @@ def _create_app_without_money_owner(
                     details["cloud_vision_fallback"] = vision
                     monitor_changes['cloud_vision_fallback'] = vision
                 from .document_report_source_guard import persist_monitor_details
+                def saved_homework_ocr(connection):
+                    monitor = document_monitoring._active_monitor(connection, session_id)
+                    if (monitor['generation'] != monitor_generation
+                            or document_monitoring._active_study_session(session_id, connection)['state'] != capture_phase):
+                        raise ValueError('document observation was superseded')
+                    document_operation_receipts.record(session_id, payload.client_action_id, 'ocr',
+                                                        artifact['artifact_id'], connection=connection)
                 publication = await run_local(persist_monitor_details, database, session_id, artifact["artifact_id"],
-                                              monitor_changes, baseline=baseline)
+                                              monitor_changes, baseline=baseline,
+                                              on_saved=saved_homework_ocr if capture_phase != 'study' else None)
                 details = publication['details']
                 artifact["details"] = visual_capture.publish(visual_prepared) if visual_prepared else details
                 if publication['cloud_candidate_publication'] is not None:
                     artifact['cloud_candidate_publication'] = publication['cloud_candidate_publication']
                 await run_local(document_trial_capture.bind_ocr, session_id, payload.trial_frame_id, artifact['artifact_id'], frame_digest)
+        except DocumentFrameAlreadySubmitted as error:
+            raise HTTPException(status_code=409, detail={'code': error.code,
+                'details': {'original_action_id': error.original_action_id}}) from error
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         if capture_phase == 'study' and payload.capture_kind == 'single_frame':
             behavior_integration.ocr_completed(session_id, artifact, payload.client_action_id)
-        document_operation_receipts.record(session_id, payload.client_action_id, 'ocr', artifact['artifact_id'])
+        if capture_phase == 'study':
+            document_operation_receipts.record(session_id, payload.client_action_id, 'ocr', artifact['artifact_id'])
         return artifact
 
     @application.get('/v1/sessions/{session_id}/document-monitor/receipts/{operation}/{client_action_id}')
@@ -6606,14 +6628,47 @@ def _create_app_without_money_owner(
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
+    @application.get('/v1/sessions/{session_id}/document-monitor/receipts/{operation}/{client_action_id}/result')
+    def read_saved_document_result(session_id: str, operation: str, client_action_id: str) -> dict:
+        try:
+            with database.connect() as c:
+                c.execute('BEGIN')
+                monitor = document_monitoring._active_monitor(c, session_id)
+                session = document_monitoring._active_study_session(session_id, c)
+                receipt = document_operation_receipts.read(session_id, client_action_id, operation, connection=c)
+                if receipt['status'] != 'saved':
+                    raise ValueError('DOCUMENT_OPERATION_RESULT_UNCONFIRMED')
+                active_lease = c.execute("""SELECT 1 FROM sensor_lease l JOIN daily_session s USING(session_id)
+                    WHERE s.session_id=? AND s.child_id=? AND s.observation_status='enabled' AND l.device_type='document_camera'
+                    AND l.status='active' AND julianday(l.expires_at)>julianday('now') LIMIT 1""",
+                    (session_id, monitor['child_id'])).fetchone()
+                if not active_lease:
+                    raise ValueError('DOCUMENT_CAPTURE_RESULT_OUT_OF_SCOPE')
+                artifact = media_ai._artifact(c, receipt['artifact_id'])
+                details = artifact['details']
+                if (details.get('monitor_generation') != monitor['generation']
+                        or details.get('monitor_capture_phase') != session['state']):
+                    raise ValueError('DOCUMENT_CAPTURE_RESULT_OUT_OF_SCOPE')
+                if operation == 'revision':
+                    result = document_monitoring._revision(c, receipt['revision_id'])
+                else:
+                    result = artifact
+                    result['local_path'] = None
+                    if 'monitor_cloud_publication' in details:
+                        result['cloud_candidate_publication'] = details['monitor_cloud_publication']
+                return {**receipt, 'result': result}
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
     @application.get('/v1/sessions/{session_id}/document-monitor/receipts')
     async def pending_document_receipts(session_id: str) -> list:
         return document_operation_receipts.pending(session_id)
 
     @application.post('/v1/sessions/{session_id}/document-monitor/receipts/{operation}/{client_action_id}/prepare')
-    async def prepare_document_receipt(session_id: str, operation: str, client_action_id: str) -> dict:
+    async def prepare_document_receipt(session_id: str, operation: str, client_action_id: str,
+                                       payload: Optional[DocumentDeliveryPrepareRequest] = None) -> dict:
         try:
-            return document_operation_receipts.prepare(session_id, client_action_id, operation)
+            return document_operation_receipts.prepare(session_id, client_action_id, operation, payload.supersedes if payload else ())
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -6693,17 +6748,23 @@ def _create_app_without_money_owner(
             details = json.loads(captured["details_json"] or "{}") if captured else {}
             epoch = details.get("monitor_generation")
             phase = details.get('monitor_capture_phase', 'study')
+            def claim_page(connection):
+                document_operation_receipts.require_current_delivery(
+                    session_id, payload.client_action_id, 'revision', claim=True, connection=connection)
+
             if phase in {'homework_capture', 'plan_review'}:
                 if document_monitoring._active_study_session(session_id)['state'] != phase:
                     raise ValueError('document observation phase changed')
+                def saved_page(connection, revision):
+                    document_operation_receipts.record(session_id, payload.client_action_id, 'revision',
+                        revision['artifact_id'], revision['revision_id'], connection=connection)
                 revision = await asyncio.to_thread(document_monitoring.record_revision,
                     session_id, payload.artifact_id, payload.content_signature, payload.client_action_id,
-                    expected_generation=epoch, expected_phase=phase)
-                document_operation_receipts.record(session_id, payload.client_action_id, 'revision', revision['artifact_id'], revision['revision_id'])
+                    expected_generation=epoch, expected_phase=phase, _before_record=claim_page, _on_recorded=saved_page)
                 return revision
             revision = await asyncio.to_thread(visual_capture.record_revision,
                 session_id, payload.artifact_id, payload.content_signature, payload.client_action_id,
-                expected_generation=epoch,
+                expected_generation=epoch, _before_record=claim_page,
             )
             revision["learning_analysis"] = document_learning.enqueue(session_id, revision["revision_id"])
             agent_orchestrator.companion_memory.observe_document_revision(revision["revision_id"])

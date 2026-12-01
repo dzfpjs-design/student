@@ -1,3 +1,4 @@
+import { validateDocumentReceiptList, type DocumentDeliveryReceipt } from './documentOperationRecovery'
 import { collectMistakeLearningDrafts } from './mistakeLearningDraftExport'
 import {nativeClientExecution} from './nativeClientExecution'
 import { changeParentDraftAuthority,parentDraftAuthorityVersion } from './parentDraftAuthority'
@@ -77,6 +78,7 @@ let configuredSessionToken = ''
 let parentToken = ''
 let parentRecoveryUnlockAuthority:number|null=null
 let runtimeEpoch = 0
+const unresolvedDocumentDeliveries = new Map<string, Set<string>>()
 let runtimeIdentityCheck: { epoch: number; promise: Promise<void> } | null = null
 /** Main independently authorizes every read/prepare/discard; no PIN/token enters a snapshot. */
 export const createParentDraftRecoveryPort:ParentDraftRecoveryFactory=(childId,scope)=>{
@@ -166,6 +168,7 @@ export async function requestTutorExplanationSettings(command: import('../../mai
 export function resetRuntimeCache(reason: 'runtime' | 'rotation_complete' = 'runtime'): void {
   changeParentDraftAuthority(reason)
   runtimeEpoch += 1
+  unresolvedDocumentDeliveries.clear()
   observationIntents.reset()
   configuredBaseUrl = null
   configuredSessionToken = ''
@@ -319,29 +322,128 @@ export async function request<T>(path: string, init?: RequestInit, retryVoiceCon
   finally { if (guardPrivacy) window.removeEventListener('hsc-privacy-pause', cancelVoiceRetry) }
 }
 
-async function requestDocumentMutation<T>(sessionId: string, operation: 'ocr' | 'revision', body: { client_action_id: string } & Record<string, unknown>, timeoutMs: number): Promise<T> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  const stop = (): void => controller.abort()
+type DocumentOperation = DocumentDeliveryReceipt['operation']
+
+function rememberUnconfirmedDocument(sessionId: string, operation: DocumentOperation, actionId: string): void {
+  const key = operation + '/' + sessionId
+  const ids = unresolvedDocumentDeliveries.get(key) ?? new Set<string>()
+  if (ids.size < 128) ids.add(actionId)
+  unresolvedDocumentDeliveries.set(key, ids)
+}
+
+async function pendingDocumentReceipts(sessionId: string): Promise<DocumentDeliveryReceipt[]> {
+  const epoch = runtimeEpoch
+  const receipts = await request<DocumentDeliveryReceipt[]>(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/document-monitor/receipts`,
+    { cache: 'no-store', signal: AbortSignal.timeout(5_000) }, false, true)
+  validateDocumentReceiptList(receipts, sessionId)
+  if (runtimeEpoch !== epoch) throw new ApiError('本机服务已切换，请重新读取作业记录。', undefined, 'LOCAL_SERVICE_CHANGED')
+  for (const item of receipts) {
+    if (item.status === 'unconfirmed' && !item.previous_monitor_generation) {
+      rememberUnconfirmedDocument(sessionId, item.operation, item.client_action_id)
+    }
+  }
+  return receipts
+}
+
+async function readSavedDocumentResult<T>(sessionId: string, operation: DocumentOperation, actionId: string,
+  signal: AbortSignal, expectedArtifactId?: unknown): Promise<T> {
+  const path = `/v1/sessions/${encodeURIComponent(sessionId)}/document-monitor/receipts/${operation}/${encodeURIComponent(actionId)}/result`
+  const saved = await request<DocumentDeliveryReceipt & { result?: T & { session_id?: string; artifact_id?: string; revision_id?: string } }>(
+    path, { cache: 'no-store', signal }, false, true)
+  validateDocumentReceiptList([saved], sessionId)
+  if (saved.status !== 'saved' || saved.operation !== operation || saved.client_action_id !== actionId
+    || !saved.result || saved.result.session_id !== sessionId || saved.result.artifact_id !== saved.artifact_id
+    || (operation === 'revision' && (saved.result.revision_id !== saved.revision_id || saved.artifact_id !== expectedArtifactId))) {
+    throw new ApiError('原纸面的保存记录与本次采集不符。', undefined, 'DOCUMENT_RECOVERY_SCOPE_MISMATCH')
+  }
+  return saved.result
+}
+
+async function requestDocumentMutation<T>(sessionId: string, operation: DocumentOperation, body: { client_action_id: string } & Record<string, unknown>, timeoutMs: number, ownerSignal?: AbortSignal): Promise<T> {
+  const epoch = runtimeEpoch
+  const privacy = new AbortController()
+  const deadline = new AbortController()
+  const timer = setTimeout(() => deadline.abort(), timeoutMs)
+  const stop = (): void => privacy.abort()
+  const captureScope = ownerSignal ? AbortSignal.any([privacy.signal, ownerSignal]) : privacy.signal
+  const signal = AbortSignal.any([captureScope, deadline.signal])
+  const active = (): boolean => !captureScope.aborted && runtimeEpoch === epoch
   window.addEventListener('hsc-privacy-pause', stop, { once: true })
-  const receiptPath = `/v1/sessions/${encodeURIComponent(sessionId)}/document-monitor/receipts/${operation}/${encodeURIComponent(body.client_action_id)}`
+  const root = `/v1/sessions/${encodeURIComponent(sessionId)}/document-monitor`
+  const receiptPath = `${root}/receipts/${operation}/${encodeURIComponent(body.client_action_id)}`
+  let resultId = body.client_action_id
+  let resultReceiptPath = receiptPath
+  const key = operation + '/' + sessionId
+  const supersedes = [...(unresolvedDocumentDeliveries.get(key) ?? [])]
+  let submitted = false
+  let canReadLater = false
+  const unknownResult = (): ApiError => new ApiError('这次页面操作的保存结果尚未确认。', undefined,
+    'DOCUMENT_OPERATION_RESULT_UNCONFIRMED', undefined, undefined,
+    operation === 'ocr' && canReadLater && active() ? { document_action_id: resultId } : undefined)
   try {
-    const prepared = await request<{ session_id: string; client_action_id: string; operation: string; status: string }>(receiptPath + '/prepare', { method: 'POST', signal: controller.signal })
+    const prepared = await request<{ session_id: string; client_action_id: string; operation: string; status: string }>(receiptPath + '/prepare', {
+      method: 'POST', signal, ...(supersedes.length ? { body: JSON.stringify({ supersedes }) } : {})
+    })
     if (prepared.session_id !== sessionId || prepared.client_action_id !== body.client_action_id || prepared.operation !== operation || prepared.status !== 'prepared') {
       throw new ApiError('页面操作的恢复记录没有确认保存，尚未提交图片。', undefined, 'DOCUMENT_RECOVERY_NOT_PREPARED')
     }
-    if (controller.signal.aborted) throw new DOMException('Document submission cancelled', 'AbortError')
-    const result = await request<T>(`/v1/sessions/${encodeURIComponent(sessionId)}/document-monitor/${operation === 'ocr' ? 'ocr' : 'revisions'}`, {
-      method: 'POST', body: JSON.stringify(body), signal: controller.signal })
-    // Losing this acknowledgement leaves a recoverable notice, not another OCR.
-    await request(receiptPath + '/acknowledge', { method: 'POST', signal: AbortSignal.timeout(5_000) }).catch(() => undefined)
+    if (!active() || signal.aborted) throw unknownResult()
+    const pending = unresolvedDocumentDeliveries.get(key)
+    supersedes.forEach(id => pending?.delete(id))
+    if (pending?.size === 0) unresolvedDocumentDeliveries.delete(key)
+    let result: T
+    try {
+      submitted = true
+      result = await request<T>(root + (operation === 'ocr' ? '/ocr' : '/revisions'), {
+        method: 'POST', body: JSON.stringify(body), signal })
+    } catch (error) {
+      const duplicateFrame = operation === 'ocr' && error instanceof ApiError && error.code === 'DOCUMENT_OCR_FRAME_ALREADY_SUBMITTED'
+      if (duplicateFrame) {
+        const original = error.details?.original_action_id
+        if (!active() || typeof original !== 'string' || !supersedes.includes(original)) throw unknownResult()
+        resultId = original
+        resultReceiptPath = root + '/receipts/ocr/' + encodeURIComponent(original)
+        rememberUnconfirmedDocument(sessionId, operation, body.client_action_id)
+      }
+      const uncertain = duplicateFrame || signal.aborted || error instanceof SyntaxError || (error instanceof ApiError && (
+        error.code === 'LOCAL_SERVICE_OFFLINE'
+        || ['DOCUMENT_OCR_RESULT_UNCONFIRMED', 'DOCUMENT_OPERATION_RESULT_UNCONFIRMED'].includes(error.code ?? error.message)
+        || (error.status ?? 0) >= 500))
+      if (!uncertain) {
+        if (active()) rememberUnconfirmedDocument(sessionId, operation, body.client_action_id)
+        throw error
+      }
+      if (!active()) throw unknownResult()
+      // Query this operation once, independently of the expired upload deadline.
+      // Never recover by uploading the image or by reading the latest page.
+      const lookup = new AbortController()
+      const readTimer = setTimeout(() => lookup.abort(), 3_000)
+      try {
+        result = await readSavedDocumentResult<T>(sessionId, operation, resultId,
+          AbortSignal.any([lookup.signal, captureScope]), body.artifact_id)
+      } catch (readError) {
+        canReadLater = active() && (lookup.signal.aborted || (readError instanceof ApiError && (
+          readError.code === 'LOCAL_SERVICE_OFFLINE' || (readError.status ?? 0) >= 500
+          || (readError.status === 409 && (readError.code ?? readError.message) === 'DOCUMENT_OPERATION_RESULT_UNCONFIRMED'))))
+        if (duplicateFrame && active()) rememberUnconfirmedDocument(sessionId, operation, resultId)
+        throw unknownResult()
+      }
+      finally { clearTimeout(readTimer) }
+    }
+    if (!active()) throw unknownResult()
+    // A missing acknowledgement only leaves a delivery record for the next read.
+    await request(resultReceiptPath + '/acknowledge', { method: 'POST', signal: AbortSignal.any([captureScope, AbortSignal.timeout(5_000)]) }).catch(() => undefined)
+    if (!active()) throw unknownResult()
     return result
   } catch (error) {
-    // A lost mutation response is not proof that OCR or its save did not run.
-    if (controller.signal.aborted || error instanceof SyntaxError
-      || (error instanceof ApiError && (error.code === 'LOCAL_SERVICE_OFFLINE'
-        || error.code === 'DOCUMENT_OCR_RESULT_UNCONFIRMED' || (error.status !== undefined && error.status >= 500)))) {
-      throw new ApiError('页面操作没有确认保存结果，不会自动重发。', undefined, 'DOCUMENT_OPERATION_RESULT_UNCONFIRMED')
+    if (!active()) throw unknownResult()
+    if (signal.aborted || error instanceof SyntaxError || (error instanceof ApiError && (
+      error.code === 'LOCAL_SERVICE_OFFLINE' || error.code === 'DOCUMENT_OPERATION_RESULT_UNCONFIRMED' || (error.status ?? 0) >= 500))) {
+      // Even a lost prepare reply can leave a durable row, without sending any pixels.
+      rememberUnconfirmedDocument(sessionId, operation, body.client_action_id)
+      if (!submitted) throw new ApiError('准备记录未确认，本次图片尚未提交。', undefined, 'DOCUMENT_RECOVERY_NOT_PREPARED')
+      throw unknownResult()
     }
     throw error
   } finally { clearTimeout(timer); window.removeEventListener('hsc-privacy-pause', stop) }
@@ -1675,12 +1777,13 @@ export const localApi = {
     request(`/v1/sessions/${encodeURIComponent(sessionId)}/document-observation-segments`, {
       method: 'POST', signal: AbortSignal.timeout(5_000), body: JSON.stringify(payload)
     }),
-  recordDocumentMonitorRevision: (sessionId: string, artifactId: string, contentSignature: string): Promise<DocumentPageRevision> =>
+  recordDocumentMonitorRevision: (sessionId: string, artifactId: string, contentSignature: string, signal?: AbortSignal): Promise<DocumentPageRevision> =>
     requestDocumentMutation(sessionId, 'revision', {
       artifact_id: artifactId, content_signature: contentSignature, client_action_id: crypto.randomUUID()
-    }, 30_000),
-  pendingDocumentReceipts: (sessionId: string): Promise<import('./documentOperationRecovery').DocumentDeliveryReceipt[]> =>
-    request(`/v1/sessions/${encodeURIComponent(sessionId)}/document-monitor/receipts`, { signal: AbortSignal.timeout(5_000) }),
+    }, 30_000, signal),
+  readSavedDocumentOcr: (sessionId: string, actionId: string, signal: AbortSignal): Promise<OcrArtifact> =>
+    readSavedDocumentResult<OcrArtifact>(sessionId, 'ocr', actionId, AbortSignal.any([signal, AbortSignal.timeout(3_000)])),
+  pendingDocumentReceipts,
   originalDocumentVoiceSource: (sessionId: string, turnId: string, signal?: AbortSignal): Promise<DocumentPageRevision & {
     source_voice_input_id: string; local_only: true; cloud_transmission_allowed: false; mastery_update_allowed: false;
     observed_question_selection?: 'page' | 'selected' | 'ambiguous' | 'unavailable'
