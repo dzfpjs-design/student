@@ -155,6 +155,8 @@ def test_cloud_failures_only_release_already_verified_local_reading_for_known_tr
         assert blocked({**fallback,'privacy':{**fallback['privacy'],'face_detected':True}})
         assert blocked({**fallback,'privacy':{**fallback['privacy'],'original_frame_uploaded':True}})
         assert blocked({**fallback,'provenance':{}})
+        assert not blocked({**fallback, 'provenance': dict(source='openai_compatible_vision', local_text_preserved=True)})
+        assert blocked({**fallback, 'provenance': dict(source='unknown', local_text_preserved=True)})
         c.execute('UPDATE privacy_preference SET cloud_model_text_allowed=0 WHERE singleton_id=1')
         assert blocked(fallback)
 

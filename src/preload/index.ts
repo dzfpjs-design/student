@@ -133,6 +133,7 @@ const api = {
   },
   petAudioSettings: (childId: string, parentToken: string, command: import('../shared/petAudioSettings').PetAudioSettingsCommand): Promise<import('../shared/petAudioSettings').PetAudioSettingsSummary> =>
     ipcRenderer.invoke('pet-audio:settings', childId, parentToken, command),
+  documentVisionSettings: (parentToken: string, command: import('../shared/documentVisionSettings').DocumentVisionCommand): Promise<import('../shared/documentVisionSettings').DocumentVisionSummary> => ipcRenderer.invoke('document-vision:settings', parentToken, command),
   tutorExplanationSettings: (parentToken: string, command: import('../main/tutor-explanation-handler').TutorExplanationCommand): Promise<import('../main/tutor-explanation-handler').TutorExplanationResponse> => ipcRenderer.invoke('tutor-explanation:settings', parentToken, command),
   getModelSettings: (): Promise<ModelSummary> =>
     ipcRenderer.invoke('model:get-settings'),

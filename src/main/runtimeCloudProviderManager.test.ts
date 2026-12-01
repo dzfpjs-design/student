@@ -78,11 +78,16 @@ it('does not credit a new cache revision from an old coalesced restart', async (
   release(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}', { status: 200 })); await Promise.all([first, coalesced])
   expect(spawned).toHaveLength(2); expect(spawned[1].env.HSC_TTS_API_KEY).toBeUndefined(); expect(m.cloudProviderRevisionApplied(revision)).toBe(false)
 })
+async function verifyAbnormalShutdown(m: LocalServiceManager) {
+  await expect(m.stop()).rejects.toMatchObject({ code: 'LOCAL_SERVICE_SHUTDOWN_ABNORMAL' })
+  managers.splice(managers.indexOf(m), 1)
+}
 it('invalidates applied credit on actual child exit and rejects its scheduled recovery', async () => {
   const m = manager(); const token = await m.restartCloudProviderSnapshot(saved, m.admitCloudProviderRefresh())
   const child = spawned.at(-1)!.child; child.exitCode = 1; child.emit('exit', 1, null);child.emit('close', 1, null)
   expect(m.cloudProviderSnapshotApplied(token)).toBe(false)
   expect(() => m.admitCloudProviderRefresh()).toThrow('CLOUD_PROVIDER_REFRESH_BUSY')
+  await verifyAbnormalShutdown(m)
 })
 it('never refreshes externally managed or protected-failed runtime caches', async () => {
   const m = manager(); vi.stubEnv('HSC_LOCAL_API_URL', 'http://127.0.0.1:1234')
@@ -118,4 +123,33 @@ it('actual child exit during refreshed health wait invalidates token and rejects
  vi.mocked(fetch).mockImplementation(async input=>{if(String(input).endsWith('/shutdown')){finishSyntheticCloudChild();return new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200})}health=true;return new Promise<Response>(()=>{})})
  const refreshing=m.restartCloudProviderSnapshot(nulls,m.admitCloudProviderRefresh()),rejected=expect(refreshing).rejects.toThrow('本地学习服务启动已取消');while(!health)await Promise.resolve()
  spawned.at(-1)!.child.exitCode=1;spawned.at(-1)!.child.emit('exit', 1, null);spawned.at(-1)!.child.emit('close', 1, null);await rejected;expect(m.cloudProviderRevisionApplied(m.getCloudProviderRevision())).toBe(false);expect(()=>m.admitCloudProviderRefresh()).toThrow('CLOUD_PROVIDER_REFRESH_BUSY')
+ await verifyAbnormalShutdown(m)
+})
+
+it('applies the encrypted camera selection to a new child, removes stale overrides on disable, and restores the original Alibaba route', async () => {
+  const m = manager()
+  const custom = { provider: 'openai_compatible', pageInkEnabled: true, baseUrl: 'https://vision.example.test/v1', model: 'vendor/model-test', apiKey: 'synthetic-camera-key' } as const
+  vi.stubEnv('hsc_document_vision_api_key', 'synthetic-inherited-vision-key')
+  m.setAsrConfig(saved.asrConfig)
+  await m.start()
+  const initialPid = spawned.at(-1)!.child
+  await m.applyDocumentVisionSelection(custom)
+  const fresh = spawned.at(-1)!
+  expect(fresh.child).not.toBe(initialPid)
+  expect(m.cloudProviderRevisionApplied(m.getCloudProviderRevision())).toBe(true)
+  expect(fresh.env).toMatchObject({ HSC_DOCUMENT_VISION_ENABLED: '1', HSC_DOCUMENT_VISION_PROVIDER: 'openai_compatible', HSC_DOCUMENT_VISION_CREDENTIAL_SOURCE: 'dedicated_vision',
+    HSC_DOCUMENT_VISION_API_KEY: custom.apiKey, HSC_DOCUMENT_VISION_BASE_URL: custom.baseUrl, HSC_DOCUMENT_VISION_MODEL: custom.model, HSC_ASR_API_KEY: saved.asrConfig.apiKey })
+  expect(fresh.env.hsc_document_vision_api_key).toBeUndefined()
+  m.setDocumentVisionConfig({ dailyRequestLimit: 15 })
+  await m.restart()
+  expect(spawned.at(-1)!.env).toMatchObject({ HSC_DOCUMENT_VISION_API_KEY: custom.apiKey, HSC_DOCUMENT_VISION_DAILY_REQUEST_LIMIT: '15' })
+  await m.applyDocumentVisionSelection({ ...custom, pageInkEnabled: false })
+  const disabled = spawned.at(-1)!.env
+  expect(disabled.HSC_DOCUMENT_VISION_ENABLED).toBe('0')
+  expect(disabled.HSC_DOCUMENT_VISION_API_KEY).toBeUndefined()
+  expect(disabled.HSC_DOCUMENT_VISION_BASE_URL).toBeUndefined()
+  await m.applyDocumentVisionSelection(null)
+  const restored = spawned.at(-1)!.env
+  expect(restored).toMatchObject({ HSC_DOCUMENT_VISION_ENABLED: '1', HSC_DOCUMENT_VISION_CREDENTIAL_SOURCE: 'asr_same_origin', HSC_DOCUMENT_VISION_BASE_URL: saved.asrConfig.baseUrl })
+  expect(restored.HSC_DOCUMENT_VISION_API_KEY).toBeUndefined()
 })

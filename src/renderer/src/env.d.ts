@@ -85,6 +85,7 @@ interface Window {
     onControlledGameClosed?: (callback: (reason: string, gameSessionId: string) => void) => () => void
     closeControlledMedia?: (reason?: string, expectedSessionId?: string) => Promise<{ closed: boolean; sessionId?: string; proof?: string }>
     onControlledMediaClosed?: (callback: (reason: string, contentSessionId: string) => void) => () => void
+    documentVisionSettings?: (parentToken: string, command: import('../../shared/documentVisionSettings').DocumentVisionCommand) => Promise<import('../../shared/documentVisionSettings').DocumentVisionSummary>
     tutorExplanationSettings?: (parentToken: string, command: import('../../main/tutor-explanation-handler').TutorExplanationCommand) => Promise<import('../../main/tutor-explanation-handler').TutorExplanationResponse>
     petAudioSettings?: (childId: string, parentToken: string, command: import('../../shared/petAudioSettings').PetAudioSettingsCommand) => Promise<import('../../shared/petAudioSettings').PetAudioSettingsSummary>
     getModelSettings: () => Promise<DesktopModelSummary>

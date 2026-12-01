@@ -1,5 +1,6 @@
 import { ParentReviewCourse } from './ParentReviewCourse'
 import { ParentAssistedPage } from './ParentAssistedPage'
+import { DocumentVisionSettingsPanel } from './DocumentVisionSettingsPanel'
 import { TutorExplanationSettingsPanel } from './TutorExplanationSettingsPanel'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { COSYVOICE_DEFAULT_MODEL, supportsCompanionVoice } from '../../shared/cosyvoice-catalog'
@@ -368,6 +369,7 @@ export function ParentCenter({ children, model, onClose, draftHost: externalDraf
             {initialSection === 'voice_setup' && <p role="status">请核对讲题模型和实时语音，并在下方隐私设置中明确授权云端音频。保存配置后可返回继续；本机配置齐全不代表云连接已通过验证。</p>}
             <ModelSettingsPanel initial={model} />
             <TutorExplanationSettingsPanel />
+            <DocumentVisionSettingsPanel />
             <QwenRealtimeSettingsPanel />
             <VoiceSettingsPanel />
             {initialSection === 'voice_setup' && <a href="#parent-voice-privacy">核对云端音频授权</a>}

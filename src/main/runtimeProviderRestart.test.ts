@@ -34,6 +34,7 @@ async function fixture(saved: boolean) {
   const asr = saved ? { provider: 'dashscope', apiKey: 'synthetic-asr', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'public-asr' } : null
   const voice = saved ? { provider: 'aliyun_cosyvoice', apiKey: 'synthetic-voice', relayUrl: '', voiceId: 'public-voice' } : null
   const tutorExplanationConfig = saved ? { apiKey: 'synthetic-tutor-key', baseUrl: 'https://tutor.example.test/v1', model: 'deepseek-test' } : null
+  const documentVisionSelection = saved ? { provider: 'openai_compatible', baseUrl: 'https://vision.example.test/v1', model: 'vision-test', apiKey: 'synthetic-vision', pageInkEnabled: true } : null
   let cached: unknown = { modelConfig: { apiKey: 'synthetic-old' }, asrConfig: { apiKey: 'synthetic-old' }, voiceConfig: { apiKey: 'synthetic-old' } }
   let token: unknown
   const manager = {
@@ -49,12 +50,12 @@ async function fixture(saved: boolean) {
   const voiceSettings = { loadEffective: vi.fn(async () => voice) }
   const context: Record<string, unknown> = { app: { getPath: () => directory }, process: { env: {} },
     primaryWindow: { isDestroyed: () => false, webContents: { id: 1 } },
-    localService: manager, modelSettings, asrSettings, qwenRealtimeSettings, voiceSettings, loadTutorExplanationConfig: async () => tutorExplanationConfig }
+    localService: manager, modelSettings, asrSettings, qwenRealtimeSettings, voiceSettings, loadTutorExplanationConfig: async () => tutorExplanationConfig, loadDocumentVisionSelection: async () => documentVisionSelection }
   const module = await import('./runtime-provider-refresh')
   context.cloudProviders = new module.RuntimeProviderRefresh()
   context.cloudProviderSettingsFingerprint = module.cloudProviderSettingsFingerprint
   runInNewContext(callback(), context)
-  return { context, manager, modelSettings, asrSettings, voiceSettings, expected: { modelConfig: model, asrConfig: asr, voiceConfig: voice, tutorExplanationConfig }, cached: () => cached,
+  return { context, manager, modelSettings, asrSettings, voiceSettings, expected: { modelConfig: model, asrConfig: asr, voiceConfig: voice, tutorExplanationConfig, documentVisionSelection }, cached: () => cached,
     close: () => rm(directory, { recursive: true, force: true }) }
 }
 it('actual existing runtime handler reloads saved primary/fallback, ASR and effective voice without saving', async () => {
@@ -72,7 +73,7 @@ it('actual existing runtime handler clears all stale cloud caches when saved rec
   const f = await fixture(false)
   try {
     await (f.context.handler as Function)({ sender: { id: 1 } })
-    expect(f.cached()).toEqual({ modelConfig: null, asrConfig: null, voiceConfig: null, tutorExplanationConfig: null })
+    expect(f.cached()).toEqual({ modelConfig: null, asrConfig: null, voiceConfig: null, tutorExplanationConfig: null, documentVisionSelection: null })
   } finally { await f.close() }
 })
 it.each(['old restart', 'old start', 'scheduled recovery'])('actual runtime refuses %s admission instead of returning its old ready state', async () => {

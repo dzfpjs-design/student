@@ -30,7 +30,9 @@ function fixture() {
  const provider = new RuntimeProviderRefresh()
  const fetchImpl=vi.fn(async()=>new Response(answer,{status:200}))
  const exchange=vi.fn((c:typeof config,o:string,_f:unknown,s?:AbortSignal)=>exchangeQwenRealtimeSdp(c,o,fetchImpl as typeof fetch,s))
- const context:any={ readVoiceRuntimePolicy:vi.fn(async()=>({version:1,capture:'configured',runtimeEpoch:1})), primaryWindow:window, cloudProviders:provider, qwenRealtimeSettings:{load:vi.fn(()=>{entered.resolve();return loaded.promise})}, exchangeQwenRealtimeSdp:exchange,
+ const context:any={ nativeRealtimeCapabilities:{register:vi.fn(()=>'synthetic-connection')},trackNativeRealtimeOwner:vi.fn(),
+  requireNormalCloudRuntime:vi.fn(),suppressHouseholdProvisioningSlots:vi.fn(async()=>{}),app:{getPath:()=> 'synthetic-not-read'},
+  readVoiceRuntimePolicy:vi.fn(async()=>({version:1,capture:'configured',runtimeEpoch:1})), primaryWindow:window, cloudProviders:provider, qwenRealtimeSettings:{load:vi.fn(()=>{entered.resolve();return loaded.promise})}, exchangeQwenRealtimeSdp:exchange,
   diagnosticRecorder:{record:vi.fn(async()=>undefined)},AbortController,AbortSignal,DOMException,Date,Error }
  runInNewContext(handlerText(),context)
  return { context,provider,sender,window,entered,loaded,fetchImpl,exchange,run:()=>context.handler({sender},offer), cleanup:()=>expect(['did-start-navigation','destroyed','render-process-gone'].map(x=>sender.listenerCount(x))).toEqual([0,0,0]) }
@@ -114,6 +116,7 @@ it.each(['voice:realtime-save-settings','voice:realtime-clear-settings'])('actua
 it('actual runtime:restart cancels old settings wait before reload reads and preserves original applied ready result',async()=>{
  const f=fixture();const old=f.run().catch((e:any)=>e);await f.entered.promise
  f.context.process={env:{}};f.context.app={getPath:()=> 'synthetic-not-read'};f.context.cloudProviderSettingsFingerprint=vi.fn(async()=> 'opaque-unchanged')
+ f.context.loadDocumentVisionSelection=vi.fn(async()=>null);f.context.loadTutorExplanationConfig=vi.fn(async()=>null)
  f.context.modelSettings={load:vi.fn(async()=>null)};f.context.asrSettings={load:vi.fn(async()=>null)};f.context.qwenRealtimeSettings.load=vi.fn(async()=>config);f.context.voiceSettings={loadEffective:vi.fn(async()=>null)}
  const token={child:'synthetic-fresh',epoch:2,revision:1};f.context.localService={admitCloudProviderRefresh:vi.fn(()=>({syntheticAdmission:true})),restartCloudProviderSnapshot:vi.fn(async()=>token),cloudProviderSnapshotApplied:vi.fn(t=>t===token),getRuntime:()=>({status:'ready',synthetic:true})}
  runInNewContext(handlerText('runtime:restart'),f.context);const reload=f.context.handler({sender:f.sender})

@@ -79,6 +79,9 @@ class DocumentMonitoringService:
                   ON observed_question(child_id, last_seen_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_observed_question_occurrence_revision
                   ON observed_question_occurrence(revision_id);
+                CREATE TABLE IF NOT EXISTS document_inline_answer_projection (
+                  revision_id TEXT PRIMARY KEY REFERENCES document_page_revision(revision_id) ON DELETE CASCADE
+                );
                 CREATE TABLE IF NOT EXISTS observed_answer_evidence (
                   visual_answer_evidence_id TEXT PRIMARY KEY,
                   occurrence_id TEXT NOT NULL UNIQUE REFERENCES observed_question_occurrence(occurrence_id) ON DELETE CASCADE,
@@ -141,8 +144,8 @@ class DocumentMonitoringService:
         A page that is still under the camera may keep the same content signature
         for hours.  Waiting for a changed page would therefore strand every
         revision accepted before the question-bank tables were introduced.
-        Only revisions with no recorded occurrences are considered, and the
-        normal observation writer retains the same evidence and dedupe rules.
+        Reconsider incomplete occurrences using the same evidence and dedupe
+        rules as a newly accepted revision.
         """
         if not connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='capture_artifact'"
@@ -172,8 +175,65 @@ class DocumentMonitoringService:
         ).fetchall()
         for row in rows:
             DocumentMonitoringService._record_question_observations(
-                connection, row, row["revision_id"], row["created_at"]
+                connection, row, row["revision_id"], row["created_at"], legacy=True
             )
+        DocumentMonitoringService._backfill_inline_answers(connection)
+
+    @staticmethod
+    def _backfill_inline_answers(connection):
+        """Only supplement existing occurrences backed by the original successful OCR receipt."""
+        from .observed_question_regions import printed_word_key
+        pending = connection.execute('''SELECT r.revision_id FROM document_page_revision r WHERE NOT EXISTS (
+            SELECT 1 FROM document_inline_answer_projection p WHERE p.revision_id=r.revision_id)''').fetchall()
+        if not pending:
+            return
+        tables = {r[0] for r in connection.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('ocr_review_item','ocr_review_event','document_vision_request')")}
+        for (revision_id,) in pending:
+            if not connection.execute('INSERT OR IGNORE INTO document_inline_answer_projection VALUES(?)',
+                                      (revision_id,)).rowcount or 'document_vision_request' not in tables:
+                continue
+            row = connection.execute('''SELECT a.*,r.content_sha256,r.created_at AS accepted_at,v.result_json
+                FROM document_page_revision r JOIN capture_artifact a ON a.artifact_id=r.artifact_id
+                    AND a.child_id=r.child_id AND a.session_id=r.session_id AND a.artifact_type='document_ocr'
+                JOIN document_vision_request v ON v.child_id=a.child_id AND v.request_id='artifact:'||a.artifact_id
+                    AND v.status='succeeded'
+                WHERE r.revision_id=? AND a.status IN ('completed','quality_warning')
+                    AND NOT EXISTS (SELECT 1 FROM deletion_job d WHERE d.child_id=r.child_id
+                        AND d.target_id=r.artifact_id AND d.target_type IN ('capture_artifact','capture_artifact_raw_media'))''',
+                (revision_id,)).fetchone()
+            if not row or (hashlib.sha256(DocumentMonitoringService._normalized_text(
+                    row['extracted_text'] or '').encode()).hexdigest() != row['content_sha256']):
+                continue
+            if 'ocr_review_item' in tables and connection.execute('''SELECT 1 FROM ocr_review_item
+                    WHERE artifact_id=? AND child_id=? AND status IN ('confirmed','skipped') LIMIT 1''',
+                    (row['artifact_id'], row['child_id'])).fetchone():
+                continue
+            if 'ocr_review_event' in tables and connection.execute('''SELECT 1 FROM ocr_review_event
+                    WHERE artifact_id=? AND event_type != 'prepared' LIMIT 1''',(row['artifact_id'],)).fetchone():
+                continue
+            try:
+                details = json.loads(row['details_json'])
+                receipt = json.loads(row['result_json'])
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(details,dict) or not isinstance(receipt,dict) or details.get('cloud_vision_fallback') != receipt:
+                continue
+            cloud_blocks = DocumentMonitoringService._cloud_question_blocks(details)
+            pipeline = details.get('local_pipeline')
+            local_blocks = pipeline.get('question_blocks') if isinstance(pipeline,dict) else None
+            local_blocks = local_blocks if isinstance(local_blocks,list) else []
+            answers = DocumentMonitoringService._unique_cloud_answers(cloud_blocks, local_blocks)
+            for occurrence in connection.execute('''SELECT o.occurrence_id,o.question_id,q.canonical_text
+                    FROM observed_question_occurrence o JOIN observed_question q ON q.question_id=o.question_id
+                    AND q.child_id=o.child_id WHERE o.revision_id=? AND o.artifact_id=? AND o.child_id=?
+                    AND NOT EXISTS (SELECT 1 FROM observed_answer_evidence e WHERE e.occurrence_id=o.occurrence_id)''',
+                    (revision_id, row['artifact_id'], row['child_id'])):
+                evidence = answers.get(printed_word_key(occurrence['canonical_text']))
+                if evidence:
+                    DocumentMonitoringService._record_answer_evidence(connection, occurrence_id=occurrence['occurrence_id'],
+                        question_id=occurrence['question_id'], artifact=row, revision_id=revision_id,
+                        answer_evidence=evidence, now=row['accepted_at'])
 
     def start(self, session_id: str, client_action_id: str) -> dict:
         now = utc_now()
@@ -380,6 +440,7 @@ class DocumentMonitoringService:
                 client_action_id),
             )
             self._record_question_observations(connection, artifact, revision_id, now)
+            connection.execute('INSERT INTO document_inline_answer_projection VALUES(?)',(revision_id,))
             connection.execute(
                 "UPDATE document_monitor_session SET current_state='stable',updated_at=? WHERE monitor_id=?",
                 (now, monitor["monitor_id"]),
@@ -551,7 +612,7 @@ class DocumentMonitoringService:
         return hashlib.sha256(compact.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _cloud_question_blocks(details: dict[str, Any]) -> list[dict[str, Any]]:
+    def _cloud_question_blocks(details: dict[str, Any], *, legacy=False) -> list[dict[str, Any]]:
         """Group grounded cloud OCR blocks into complete numbered questions.
 
         The cloud path only receives the privacy-gated binary page region.  Its
@@ -572,7 +633,7 @@ class DocumentMonitoringService:
         from .mistake_capture import QUESTION_MARKER
 
         grouped = []
-        for _, region in grouped_answer_regions(blocks, QUESTION_MARKER):
+        for _, region in grouped_answer_regions(blocks, QUESTION_MARKER, inline=not legacy):
             printed = [item for item in region if item.get('source') in (None, 'printed')]
             answers = [item for item in region if item.get('source') in ('handwritten', 'grading_mark')]
             text = "\n".join(DocumentMonitoringService._normalized_text(item['text']) for item in printed)
@@ -634,7 +695,23 @@ class DocumentMonitoringService:
         )
 
     @staticmethod
-    def _record_question_observations(connection: Any, artifact: Any, revision_id: str, now: str) -> None:
+    def _unique_cloud_answers(cloud_blocks, local_blocks):
+        from .observed_question_regions import printed_word_key
+        cloud_answers = {}
+        for item in cloud_blocks:
+            key = printed_word_key(item['text'])
+            cloud_answers[key] = None if key in cloud_answers else item['answer_evidence']
+        local_keys = set()
+        for item in local_blocks:
+            if isinstance(item,dict):
+                key = printed_word_key(str(item.get('text') or ''))
+                if key in local_keys:
+                    cloud_answers.pop(key, None)
+                local_keys.add(key)
+        return cloud_answers
+
+    @staticmethod
+    def _record_question_observations(connection: Any, artifact: Any, revision_id: str, now: str, *, legacy=False) -> None:
         """Persist complete local question blocks and queue marked ones once.
 
         The scoring and crop publication step runs as part of the accepting
@@ -698,7 +775,7 @@ class DocumentMonitoringService:
                         "rapidocr_question_block_v1" if is_legacy_rapidocr else "current"
                     ),
                 })
-        from .observed_question_regions import projected_questions
+        from .observed_question_regions import printed_word_key, projected_questions
         proofs = projected_questions(connection, revision_id, artifact["artifact_id"], artifact["child_id"]) if (
             isinstance(pipeline, dict) and pipeline.get('text_geometry')) else {}
         if isinstance(pipeline, dict) and pipeline.get('text_geometry'):
@@ -706,10 +783,14 @@ class DocumentMonitoringService:
         for reconstructed, proof in proofs.items():
             candidates.append(dict(text=reconstructed,source_kind='located_question',
                                    confidence=proof['confidence']))
-        candidates.extend(DocumentMonitoringService._cloud_question_blocks(details))
+        cloud_blocks = DocumentMonitoringService._cloud_question_blocks(details, legacy=legacy)
+        candidates.extend(cloud_blocks)
         if not candidates:
             return
         page_text = DocumentMonitoringService._normalized_text(str(artifact["extracted_text"] or ""))
+        # Preserve boundaries within digit strings and case-sensitive symbols.
+        # Only join sources on a complete printed stem in this one artifact.
+        cloud_answers = {} if legacy else DocumentMonitoringService._unique_cloud_answers(cloud_blocks, blocks)
         marked = {
             DocumentMonitoringService._normalized_text(item["question_text"])
             for item in MistakeCaptureService._marked_wrong_questions(details)
@@ -791,17 +872,21 @@ class DocumentMonitoringService:
             if proof:
                 connection.execute("INSERT OR IGNORE INTO observed_question_source_region VALUES(?,?)",
                                    (occurrence_id,json.dumps(proof,ensure_ascii=False,allow_nan=False)))
-            if block.get("source_kind") == "located_question":
-                continue
-            answer_evidence = list(block.get("answer_evidence") or [])
+            answer_evidence = list(block.get("answer_evidence") or []) if legacy or block['source_kind'] == 'local_ocr' else []
             if facts:
                 answer_evidence.extend([
                     {"source": "handwritten", "text": facts["answer_text"], "confidence": facts["confidence"]},
                     {"source": "grading_mark", "text": "cross_like", "confidence": facts["confidence"],
                      "bbox": facts.get("mark_bbox_xywh")},
                 ])
-            else:
+            elif block['source_kind'] != 'located_question':
                 answer_evidence.extend(marked_evidence.get(source_text, []))
+            # Local and remote readings share a single immutable occurrence.
+            # A local printed stem can acquire a missing *unverified* answer;
+            # a competing remote reading never replaces an existing local role.
+            roles = {item['source'] for item in DocumentMonitoringService._answer_evidence(answer_evidence)}
+            answer_evidence.extend(item for item in (cloud_answers.get(printed_word_key(question_text)) or [])
+                                   if item['source'] not in roles)
             DocumentMonitoringService._record_answer_evidence(
                 connection, occurrence_id=occurrence_id, question_id=question_id,
                 artifact=artifact, revision_id=revision_id,

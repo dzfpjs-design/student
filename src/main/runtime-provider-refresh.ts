@@ -7,7 +7,10 @@ import type { CloudAsrConfig } from './asr-settings'
 import type { VoiceConfig } from './voice-settings'
 import type { TutorExplanationConfig } from './tutor-explanation-settings'
 
+import type { DocumentVisionSelection } from './document-vision-route'
+
 export type CloudProviderSnapshot = {
+  documentVisionSelection?: DocumentVisionSelection
   modelConfig: ModelConfig | null
   asrConfig: CloudAsrConfig | null
   voiceConfig: VoiceConfig | null
@@ -17,7 +20,7 @@ export type CloudProviderSnapshot = {
 // Opaque protected bytes only. Never return this fingerprint through IPC or logs.
 export async function cloudProviderSettingsFingerprint(directory: string): Promise<string> {
   const hash = createHash('sha256')
-  for (const name of ['model-settings.json', 'asr-settings.json', 'qwen-realtime-settings.json', 'voice-settings.json', 'voice-disabled.json', 'pet-audio-settings.bin', 'tutor-explanation-settings.json']) {
+  for (const name of ['model-settings.json', 'asr-settings.json', 'qwen-realtime-settings.json', 'voice-settings.json', 'voice-disabled.json', 'pet-audio-settings.bin', 'tutor-explanation-settings.json', 'document-vision-settings.bin']) {
     hash.update(name + '\0')
     try {
       const bytes = await readFile(join(directory, name), { signal: AbortSignal.timeout(5_000) })

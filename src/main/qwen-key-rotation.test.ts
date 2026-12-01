@@ -16,6 +16,7 @@ vi.mock('electron', () => ({ app: { getPath: () => '' }, safeStorage: {
 } }))
 import { sealQwenRotation, rotateInstalledQwenKey, recoverQwenKeyRotation } from './qwen-key-rotation'
 import { ModelSettingsStore } from './model-settings'
+import { handleDocumentVisionSettings, loadDocumentVisionSelection } from './document-vision-settings'
 import { CloudAsrSettingsStore } from './asr-settings'
 import { QwenRealtimeSettingsStore } from './qwen-realtime'
 import { VoiceSettingsStore } from './voice-settings'
@@ -424,4 +425,18 @@ it('keeps pet audio clear revocation effective without changing original encrypt
   store.execute({kind:'clear',expectedRevision:current.revision,actionId:'synthetic-clear-action'})
   expect(new PetAudioSettingsStore(userData).runtimeConfig()?.enabled).toBe(false)
   expect(await readFile(join(userData,'pet-audio-settings.bin'))).toEqual(original)
+})
+
+it('rotates the official Alibaba ASR key without altering dedicated document-camera settings', async () => {
+  const asr = new CloudAsrSettingsStore(userData)
+  await asr.save({ provider: 'dashscope', apiKey: oldKey, baseUrl: qwenUrl, model: 'qwen3-asr-flash' })
+  const command = { action: 'save', confirmed: true, provider: 'openai_compatible', pageInkEnabled: true,
+    baseUrl: 'https://vision.example.test/v1', model: 'camera-test', apiKey: 'synthetic-separate-camera-key' } as const
+  await handleDocumentVisionSettings({ directory: userData, authorize: async () => {}, loadAsr: () => asr.load(), apply: async () => 1 }, command)
+  const before = await readFile(join(userData, 'document-vision-settings.bin'))
+  await makePayload()
+  await rotateInstalledQwenKey({ userDataPath: userData, resourcesPath: resources })
+  expect((await asr.load())?.apiKey).toBe(newKey)
+  expect(await readFile(join(userData, 'document-vision-settings.bin'))).toEqual(before)
+  expect(await loadDocumentVisionSelection(userData)).toMatchObject({ baseUrl: command.baseUrl, model: command.model, apiKey: command.apiKey, pageInkEnabled: true })
 })

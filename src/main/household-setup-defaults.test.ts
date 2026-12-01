@@ -22,6 +22,10 @@ import { CloudAsrSettingsStore } from './asr-settings'
 import { QwenRealtimeSettingsStore } from './qwen-realtime'
 import { VoiceSettingsStore } from './voice-settings'
 import { QwenRotationError, sealQwenRotation, recoverQwenKeyRotation, rotateInstalledQwenKey } from './qwen-key-rotation'
+import { isPrimaryRendererUrl, resolvePrimaryRendererUrl } from './window-config'
+import { handleDocumentVisionSettings, loadDocumentVisionSelection } from './document-vision-settings'
+import { createTutorExplanationAuthorizer } from './tutor-explanation-authorization'
+import { loadTutorExplanationConfig } from './tutor-explanation-settings'
 import { QwenRotationRecovery } from './qwen-rotation-recovery'
 const bootstrapId = '11111111-1111-4111-8111-111111111111'
 const smtp = { host: 'smtp.qq.com' as const, port: 465 as const, security: 'ssl' as const,
@@ -145,6 +149,10 @@ function registration(name: string): string {
   return result
 }
 function evaluate(source: string, env: Record<string, unknown>) {
+  if (source.includes('const configureAndStart =')) {
+    env = { loadDocumentVisionSelection, loadTutorExplanationConfig, isPrimaryRendererUrl,
+      primaryRendererEntryUrl: pathToFileURL(join('/synthetic-main', '../renderer/index.html')).href, ...env }
+  }
   const text = transformSync(source, { loader: 'ts', target: 'es2022' }).code
   return new Function(...Object.keys(env), text)(...Object.values(env))
 }
@@ -221,7 +229,7 @@ it.each(['qwen','mixed'] as const)('main startup imports %s bootstrap then appli
     recoverQwenKeyRotation,importInstalledHouseholdSetup,rotateInstalledQwenKey,householdSetupDefaultsPort:port(),HouseholdProvisioningError:class extends Error{},
     modelSettings,asrSettings,qwenRealtimeSettings,voiceSettings,reportDeliverySecrets:report(),ensureDashScopeTextFallback,
     petAudioSettings:{runtimeConfig:()=>null},diagnosticRecorder:{record:diagnostics},
-    localService:{setModelConfig:(v:any)=>{stateApplied.model=v},setAsrConfig:(v:any)=>{stateApplied.asr=v},setVoiceConfig:(v:any)=>{stateApplied.voice=v},
+    localService:{setDocumentVisionSelection:vi.fn(),setTutorExplanationConfig:vi.fn(),setModelConfig:(v:any)=>{stateApplied.model=v},setAsrConfig:(v:any)=>{stateApplied.asr=v},setVoiceConfig:(v:any)=>{stateApplied.voice=v},
       setPetAudioConfig:vi.fn(),setDataEncryptionKey:vi.fn(),setReportDeliverySecrets:vi.fn(),async start(){backendStarts++},reportProtectedStartupFailure:vi.fn()},
     pilotTestEmail:{start:vi.fn()},QwenRotationError,QwenRotationRecovery,qwenRotationRecoveryBinding:async()=> 'synthetic-binding',ipcMain:{handle:vi.fn()},MediaKeyRecoveryRequiredError:class extends Error{},console:{error:vi.fn(),warn:vi.fn()},createWindow:vi.fn()}
   let rotationOrder=100
@@ -272,7 +280,7 @@ it.each(['normal', 'data_key_failure', 'recovery_failure', 'import_failure', 'pa
     qwenRealtimeSettings: { async loadOrImport() { order.push('settings'); return null } }, reportDeliverySecrets: { async load() { order.push('settings'); return {} } },
     ensureDashScopeTextFallback: (value: unknown) => value, petAudioSettings: { runtimeConfig: () => null },
     voiceSettings: { loadEffective: async () => null }, diagnosticRecorder: { record: vi.fn() },
-    localService: { setModelConfig: vi.fn(), setPetAudioConfig: vi.fn(), setAsrConfig: vi.fn(), setVoiceConfig: vi.fn(), setDataEncryptionKey: vi.fn(), setReportDeliverySecrets: vi.fn(),
+    localService: { setModelConfig: vi.fn(), setDocumentVisionSelection: vi.fn(), setTutorExplanationConfig: vi.fn(), setPetAudioConfig: vi.fn(), setAsrConfig: vi.fn(), setVoiceConfig: vi.fn(), setDataEncryptionKey: vi.fn(), setReportDeliverySecrets: vi.fn(),
       setRotationRecoveryGuard:vi.fn(),async start() { order.push('backend_start') }, async startRotationAuthOnly() { order.push('parent_auth_only') }, reportProtectedStartupFailure: vi.fn(() => { order.push('protected_error') }) },
     pilotTestEmail: { start: vi.fn() }, QwenRotationError,QwenRotationRecovery,qwenRotationRecoveryBinding:async()=> 'synthetic-binding',ipcMain:{handle:vi.fn()}, MediaKeyRecoveryRequiredError: class extends Error {}, console: { error: vi.fn(), warn: vi.fn() }, createWindow: vi.fn(),
   }
@@ -298,7 +306,7 @@ it('actual Main offers one parent-authorized continuation after an unknown model
     householdSetupDefaultsPort:port(),HouseholdProvisioningError:class extends Error{},modelSettings:settings,asrSettings:settings,
     qwenRealtimeSettings:{loadOrImport:async()=>null},voiceSettings:{loadEffective:async()=>null},reportDeliverySecrets:{load:async()=>({})},
     ensureDashScopeTextFallback:(x:any)=>x,petAudioSettings:{runtimeConfig:()=>null},diagnosticRecorder:{record:vi.fn()},
-    localService:{setModelConfig:vi.fn(),setPetAudioConfig:vi.fn(),setAsrConfig:vi.fn(),setVoiceConfig:vi.fn(),setDataEncryptionKey:vi.fn(),setReportDeliverySecrets:vi.fn(),
+    localService:{setModelConfig:vi.fn(),setDocumentVisionSelection:vi.fn(),setTutorExplanationConfig:vi.fn(),setPetAudioConfig:vi.fn(),setAsrConfig:vi.fn(),setVoiceConfig:vi.fn(),setDataEncryptionKey:vi.fn(),setReportDeliverySecrets:vi.fn(),
       getRuntime:()=>({...runtime}),async startRotationAuthOnly(){runtime.status='ready';runtime.rotationAuthOnly=true},
       async stopRotationAuthOnly(){state.stopped++;runtime.status='stopped';runtime.rotationAuthOnly=false;runtime.runtimeEpoch++},
       markRotationKeyUpdatePending(value=true){state.warning=value},setRotationRecoveryGuard:vi.fn(),async start(){state.started++;runtime.status='ready'},reportProtectedStartupFailure:vi.fn()},
@@ -323,4 +331,35 @@ it('actual rotation IPC returns a fixed restart-required status without forwardi
     primaryWindow:{},rotationOwnerCurrent:()=>true,cloudProviders:{mutate:(work:()=>any)=>work()},
     rotationRecovery:{continueWithOldKey:async()=>{throw Error('ROTATION_RECOVERY_RESTART_REQUIRED')}}})
   expect(await handlers['rotation-recovery:continue']({senderFrame:{}},'synthetic-token')).toEqual({status:'restart_required'})
+})
+
+it.each([undefined, 'http://127.0.0.1:46321/'])('gates the actual camera IPC to its own primary page and active parent in development (%s)', async devUrl => {
+  const primaryRendererEntryUrl = resolvePrimaryRendererUrl(false, devUrl, join(user, 'renderer/index.html'))
+  let displayed = primaryRendererEntryUrl
+  const handlers: Record<string, any> = {}, frame = {}, contents = { id: 41, mainFrame: frame, isDestroyed: () => false, getURL: () => displayed }
+  const window = { webContents: contents, isDestroyed: () => false }
+  const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    const accepted = new Headers(init?.headers).get('x-hsc-parent') === 'synthetic-parent'
+    return new Response(JSON.stringify({ authorized: accepted }), { status: accepted ? 200 : 403 })
+  })
+  const mutate = vi.fn(async (fn: () => Promise<unknown>) => fn())
+  const source = mainSource()
+  const owner = source.slice(source.indexOf('    const rotationOwnerCurrent ='), source.indexOf("    ipcMain.handle('document-vision:settings'"))
+  evaluate(owner + registration('document-vision:settings'), {
+    ipcMain: { handle: (channel: string, fn: Function) => { handlers[channel] = fn } }, primaryRendererEntryUrl, isPrimaryRendererUrl, primaryWindow: window,
+    createTutorExplanationAuthorizer: (args: Parameters<typeof createTutorExplanationAuthorizer>[0]) => createTutorExplanationAuthorizer({ ...args, fetchImpl }),
+    app: { getPath: () => user }, process: { env: {} }, requireNormalCloudRuntime: () => {}, asrSettings: { load: async () => null },
+    localService: { getRuntime: () => ({ localApiUrl: 'http://127.0.0.1:48323', status: 'ready', sessionToken: 'synthetic-session', runtimeEpoch: 3 }) },
+    cloudProviders: { mutate }, handleDocumentVisionSettings,
+  })
+  const run = (senderFrame = frame, token = 'synthetic-parent', action = 'get') => Promise.resolve().then(() =>
+    handlers['document-vision:settings']({ sender: contents, senderFrame }, token, { action, provider:'dashscope', confirmed:true }))
+  expect(await run()).toMatchObject({ provider: 'dashscope', keyConfigured: false })
+  await expect(run(frame, 'expired', 'save')).rejects.toThrow('DOCUMENT_VISION_PARENT_REQUIRED')
+  expect(mutate).not.toHaveBeenCalled()
+  fetchImpl.mockClear()
+  await expect(run({})).rejects.toThrow('DOCUMENT_VISION_PARENT_REQUIRED')
+  displayed = pathToFileURL(join(user, 'different/index.html')).href
+  await expect(run()).rejects.toThrow('DOCUMENT_VISION_PARENT_REQUIRED')
+  expect(fetchImpl).not.toHaveBeenCalled()
 })

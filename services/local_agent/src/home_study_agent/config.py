@@ -62,6 +62,14 @@ def validate_tutor_explanation_model(value: str | None) -> str | None:
     return value
 
 
+def compatible_vision_base_url(value: str | None) -> str | None:
+    """The desktop binds a dedicated key to this one HTTPS /v1 endpoint."""
+    base = validate_tutor_explanation_url(value)
+    if not base or urlsplit(base).hostname.endswith(('.internal', '.localdomain', '.home.arpa')):
+        return None
+    return base
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path
@@ -101,6 +109,7 @@ class Settings:
     pet_audio_input_text_token_micros: int = 0
     pet_audio_output_token_micros: int = 0
     document_vision_enabled: bool = False
+    document_vision_provider: str = "dashscope"
     document_vision_base_url: str | None = None
     document_vision_credential_source: str = "asr_same_origin"
     document_vision_model: str = "qwen3-vl-plus"
@@ -145,6 +154,7 @@ class Settings:
 
     @classmethod
     def from_environment(cls) -> "Settings":
+        vision_provider = os.environ.get("HSC_DOCUMENT_VISION_PROVIDER", "dashscope").strip()
         default_dir = Path.home() / ".home-study-companion"
         data_dir = Path(os.environ.get("HSC_DATA_DIR", default_dir)).expanduser().resolve()
         database_path = Path(
@@ -228,9 +238,10 @@ class Settings:
             pet_audio_input_text_token_micros=int(os.environ.get('HSC_PET_AUDIO_INPUT_TEXT_TOKEN_MICROS', '0')),
             pet_audio_output_token_micros=int(os.environ.get('HSC_PET_AUDIO_OUTPUT_TOKEN_MICROS', '0')),
             document_vision_enabled=os.environ.get("HSC_DOCUMENT_VISION_ENABLED", "0").strip().lower() in {"1", "true", "yes"},
+            document_vision_provider=vision_provider,
             document_vision_base_url=(os.environ.get("HSC_DOCUMENT_VISION_BASE_URL") or "").strip().rstrip("/") or None,
             document_vision_credential_source=os.environ.get("HSC_DOCUMENT_VISION_CREDENTIAL_SOURCE", "asr_same_origin"),
-            document_vision_model=os.environ.get("HSC_DOCUMENT_VISION_MODEL", "qwen3-vl-plus").strip(),
+            document_vision_model=os.environ.get("HSC_DOCUMENT_VISION_MODEL", "qwen3-vl-plus" if vision_provider == "dashscope" else "").strip(),
             document_vision_timeout_seconds=float(os.environ.get("HSC_DOCUMENT_VISION_TIMEOUT_SECONDS", "60")),
             document_vision_max_output_tokens=int(os.environ.get("HSC_DOCUMENT_VISION_MAX_OUTPUT_TOKENS", "4096")),
             document_vision_daily_request_limit=int(os.environ.get("HSC_DOCUMENT_VISION_DAILY_REQUEST_LIMIT", "0")),

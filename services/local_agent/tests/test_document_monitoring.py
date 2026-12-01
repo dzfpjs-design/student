@@ -403,6 +403,76 @@ def test_cloud_blocks_are_rejected_when_original_frame_privacy_gate_is_not_prove
     assert revision["observed_question_count"] == 0
 
 
+@pytest.mark.parametrize('history', ['intact', 'corrected', 'undone', 'changed_text', 'changed_receipt', 'raw_deletion'])
+def test_matching_local_stems_retain_cloud_inline_answers_once_and_recover_partial_old_page(tmp_path, history):
+    from home_study_agent.config import Settings
+    from home_study_agent.document_vision import DocumentVisionService
+    database, monitor = _service(tmp_path)
+    DocumentVisionService(Settings(data_dir=tmp_path,database_path=database.path),database)
+    monitor.start('study','inline-start')
+    local = ['1. 36+42 =', '2. 68-25 =']
+    _artifact(database, 'two-inline', '\n'.join(local))
+    printed = ['1. 36 + 42 =', '2. 68 - 25 =']
+    blocks = []
+    for text, answer, y in zip(printed, ['79','46'], [.25,.51]):
+        blocks.extend([
+            dict(kind='text',source='printed',text=text,bbox=[.10,y,.39,y+.045],confidence=.88),
+            dict(kind='text',source='handwritten',text=answer,bbox=[.55,y+.002,.61,y+.044],confidence=.84),
+        ])
+    details = dict(local_pipeline=dict(question_blocks=[
+        dict(text=s, block_kind='question', needs_manual_boundary_check=False,confidence=.91) for s in local]),
+        cloud_vision_fallback=dict(status='needs_review',privacy=dict(original_frame_uploaded=False),blocks=blocks))
+    with database.connect() as c:
+        c.execute('UPDATE capture_artifact SET details_json=? WHERE artifact_id=?',(json.dumps(details),'two-inline'))
+        c.execute("""INSERT INTO document_vision_request(child_id,request_id,image_hash,status,reserved_tokens,
+            charged_tokens,created_at,result_json) VALUES('child','artifact:two-inline','synthetic','succeeded',1,1,?,?)""",
+            (utc_now(),json.dumps(details['cloud_vision_fallback'])))
+        c.commit()
+    saved = monitor.record_revision('study','two-inline','two-signature','two-save')
+    assert saved['observed_question_count'] == saved['observed_answer_evidence_count'] == 2
+    assert monitor.record_revision('study','two-inline','two-signature','two-save')['revision_id'] == saved['revision_id']
+    with database.connect() as c:
+        assert [r[1] for r in c.execute('PRAGMA table_info(document_inline_answer_projection)')] == ['revision_id']
+        assert tuple(c.execute('SELECT revision_id FROM document_inline_answer_projection').fetchone()) == (saved['revision_id'],)
+        rows = c.execute('''SELECT canonical_text,answer_text,occurrence_count,correctness,scoring_status,independent
+            FROM observed_question JOIN observed_answer_evidence USING(question_id) ORDER BY canonical_text''').fetchall()
+        assert [tuple(r) for r in rows] == [
+            (local[0],'79',1,None,'unverified',None),(local[1],'46',1,None,'unverified',None)]
+        assert c.execute('SELECT COUNT(*) FROM mistake_capture_candidate').fetchone()[0] == 0
+        c.execute("DELETE FROM observed_answer_evidence WHERE answer_text='46'")
+        # A revision imported from an older installation has no projection marker.
+        c.execute('DELETE FROM document_inline_answer_projection')
+        if history == 'changed_text':
+            c.execute("UPDATE capture_artifact SET extracted_text='corrected after acceptance'")
+        elif history == 'changed_receipt':
+            c.execute("UPDATE document_vision_request SET result_json='{}'")
+        elif history in ('corrected', 'undone'):
+            from home_study_agent.local_ocr.review_schema import ensure_schema
+            ensure_schema(c)
+            c.execute("""INSERT INTO ocr_review_item(review_id,artifact_id,child_id,review_kind,region_index,
+                proposed_text,confidence,status,created_at,updated_at) VALUES('review','two-inline','child','text',
+                    0,'attempt',0.5,?,?,?)""",('confirmed' if history=='corrected' else 'pending',utc_now(),utc_now()))
+            if history == 'undone':
+                c.execute("""INSERT INTO ocr_review_event(event_id,artifact_id,event_type,payload_json,created_at)
+                    VALUES('undone-event','two-inline','undone','{}',?)""",(utc_now(),))
+        elif history == 'raw_deletion':
+            c.execute("""INSERT INTO deletion_job(deletion_id,child_id,scope,target_type,target_id,status,
+                client_action_id,created_at,updated_at) VALUES('deletion','child','media','capture_artifact_raw_media',
+                'two-inline','completed','remove-original',?,?)""",(utc_now(),utc_now()))
+        c.commit()
+    DocumentMonitoringService(Database(database.path))
+    with database.connect() as c:
+        assert c.execute('SELECT COUNT(*) FROM observed_answer_evidence').fetchone()[0] == (2 if history == 'intact' else 1)
+        assert c.execute('SELECT SUM(occurrence_count) FROM observed_question').fetchone()[0] == 2
+        c.execute('DELETE FROM observed_answer_evidence')
+        c.commit()
+    DocumentMonitoringService(Database(database.path))
+    with database.connect() as c:
+        assert c.execute('SELECT COUNT(*) FROM observed_answer_evidence').fetchone()[0] == 0
+        c.execute("DELETE FROM capture_artifact WHERE artifact_id='two-inline'")
+        assert c.execute('SELECT COUNT(*) FROM document_inline_answer_projection').fetchone()[0] == 0
+
+
 @pytest.mark.parametrize('interruption', ['no_observation', 'occluded', 'pause_resume', 'different_page'])
 def test_unchanged_ocr_does_not_prove_continuous_page_observation(tmp_path: Path, interruption: str) -> None:
     database, service = _service(tmp_path)

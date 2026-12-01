@@ -105,6 +105,26 @@ def test_an_uncertain_numbered_prompt_blocks_the_previous_question_from_claiming
     assert [[b['text'] for b in region] for _,region in groups]==[['1. 共多少吨？']]
 
 
+def test_inline_answer_lanes_need_unique_slots_on_the_same_page():
+    from home_study_agent.document_answer_regions import grouped_answer_regions
+    from home_study_agent.mistake_capture import QUESTION_MARKER
+    def row(text, x, y, width, source):
+        return dict(kind='text', source=source, text=text, bbox=[x,y,x+width,y+.045], confidence=.85)
+    h1, h2 = row('1. 36 + 42 =',.10,.25,.29,'printed'), row('2. 68 - 25 =',.10,.51,.29,'printed')
+    a1, a2 = row('79',.55,.253,.063,'handwritten'), row('46',.55,.511,.064,'handwritten')
+    def readings(blocks):
+        return [[item['text'] for item in region if item['source']=='handwritten']
+                for _,region in grouped_answer_regions(blocks,QUESTION_MARKER)]
+    assert readings([h2,a1,h1,a2]) == [['79'],['46']]
+    assert readings([h1,a1]) == [[]] and readings([h2,a2]) == [[]]
+    assert readings([h1,a1,h2,{**a2,'bbox':[.55,.61,.61,.65]}]) == [[],[]]
+    ambiguous = row('3. 9 + 23 =',.5,.255,.16,'uncertain')
+    assert readings([h1,a1,h2,a2,ambiguous]) == [[],[]]
+    other_column = row('3. 2 + 8 =',.52,.69,.2,'printed')
+    assert readings([h1,a1,h2,a2,other_column]) == [[],[],[]]
+    assert readings([h1,a1,{**h2, 'text':'2. A new topic'},a2]) == [[],[]]
+
+
 def test_a_second_ocr_pass_that_disagrees_about_the_arithmetic_never_binds_that_reading():
     img,blocks,lines=sample(['4. 每盒彩砖13块，五盒共有多少块？','13×5=65'])
     lines[1]['local_reread_conflict']=True

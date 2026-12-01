@@ -134,35 +134,48 @@ export async function requestPetAudioSettings(childId: string, command: import('
 }
 
 /** Parent token remains inside this module and is checked again by the native host. */
-export async function requestTutorExplanationSettings(command: import('../../main/tutor-explanation-handler').TutorExplanationCommand): Promise<import('../../main/tutor-explanation-handler').TutorExplanationResponse> {
+async function requestParentServiceSettings<
+  Command extends { action: 'get' | 'save' },
+  Result extends { runtimeApplied?: boolean; appliedRuntimeEpoch?: number; configurationUnreadable?: boolean }
+>(label: string, command: Command, invoke?: (token: string, command: Command) => Promise<Result>): Promise<Result> {
   const epoch = runtimeEpoch, token = parentToken, session = configuredSessionToken, authority = parentDraftAuthorityVersion()
-  if (!token || authority !== parentRecoveryUnlockAuthority || !window.desktop?.tutorExplanationSettings) throw Error('请先在桌面家长中心解锁，再配置讲题服务。')
-  let result: import('../../main/tutor-explanation-handler').TutorExplanationResponse
-  try { result = await window.desktop.tutorExplanationSettings(token, command) }
+  if (!token || authority !== parentRecoveryUnlockAuthority || !invoke) throw Error(`请先在桌面家长中心解锁，再配置${label}服务。`)
+  let result: Result
+  try { result = await invoke(token, command) }
   catch (error) {
     if (command.action === 'save' && runtimeEpoch === epoch && parentToken === token) {
-      const current = await window.desktop.getRuntimeConfig().catch(() => null)
+      const current = await window.desktop?.getRuntimeConfig().catch(() => null)
       if (runtimeEpoch === epoch && parentToken === token && (!current || current.status !== 'ready' || current.sessionToken !== session || current.localApiUrl !== configuredBaseUrl)) {
         resetRuntimeCache()
-        window.dispatchEvent(new CustomEvent('hsc-runtime-restarted', { detail: { error: '讲题配置结果待核对，请重新解锁家长中心查看。' } }))
+        window.dispatchEvent(new CustomEvent('hsc-runtime-restarted', { detail: { error: `${label}配置结果待核对，请重新解锁家长中心查看。` } }))
       }
     }
     throw error
   }
   if (runtimeEpoch !== epoch || parentToken !== token || authority !== parentDraftAuthorityVersion()) throw Error('家长身份或服务已变化，请重新解锁并查看配置。')
   if (command.action === 'save') {
-    const current = await window.desktop.getRuntimeConfig().catch(() => null)
+    const current = await window.desktop?.getRuntimeConfig().catch(() => null)
     if (runtimeEpoch !== epoch || parentToken !== token || authority !== parentDraftAuthorityVersion()) throw Error('家长身份或服务已变化，请重新解锁并查看配置。')
     if (!current || current.status !== 'ready' || current.sessionToken !== session || current.localApiUrl !== configuredBaseUrl) {
       const confirmed = current?.status === 'ready' && result.runtimeApplied === true && typeof result.appliedRuntimeEpoch === 'number' && current.runtimeEpoch === result.appliedRuntimeEpoch
       resetRuntimeCache()
-      window.dispatchEvent(new CustomEvent('hsc-runtime-restarted', { detail: confirmed
-        ? { notice: '讲题服务配置已保存并应用，本地服务已重启；如需再次设置，请重新解锁家长中心。' }
-        : { error: '讲题配置已保存，但旧服务未确认停止，已有请求可能仍在进行；请恢复并核对本地服务。' } }))
-      if (!confirmed) throw Error('讲题配置已保存，旧服务未确认停止。')
+      window.dispatchEvent(new CustomEvent('hsc-runtime-restarted', { detail: confirmed && result.configurationUnreadable
+        ? { error: `${label}配置未能读回，服务已暂停。请重新解锁家长中心并核对设置。` }
+        : confirmed
+        ? { notice: `${label}服务配置已保存并应用，本地服务已重启；如需再次设置，请重新解锁家长中心。` }
+        : { error: `${label}配置已保存，但旧服务未确认停止，已有请求可能仍在进行；请恢复并核对本地服务。` } }))
+      if (!confirmed) throw Error(`${label}配置已保存，旧服务未确认停止。`)
     }
   }
   return result
+}
+
+export function requestTutorExplanationSettings(command: import('../../main/tutor-explanation-handler').TutorExplanationCommand) {
+  return requestParentServiceSettings('讲题', command, window.desktop?.tutorExplanationSettings)
+}
+
+export function requestDocumentVisionSettings(command: import('../../shared/documentVisionSettings').DocumentVisionCommand) {
+  return requestParentServiceSettings('高拍仪补读', command, window.desktop?.documentVisionSettings)
 }
 
 export function resetRuntimeCache(reason: 'runtime' | 'rotation_complete' = 'runtime'): void {

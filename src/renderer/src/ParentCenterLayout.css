@@ -225,3 +225,8 @@
 .assisted-page-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .6rem; }
 .assisted-page-receipt li { margin-block: .35rem; white-space: pre-line; overflow-wrap: anywhere; }
 .assisted-page-source { display: block; margin-block: .25rem; }
+
+.document-vision-settings { display: grid; gap: .65rem; margin-block: 1rem; padding: 1rem; border: 1px solid #d9e4df; border-radius: .75rem; overflow-wrap: anywhere; }
+.document-vision-settings label:not(.document-vision-consent) { display: grid; gap: .3rem; }
+.document-vision-settings input:not([type="checkbox"]), .document-vision-settings select { width: 100%; min-width: 0; }
+.document-vision-consent { display: flex; align-items: flex-start; gap: .5rem; }

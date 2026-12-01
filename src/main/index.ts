@@ -19,7 +19,7 @@ import type { PublicReplySpeechSource, PublicReplySettlement } from '../shared/p
 import { DataEncryptionKeyStore, ensureDashScopeTextFallback, ModelSettingsStore, resolveModelConfigCredentials, runModelSettingsSmoke, validateModelConfig, type ModelConfig } from './model-settings'
 import { collectVideoHardwareInventory } from './hardware-inventory'
 import { normalizeCameraPermissionStatus } from './media-access'
-import { runtimeWebPreferences } from './window-config'
+import { isPrimaryRendererUrl, resolvePrimaryRendererUrl, runtimeWebPreferences } from './window-config'
 import { applyWindowsCameraCompatibility } from './camera-capture-compatibility'
 import { modelConnectionPayload } from './model-connection'
 import { VoiceSettingsStore, summarizeVoiceConfig, validateVoiceConfig, validateWakeWordSettings, type VoiceConfig, type VoiceTrial, type VoiceListeningRating, type WakeWordSettings } from './voice-settings'
@@ -35,6 +35,8 @@ import { CloudAsrSettingsStore } from './asr-settings'
 import { HouseholdProvisioningError, suppressHouseholdProvisioningSlots } from './household-provisioning'
 import { createHouseholdSetupDefaultsPort, getHouseholdSetupDefaults, importInstalledHouseholdSetup } from './household-setup-defaults'
 import { loadTutorExplanationConfig } from './tutor-explanation-settings'
+import { handleDocumentVisionSettings, loadDocumentVisionSelection } from './document-vision-settings'
+import type { DocumentVisionCommand } from '../shared/documentVisionSettings'
 import { createTutorExplanationHandler, type TutorExplanationCommand } from './tutor-explanation-handler'
 import { createTutorExplanationAuthorizer } from './tutor-explanation-authorization'
 import { QwenRotationError, qwenRotationRecoveryBinding, recoverQwenKeyRotation, rotateInstalledQwenKey } from './qwen-key-rotation'
@@ -98,6 +100,7 @@ const pilotTestEmail = new PilotTestEmailCoordinator({
   runtime: () => localService.getRuntime(),
   diagnostic: (event, details) => diagnosticRecorder.record({ source: 'main', event, details }),
 })
+const primaryRendererEntryUrl = resolvePrimaryRendererUrl(app.isPackaged, process.env.ELECTRON_RENDERER_URL, join(__dirname, '../renderer/index.html'))
 const cloudProviders = new RuntimeProviderRefresh()
 async function restartChangedCloudProviders(): Promise<void> {
   const revision = localService.getCloudProviderRevision()
@@ -848,11 +851,7 @@ function createWindow(): void {
     return { action: 'deny' }
   })
 
-  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
-    void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
-  } else {
-    void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
-  }
+  void mainWindow.loadURL(primaryRendererEntryUrl)
 }
 
 const removeAutoLaunchOnly = process.argv.includes('--remove-auto-launch')
@@ -995,10 +994,11 @@ if (!acquiredLock) {
         assertCurrent,
         fingerprint: () => cloudProviderSettingsFingerprint(app.getPath('userData')),
         loadSnapshot: async () => {
-          const [modelConfig, asrConfig, realtimeConfig, tutorExplanationConfig] = await Promise.all([
+          const [modelConfig, asrConfig, realtimeConfig, tutorExplanationConfig, documentVisionSelection] = await Promise.all([
             modelSettings.load(), asrSettings.load(), qwenRealtimeSettings.load(), loadTutorExplanationConfig(app.getPath('userData')),
+            loadDocumentVisionSelection(app.getPath('userData')),
           ])
-          return { modelConfig, asrConfig, tutorExplanationConfig, voiceConfig: await voiceSettings.loadEffective(realtimeConfig) }
+          return { modelConfig, asrConfig, tutorExplanationConfig, documentVisionSelection, voiceConfig: await voiceSettings.loadEffective(realtimeConfig) }
         },
         admit: () => localService.admitCloudProviderRefresh(),
         apply: (snapshot, admission) => localService.restartCloudProviderSnapshot(snapshot, admission),
@@ -1550,15 +1550,17 @@ if (!acquiredLock) {
         environmentKey: process.env.HSC_QWEN_REALTIME_API_KEY,
         endpoint: process.env.HSC_QWEN_REALTIME_ENDPOINT,
       })
-      const [config, asrConfig, realtimeConfig, deliverySecrets, tutorExplanationConfig] = await Promise.all([
+      const [config, asrConfig, realtimeConfig, deliverySecrets, tutorExplanationConfig, documentVisionSelection] = await Promise.all([
         loadModelConfig, loadAsrConfig, loadRealtimeConfig, reportDeliverySecrets.load(),
         loadTutorExplanationConfig(app.getPath('userData'), app.isPackaged && runtimeProfile.mode === 'formal' ? process.resourcesPath : undefined),
+        loadDocumentVisionSelection(app.getPath('userData')),
       ])
       if (!current()) throw new Error('ROTATION_RECOVERY_CHANGED')
       const resolvedModelConfig = ensureDashScopeTextFallback(config, asrConfig)
         if (resolvedModelConfig && resolvedModelConfig !== config) await modelSettings.save(resolvedModelConfig)
         localService.setModelConfig(resolvedModelConfig)
       localService.setTutorExplanationConfig(tutorExplanationConfig)
+      localService.setDocumentVisionSelection(documentVisionSelection)
         try { localService.setPetAudioConfig(petAudioSettings.runtimeConfig()) }
         catch { localService.setPetAudioConfig(null); console.warn('PET_AUDIO_PROTECTED_CONFIG_UNAVAILABLE') }
         localService.setAsrConfig(asrConfig)
@@ -1604,12 +1606,25 @@ if (!acquiredLock) {
     const rotationOwnerCurrent = (event: Electron.IpcMainInvokeEvent, window: BrowserWindow | null, frame: Electron.WebFrameMain | null): boolean => {
       if (!window || window.isDestroyed() || primaryWindow !== window || event.sender !== window.webContents
         || event.sender.isDestroyed() || frame !== window.webContents.mainFrame) return false
-      try {
-        const expected = new URL(app.isPackaged ? pathToFileURL(join(__dirname, '../renderer/index.html')).href : (process.env.ELECTRON_RENDERER_URL ?? ''))
-        const actual = new URL(event.sender.getURL())
-        return actual.protocol === expected.protocol && actual.host === expected.host && actual.pathname === expected.pathname && actual.search === expected.search
-      } catch { return false }
+      return isPrimaryRendererUrl(event.sender.getURL(), primaryRendererEntryUrl)
     }
+    ipcMain.handle('document-vision:settings', (event, parentToken: string, command: DocumentVisionCommand) => {
+      const window = primaryWindow, frame = event.senderFrame
+      const current = (): boolean => rotationOwnerCurrent(event, window, frame)
+      if (!current()) throw Error('DOCUMENT_VISION_PARENT_REQUIRED')
+      const verifyParent = createTutorExplanationAuthorizer({ senderId: event.sender.id, current,
+        runtime: () => localService.getRuntime(), externalBackend: Boolean(process.env.HSC_LOCAL_API_URL) })
+      const authorize = async (): Promise<void> => {
+        requireNormalCloudRuntime()
+        try { await verifyParent(event.sender.id, parentToken) }
+        catch { throw Error('DOCUMENT_VISION_PARENT_REQUIRED') }
+      }
+      const handle = () => handleDocumentVisionSettings({
+        directory: app.getPath('userData'), authorize, loadAsr: () => asrSettings.load(),
+        apply: async selection => { await localService.applyDocumentVisionSelection(selection); return localService.getRuntime().runtimeEpoch },
+      }, command)
+      return command?.action === 'save' ? authorize().then(() => cloudProviders.mutate(handle)) : handle()
+    })
     ipcMain.handle('tutor-explanation:settings', (event, parentToken: string, command: TutorExplanationCommand) => {
       const window = primaryWindow, frame = event.senderFrame
       const current = (): boolean => rotationOwnerCurrent(event, window, frame)

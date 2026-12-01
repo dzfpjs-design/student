@@ -159,7 +159,7 @@ describe('OCR tutor evidence policy', () => {
     expect(review.status).toBe('needs_confirmation')
   })
 
-  it('uses a cloud page candidate instead of low-quality local gibberish but keeps it uncertain', () => {
+  it.each(['qwen_vl', 'openai_compatible_vision'])('presents a %s page candidate for confirmation when the local reading is unreliable', source => {
     const review = createOcrTutorReview(artifact({
       extracted_text: '1. 错乱本地字串', confidence: .41, status: 'quality_warning',
       details: {
@@ -167,6 +167,7 @@ describe('OCR tutor evidence policy', () => {
         quality: { passed: false, issues: ['blurred'], messages: [], metrics: {}, version: 'test' },
         cloud_vision_fallback: {
           status: 'needs_confirmation',
+          provenance: { source },
           blocks: [{ kind: 'text', text: '1. 计算 125 × 32。', confidence: .69 }],
           privacy: { uploaded: 'page_region_binary_ink', original_frame_uploaded: false },
         },

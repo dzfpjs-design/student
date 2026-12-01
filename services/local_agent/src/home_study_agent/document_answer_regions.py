@@ -17,7 +17,49 @@ def _overlap(a, b):
     return max(0., min(a[2], b[2])-max(a[0],b[0]))
 
 
-def grouped_answer_regions(blocks, question_marker):
+def _beside_answer_slot(head, line):
+    if (line.get('source') not in ('handwritten', 'grading_mark') or len(line['text'].strip()) > 24
+            or not re.search(r'(?:[=＝_＿]+|[（(]\s*[)）])\s*[?？]?\s*$', head['text'])):
+        return False
+    box, rect = line['bbox'], head['bbox']
+    height, entry_height = rect[3] - rect[1], box[3] - box[1]
+    overlap_y = min(rect[3], box[3]) - max(rect[1], box[1])
+    return (box[2] - box[0] <= .18 and 0 <= box[0] - rect[2] <= min(.22, .8 * (rect[2] - rect[0]))
+            and .35 * height <= entry_height <= 1.8 * height and overlap_y >= .65 * min(height, entry_height)
+            and abs((rect[1] + rect[3]) - (box[1] + box[3])) <= .8 * height)
+
+
+def _inline_answer_head(line, heads, barriers, visible):
+    """A short entry beside an explicit answer slot on one printed row."""
+    aligned = [head for head in heads if _beside_answer_slot(head, line)]
+    if len(aligned) != 1:
+        return None, bool(aligned)
+    head = aligned[0]
+    rect, box = head['bbox'], line['bbox']
+    # Across a wide blank strip require a second separately numbered row
+    # with the same printed and written lanes. One mark in a margin is
+    # insufficient; evidence from another page is never an alignment witness.
+    if box[0] - rect[2] > .10 and not any(
+        other is not head and other['text'] != head['text']
+        and abs(other['bbox'][0] - rect[0]) <= .06
+        and (other['bbox'][3] < rect[1] or other['bbox'][1] > rect[3])
+        and any(entry is not line and abs(entry['bbox'][0] - box[0]) <= .055
+                and _beside_answer_slot(other, entry) for entry in visible)
+        for other in heads
+    ):
+        return None, True
+    for other in visible:
+        if other is head or other is line or other.get('source') not in ('uncertain', 'printed'):
+            continue
+        bounds = other['bbox']
+        on_row = min(rect[3], bounds[3], box[3]) > max(rect[1], bounds[1], box[1])
+        if (on_row and bounds[2] > rect[2] and bounds[0] < box[2]
+                or any(other is b for b in barriers) and rect[2] <= bounds[0] <= box[2]):
+            return None, True
+    return head, True
+
+
+def grouped_answer_regions(blocks, question_marker, *, inline=True):
     """Return (printed header, ordered region blocks), preserving unverified OCR confidence.
 
     New model responses use normalized page boxes. Legacy observations without
@@ -57,6 +99,11 @@ def grouped_answer_regions(blocks, question_marker):
                    and b['bbox'][1] <= cy and _overlap(b['bbox'],box) >= .65*(box[2]-box[0])]
         eligible=[pair for pair in eligible if not any(b['bbox'][1] >= pair[0]['bbox'][1] for b in competing)]
         contained=[pair for pair in eligible if pair[0]['bbox'][3] >= cy]
+        inline_head, beside_slot = _inline_answer_head(line, heads, barriers, visible) if inline else (None,False)
+        if beside_slot:
+            if inline_head is not None and not contained:
+                next(items for head, items in groups if head is inline_head).append(line)
+            continue
         if len(contained)==1:
             contained[0][1].append(line)
         elif not contained:

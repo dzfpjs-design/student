@@ -103,7 +103,7 @@ def projected_questions(c, revision_id, artifact_id, child_id):
         return {}
 
 
-def _same_wrapped_words(text):
+def printed_word_key(text):
     # Chinese headings may have a layout space (例 2), and line endings
     # change between photographs. Retain case and spaces inside Latin
     # identifiers/numbers, e.g. '1 2' cannot turn into '12'.
@@ -126,7 +126,7 @@ def verified_occurrences(c, revision_id, artifact_id, child_id):
         # lines differently. Match only soft line breaks; number, units,
         # negations, case and punctuation remain significant.
         candidates=[(raw,proof) for raw,proof in expected.items()
-                    if _same_wrapped_words(raw)==_same_wrapped_words(text)]
+                    if printed_word_key(raw)==printed_word_key(text)]
         if len(candidates)!=1:
             continue
         raw,proof=candidates[0]
@@ -147,7 +147,7 @@ def occurrence_supported(c, cache, child_id, revision_id, artifact_id, occurrenc
         cache[key]=verified_occurrences(c,revision_id,artifact_id,child_id)
     bound,valid=cache[key]
     if occurrence_id in bound:
-        return occurrence_id in valid and _same_wrapped_words(valid[occurrence_id]['question_text'])==_same_wrapped_words(question)
+        return occurrence_id in valid and printed_word_key(valid[occurrence_id]['question_text'])==printed_word_key(question)
     return re.sub(r'\s+','',question).casefold() in re.sub(r'\s+','',page_text).casefold()
 
 
@@ -205,7 +205,7 @@ def cloud_blocks_selected_review(c, fallback, selected, child_id, session_id):
     if not selected or fallback.get('reason') not in {
             'DOCUMENT_VISION_NETWORK_ERROR','DOCUMENT_VISION_TIMEOUT','DOCUMENT_VISION_RATE_LIMITED'}:
         return True
-    from .document_vision import PRIVACY_GATE_VERSION
+    from .document_vision import PRIVACY_GATE_VERSION, VISION_SOURCES
     privacy=fallback.get('privacy')
     provenance=fallback.get('provenance')
     if (not isinstance(privacy,dict) or set(privacy)!={
@@ -215,7 +215,7 @@ def cloud_blocks_selected_review(c, fallback, selected, child_id, session_id):
             or any(privacy.get(k) is not False for k in ('original_frame_uploaded','raw_image_stored','video_uploaded'))
             or any(type(privacy.get(k)) is not bool for k in ('transmission_attempted','provider_response_received'))
             or privacy['uploaded']!=('page_region_binary_ink' if privacy['provider_response_received'] else None)
-            or not isinstance(provenance,dict) or provenance.get('source')!='qwen_vl'
+            or not isinstance(provenance,dict) or provenance.get('source') not in VISION_SOURCES.values()
             or provenance.get('local_text_preserved') is not True):
         return True
     authorized=c.execute("""SELECT 1 FROM daily_session ds JOIN privacy_preference p ON p.singleton_id=1

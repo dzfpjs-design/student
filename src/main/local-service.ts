@@ -19,12 +19,15 @@ import type { ModelConfig } from './model-settings'
 import type { TutorExplanationConfig } from './tutor-explanation-settings'
 import { validateTutorEndpoint, validateTutorModel } from '../shared/tutorExplanation'
 import type { CloudProviderSnapshot } from './runtime-provider-refresh'
+import { deriveDocumentVisionEnvironment, type DocumentVisionConfig, type DocumentVisionSelection } from './document-vision-route'
 import type { PetAudioRuntimeConfig } from '../shared/petAudioSettings'
 import { currentPetAudioTariff } from '../shared/petAudioTariffs'
 import { readPetCatalog, readPetCatalogControl } from './pet-audio-catalog'
 import type { CloudAsrConfig } from './asr-settings'
 import type { VoiceConfig } from './voice-settings'
 import type { ReportDeliverySecrets } from './report-delivery-secrets'
+
+export { deriveDocumentVisionEnvironment, type DocumentVisionConfig } from './document-vision-route'
 
 export const LOCAL_SERVICE_HEALTH_POLL_INTERVAL_MS = 250
 export const LOCAL_SERVICE_HEALTH_TIMEOUT_MS = 60_000
@@ -128,41 +131,6 @@ export type LocalServiceChildEnvironmentValues = {
   reportDeliverySecrets?: {
     smtpPassword?: string
     wecomWebhook?: string
-  }
-}
-
-export type DocumentVisionConfig = {
-  enabled?: boolean
-  model?: 'qwen3-vl-plus' | 'qwen3-vl-flash'
-  timeoutSeconds?: number
-  maxOutputTokens?: number
-  dailyRequestLimit?: number
-  dailyTokenBudget?: number
-  minIntervalSeconds?: number
-}
-
-export function deriveDocumentVisionEnvironment(
-  asr: CloudAsrConfig | null | undefined,
-  config: DocumentVisionConfig = {}
-): NodeJS.ProcessEnv {
-  const baseUrl = asr?.baseUrl.trim().replace(/\/+$/, '')
-  const official = /^https:\/\/(?:dashscope\.aliyuncs\.com|dashscope-intl\.aliyuncs\.com|[a-z0-9][a-z0-9-]{0,62}\.(?:cn-beijing|ap-southeast-1|ap-northeast-1|us-east-1)\.maas\.aliyuncs\.com)\/compatible-mode\/v1$/
-  if (config.enabled === false || asr?.provider !== 'dashscope' || !asr.apiKey.trim() || !baseUrl || !official.test(baseUrl)) {
-    return { HSC_DOCUMENT_VISION_ENABLED: '0' }
-  }
-  // This family has authorized insufficient-OCR fallback, never full-frame upload.
-  // No new key, endpoint override, region migration, or text-model fallback.
-  return {
-    HSC_DOCUMENT_VISION_ENABLED: '1',
-    HSC_DOCUMENT_VISION_CREDENTIAL_SOURCE: 'asr_same_origin',
-    ...(asr.documentVisionApiKey ? { HSC_DOCUMENT_VISION_API_KEY: asr.documentVisionApiKey } : {}),
-    HSC_DOCUMENT_VISION_BASE_URL: baseUrl,
-    HSC_DOCUMENT_VISION_MODEL: config.model ?? 'qwen3-vl-plus',
-    HSC_DOCUMENT_VISION_TIMEOUT_SECONDS: String(config.timeoutSeconds ?? 60),
-    HSC_DOCUMENT_VISION_MAX_OUTPUT_TOKENS: String(config.maxOutputTokens ?? 4096),
-    HSC_DOCUMENT_VISION_DAILY_REQUEST_LIMIT: String(config.dailyRequestLimit ?? 0),
-    HSC_DOCUMENT_VISION_DAILY_TOKEN_BUDGET: String(config.dailyTokenBudget ?? 0),
-    HSC_DOCUMENT_VISION_MIN_INTERVAL_SECONDS: String(config.minIntervalSeconds ?? 2)
   }
 }
 
@@ -346,6 +314,7 @@ export class LocalServiceManager {
     this.asrConfig = snapshot.asrConfig ? { ...snapshot.asrConfig } : null
     this.voiceConfig = snapshot.voiceConfig ? { ...snapshot.voiceConfig } : null
     if ('tutorExplanationConfig' in snapshot) this.tutorExplanationConfig = snapshot.tutorExplanationConfig ? { ...snapshot.tutorExplanationConfig } : null
+    if ('documentVisionSelection' in snapshot) this.documentVisionConfig = { ...this.documentVisionConfig, selection: snapshot.documentVisionSelection }
     const revision = ++this.cloudProviderRevision
     await this.restart()
     const applied = this.appliedCloudProvider
@@ -379,22 +348,35 @@ export class LocalServiceManager {
   }
   setTutorExplanationConfig(config: TutorExplanationConfig | null): void { this.tutorExplanationConfig = config ? { ...config } : null; this.cloudProviderRevision += 1 }
 
+  applyTutorExplanationConfig(config: TutorExplanationConfig): Promise<void> {
+    return this.applyProtectedProviderChange(() => this.setTutorExplanationConfig(config))
+  }
+
+  setDocumentVisionSelection(selection: DocumentVisionSelection): void {
+    this.documentVisionConfig = { ...this.documentVisionConfig, selection }
+    this.cloudProviderRevision += 1
+  }
+
+  applyDocumentVisionSelection(selection: DocumentVisionSelection): Promise<void> {
+    return this.applyProtectedProviderChange(() => this.setDocumentVisionSelection(selection))
+  }
+
   /** Apply only on a quiescent owned runtime; never credit a prior launch. */
-  async applyTutorExplanationConfig(config: TutorExplanationConfig): Promise<void> {
+  private async applyProtectedProviderChange(setConfig: () => void): Promise<void> {
     try {
       this.admitCloudProviderRefresh()
     } catch (error) {
       // The durable setting has already changed. Cancel any old launch and
       // close its process before reporting failure; an old endpoint must not
       // remain silently active while the parent believes a switch was made.
-      this.setTutorExplanationConfig(config)
+      setConfig()
       const prior = this.restartPromise
       await this.stop()
       await prior?.catch(() => undefined)
       await this.stop()
       throw error
     }
-    this.setTutorExplanationConfig(config)
+    setConfig()
     const revision = this.cloudProviderRevision
     try {
       await this.restart()
@@ -412,7 +394,9 @@ export class LocalServiceManager {
   petAudioConfigApplied(actionId: string | null): boolean {
     return this.runtime.status === 'ready' && this.activePetAudioActionId === actionId
   }
-  setDocumentVisionConfig(config: DocumentVisionConfig): void { this.documentVisionConfig = { ...config } }
+  setDocumentVisionConfig(config: Omit<DocumentVisionConfig, 'selection'>): void {
+    this.documentVisionConfig = { ...config, selection: this.documentVisionConfig.selection }
+  }
   setVoiceConfig(config: VoiceConfig | null): void { this.voiceConfig = config ? { ...config } : null; this.cloudProviderRevision += 1 }
   setReportDeliverySecrets(secrets: ReportDeliverySecrets): void { this.reportDeliverySecrets = { ...secrets } }
 
@@ -930,6 +914,7 @@ export class LocalServiceManager {
   private localServiceOutputSecrets(): string[] {
     return [this.modelConfig?.apiKey, this.modelConfig?.voiceIntentApiKey, this.modelConfig?.fallback?.apiKey, this.tutorExplanationConfig?.apiKey, this.asrConfig?.apiKey, this.asrConfig?.documentVisionApiKey,
       this.voiceConfig?.apiKey, this.reportDeliverySecrets.smtpPassword, this.reportDeliverySecrets.wecomWebhook,
+      this.documentVisionConfig.selection?.provider === 'openai_compatible' ? this.documentVisionConfig.selection.apiKey : undefined,
       this.petAudioConfig?.apiKey, this.dataEncryptionKey, this.runtime.sessionToken, this.nativeLaunchAttestationKey]
       .filter((secret): secret is string => typeof secret === 'string' && secret.length > 0)
   }

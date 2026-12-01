@@ -7,6 +7,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import runpy
+import socket
 from threading import Event
 
 import cv2
@@ -23,12 +24,22 @@ from home_study_agent.app import create_app
 from home_study_agent.database import Database
 from home_study_agent.document_vision import (
     DocumentVisionError, DocumentVisionService, INPUT_TOKEN_RESERVATION,
-    MAX_FRAME_PIXELS, MAX_UPLOAD_PIXELS, PageOnlySafetyGate,
+    MAX_FRAME_PIXELS, MAX_UPLOAD_PIXELS, PageOnlySafetyGate, _public_vision_peer,
 )
 
 
 BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 KEY = "synthetic-dashscope-test-key"
+COMPATIBLE_SETTINGS = dict(
+    document_vision_provider="openai_compatible", document_vision_credential_source="dedicated_vision",
+    document_vision_base_url="https://vision.example.com:8443/v1", document_vision_model="vision-test",
+    document_vision_api_key="synthetic-dedicated-image-key",
+)
+
+
+def public_test_dns(host, port, *, type):
+    assert host == 'vision.example.com' and port == 8443 and type == socket.SOCK_STREAM
+    return [(socket.AF_INET, type, 6, '', ('93.184.216.34', port))]
 
 
 def synthetic_frame() -> bytes:
@@ -127,6 +138,82 @@ def test_independent_vision_credential_keeps_asr_origin_and_asr_key(context, nor
     assert requests == [(BASE + '/chat/completions', 'Bearer synthetic-vision-key')]
     assert vision.settings.cloud_asr_api_key == KEY
     assert vision.settings.cloud_asr_base_url == BASE
+
+
+def test_compatible_vision_requires_its_own_explicit_config(context, monkeypatch):
+    bad = [
+        {'document_vision_api_key': None}, {'document_vision_api_key': KEY},
+        {'document_vision_credential_source': 'asr_same_origin'}, {'document_vision_provider': 'unknown'},
+        {'document_vision_model': ''}, {'document_vision_model': 'model\nheader'},
+    ]
+    for url in ('http://vision.example.com/v1', 'https://user@vision.example.com/v1',
+                'https://vision.example.com/v1?key=secret', 'https://vision.example.com/v1#fragment',
+                'https://10.0.0.1/v1', 'https://[::1]/v1', 'https://router.home.arpa/v1',
+                'https://camera.local/v1', 'https://vision.internal/v1'):
+        bad.append({'document_vision_base_url': url})
+    for override in bad:
+        vision = service(context, lambda _: pytest.fail('invalid destination received a key'),
+                         **{**COMPATIBLE_SETTINGS, **override})
+        assert not vision.configured
+    monkeypatch.setenv('HSC_DOCUMENT_VISION_PROVIDER', 'openai_compatible')
+    monkeypatch.delenv('HSC_DOCUMENT_VISION_MODEL', raising=False)
+    assert Settings.from_environment().document_vision_model == ''
+    assert service(context, **COMPATIBLE_SETTINGS, cloud_asr_provider='disabled', cloud_asr_api_key=None).configured
+
+
+@pytest.mark.parametrize('destination', ['mixed-private-dns', 'redirect'])
+def test_compatible_vision_refuses_unsafe_destinations(context, monkeypatch, normal_provider_owner, destination):
+    def resolve(host, port, *, type):
+        answers = public_test_dns(host, port, type=type)
+        if destination == 'mixed-private-dns':
+            answers.append((socket.AF_INET, type, 6, '', ('127.0.0.1', port)))
+        return answers
+    monkeypatch.setattr(socket, 'getaddrinfo', resolve)
+    posts = []
+    def redirect(request):
+        posts.append(request.url.host)
+        return httpx.Response(307, headers={'location': 'https://other.example.com/v1'})
+    vision = service(context, redirect, **COMPATIBLE_SETTINGS)
+    with pytest.raises(DocumentVisionError) as raised:
+        analyze(vision)
+    if destination == 'mixed-private-dns':
+        assert posts == [] and raised.value.code == 'DOCUMENT_VISION_UNSAFE_DESTINATION'
+        assert not raised.value.transmission_attempted
+    else:
+        assert posts == ['93.184.216.34'] and raised.value.code == 'DOCUMENT_VISION_REDIRECT_REFUSED'
+        assert raised.value.transmission_attempted
+
+
+def test_compatible_vision_withdrawal_during_dns_prevents_transmission(context, monkeypatch, normal_provider_owner):
+    def resolve(host, port, *, type):
+        with context[1].connect() as db:
+            db.execute('UPDATE privacy_preference SET cloud_model_text_allowed=0 WHERE singleton_id=1')
+            db.commit()
+        return public_test_dns(host, port, type=type)
+    monkeypatch.setattr(socket, 'getaddrinfo', resolve)
+    vision = service(context, lambda _: pytest.fail('permission withdrawn before network send'), **COMPATIBLE_SETTINGS)
+    with pytest.raises(DocumentVisionError, match='DOCUMENT_VISION_CLOUD_NOT_ALLOWED') as raised:
+        analyze(vision)
+    assert not raised.value.transmission_attempted and not raised.value.provider_response_received
+
+
+@pytest.mark.parametrize('peers, accepted', [
+    (['198.18.0.8', '198.19.255.200'], True),
+    (['198.18.0.8', '93.184.216.34'], False), (['198.18.0.8', '10.0.0.2'], False),
+    (['198.18.0.0'], False), (['198.19.255.255'], False), (['100.64.0.1'], False),
+    (['169.254.169.254'], False), (['172.16.0.1'], False), (['192.168.0.1'], False),
+    (['fec0::1'], False), (['::ffff:198.18.0.1'], False),
+])
+def test_system_tun_requires_an_exclusive_rfc2544_mapping(monkeypatch, peers, accepted):
+    url = httpx.URL('https://vision.example.com/v1/chat/completions')
+    answers = [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', (p, 443, 0, 0)) if ':' in p else
+               (socket.AF_INET, socket.SOCK_STREAM, 6, '', (p, 443)) for p in peers]
+    monkeypatch.setattr(socket, 'getaddrinfo', lambda *args, **kwargs: answers)
+    if accepted:
+        assert _public_vision_peer(url) == url.copy_with(host=peers[0])
+    else:
+        with pytest.raises(DocumentVisionError, match='DOCUMENT_VISION_UNSAFE_DESTINATION'):
+            _public_vision_peer(url)
 
 
 def test_single_safe_png_transmission_and_untrusted_schema(context, normal_provider_owner):

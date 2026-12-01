@@ -342,10 +342,11 @@ describe('LocalServiceManager report-delivery secrets', () => {
     const recorder = new DiagnosticRecorder(root)
     const diagnostics = vi.fn(event => { void recorder.record({source:'local_service', ...event}) })
     const manager = new LocalServiceManager(diagnostics)
-    const secrets = ['SYNTHETIC_PRIMARY_OLD_1', 'SYNTHETIC_FALLBACK_OLD_2', 'SYNTHETIC_ASR_OLD_3', 'SYNTHETIC_TTS_OLD_4', 'SYNTHETIC_DATA_OLD_5', 'REDACTED', 'SYNTHETIC_INTENT_OLD_7', 'SYNTHETIC_VISION_OLD_8']
+    const secrets = ['SYNTHETIC_PRIMARY_OLD_1', 'SYNTHETIC_FALLBACK_OLD_2', 'SYNTHETIC_ASR_OLD_3', 'SYNTHETIC_TTS_OLD_4', 'SYNTHETIC_DATA_OLD_5', 'REDACTED', 'SYNTHETIC_INTENT_OLD_7', 'SYNTHETIC_VISION_OLD_8', 'SYNTHETIC_CAMERA_OLD_10']
     try {
       manager.setDataEncryptionKey(secrets[4])
       manager.setReportDeliverySecrets({smtpPassword: secrets[5]})
+      manager.setDocumentVisionSelection({provider:'openai_compatible', pageInkEnabled:true, baseUrl:'https://vision.example.test/v1', model:'camera-test', apiKey:secrets[8]})
       manager.setModelConfig({provider:'qwen',apiKey:secrets[0],baseUrl:'https://model.invalid/v1',model:'qwen-test',voiceIntentModel:'qwen-test',voiceIntentApiKey:secrets[6],
         fallback:{provider:'deepseek',apiKey:secrets[1],baseUrl:'https://fallback.invalid/v1',model:'deepseek-test'}})
       manager.setAsrConfig({provider:'dashscope',apiKey:secrets[2],documentVisionApiKey:secrets[7],baseUrl:'https://dashscope.aliyuncs.com/compatible-mode/v1',model:'qwen3-asr-flash'})
@@ -353,15 +354,16 @@ describe('LocalServiceManager report-delivery secrets', () => {
       await manager.start()
       const child = spawned[0].child
       // A concurrent settings change cannot make the still-running child's old secrets safe to print.
+      manager.setDocumentVisionSelection({provider:'openai_compatible', pageInkEnabled:true, baseUrl:'https://vision.example.test/v1', model:'camera-test', apiKey:'SYNTHETIC_CAMERA_NEW_11'})
       manager.setModelConfig({provider:'qwen',apiKey:'SYNTHETIC_PRIMARY_NEW_6',baseUrl:'https://model.invalid/v1',model:'qwen-test',voiceIntentModel:'qwen-test'})
       manager.setAsrConfig({provider:'dashscope',apiKey:secrets[2],documentVisionApiKey:'SYNTHETIC_VISION_NEW_9',baseUrl:'https://dashscope.aliyuncs.com/compatible-mode/v1',model:'qwen3-asr-flash'})
-      for (const secret of [...secrets, 'SYNTHETIC_PRIMARY_NEW_6', 'SYNTHETIC_VISION_NEW_9']) for (const stream of [child.stdout, child.stderr]) {
+      for (const secret of [...secrets, 'SYNTHETIC_PRIMARY_NEW_6', 'SYNTHETIC_VISION_NEW_9', 'SYNTHETIC_CAMERA_NEW_11']) for (const stream of [child.stdout, child.stderr]) {
         stream.emit('data', Buffer.from('value=' + secret.slice(0, 8)))
         stream.emit('data', Buffer.from(secret.slice(8, 16)))
         stream.emit('data', Buffer.from(secret.slice(16) + '\n'))
       }
       const logs = JSON.stringify([info.mock.calls,error.mock.calls,diagnostics.mock.calls])
-      for (const secret of [...secrets, 'SYNTHETIC_PRIMARY_NEW_6', 'SYNTHETIC_VISION_NEW_9']) {
+      for (const secret of [...secrets, 'SYNTHETIC_PRIMARY_NEW_6', 'SYNTHETIC_VISION_NEW_9', 'SYNTHETIC_CAMERA_NEW_11']) {
         expect(logs).not.toContain(secret)
         expect(logs).not.toContain(secret.slice(0,8))
       }
