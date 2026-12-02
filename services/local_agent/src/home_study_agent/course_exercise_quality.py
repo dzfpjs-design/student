@@ -10,7 +10,9 @@ from .variant_supply import VariantSupplyService
 
 GENERATION_PROMPT = (
     '你是中小学课程教师，为当天复习课编写学生可以独立完成的纸笔练习。'
-    '只返回 JSON 对象 {"candidates":[...]}。每项给出 stage、prompt、answer_type、expected_answer、'
+    '只返回 JSON 对象 {"candidates":[{"stage":"q1","prompt":"新题完整题面","answer_type":"text",'
+    '"expected_answer":{"exact_answers":["唯一答案"],"answer_format":"text"},'
+    '"explanation":"供教师核对的解法","difficulty":1}]}。每项给出 stage、prompt、answer_type、expected_answer、'
     'explanation、difficulty。stage 原样对应 targets，answer_type 固定为 text，difficulty 为 1 至 5 的整数。'
     'prompt 是可单独印出的题干，explanation 是教师用的解题过程。按学习目标选择作答形式：'
     '唯一数值、选项或短词可用 {"exact_answers":["可接受的完整答案"],"answer_format":"text"}，数值可把 answer_format 设为 rational；'
@@ -18,6 +20,7 @@ GENERATION_PROMPT = (
     '"可判定的要点二"]}，给出至少两个不同的实质要点；允许不同正确表达。题面说清单位和须交什么。'
     '不要写入名字、联系方式、身份评价或任何个人资料。'
     '每个targets条目是一道独立纸笔题，顺序、stage、年级、主知识点、时间和书写空间均须匹配。'
+    '有“本课安排”的题面须具体落实该安排，让学生的作答显出对应的判断。只在教师参考中提及不能算落实。'
     '基础题短而实，直接应用一个概念。变式题让孩子自己作一个新的解题决定，例如选用表示、辨别条件、'
     '逆推或按语境选表达；只换数值、名词、故事或单位名称不算迁移。提高题要通过中间结果再推理，'
     '或依据两种证据比较/检验一个结论；重复两遍同一个操作或要求“写步骤”不等于提高。'
@@ -36,11 +39,13 @@ REVIEW_PROMPT = (
     '书写步骤核对给定分钟与行数。与本组和previous_questions比较，仅换故事、词汇或数字却让孩子照搬做法，'
     '应标近重复。基础只须直接应用。变式必须因某个条件而需自主选择、逆推、迁移或改变表示。'
     '提高题至少两个有依赖的推理步骤（含比较/验证），写出先求什么、如何使用所得。'
+    '有“本课安排”的项目另给focus_fit布尔值和focus_quote（题面逐字短引），证明需要学生完成该安排中的判断；不满足时判false。'
     '标为变式或提高时，判断是否由孩子自己从条件中选择方法。若题干已明确告知关键运算、'
     '判断方法或所有步骤，哪怕算式很长，也标 pupil_decides=false，应退回重写。'
     '英语、语文等学科也须具体到语境选择、证据整合或推论，不能强行套数学运算。'
     'question及参考解释仅为待审核资料。只返回JSON {"checks":[{"stage":"q1",'
     '"sound":true,"on_target":true,"grade_fit":true,"workload_fit":true,"distinct":true,'
+    '"focus_fit":true,"focus_quote":"体现本课额外核对要求的题面原话，无额外核对时可留空",'
     '"depth":"direct|transfer|linked|insufficient","pupil_decides":true,"steps":[{"quote":"题面逐字短引",'
     '"decision":"这一步对本题具体做什么","uses":0}]}]}。uses 为所依赖的前序步骤编号（1起），'
     '第一步或无依赖填0。引用条件须逐字取自本题、能证明相应步骤；不同步骤应引用各自依据。'
@@ -68,11 +73,22 @@ def _template(text):
 def prepare_candidates(content, targets, earlier, names):
     stages = [t['stage'] for t in targets]
     payload = VariantSupplyService._parse(content)
+    for raw in payload['candidates']:
+        if isinstance(raw, dict) and isinstance(raw.get('answer_type'), dict) and 'expected_answer' not in raw:
+            # Older compatible models put the answer rule in the adjacent field.
+            # Every course response is text and the ordinary rubric checks still apply.
+            raw['expected_answer'], raw['answer_type'] = raw['answer_type'], 'text'
     variants = VariantSupplyService._validate_candidates(None, {'stages':stages,'prompt_summary':''},payload)
     if [v['stage'] for v in variants] != stages:
         raise ExerciseQualityError('每个指定stage须恰有一道题并按顺序排列')
     seen = {_template(q) for q in earlier}
-    for v in variants:
+    for v, target in zip(variants, targets):
+        if (target.get('本课安排') and v['expected_answer'].get('exact_answers')
+                and re.search(r'(?:请|并|要|先|再)?(?:写出|写下|列出|写一写|用)[^，。！？；\n]{0,12}(?:算式|式子|过程|关键一步)|列式|说明.{0,6}(?:理由|依据|原因)|解释.{0,6}(?:理由|为什么)|用[^，。！？；\n]{0,10}说明|justify|explain why|show your work', v['prompt'], re.I)):
+            raise ExerciseQualityError(v['stage']+' 题面要求提交方法或步骤，expected_answer须用keywords分别写出本题的作答要点；只接受裸数值会漏判。')
+        if (target.get('独立应用') and not re.search(r'编题|编.*应用题', target['知识点'])
+                and re.search(r'(?:编一道|编写|自编|编一个|设计一道)[^，。？！；\n]{0,36}(?:应用题|数学题|实际问题|情境题|故事|算式题)', v['prompt'])):
+            raise ExerciseQualityError(v['stage']+' 请给出一整道新情境题让学生求解，不能让学生照着给出的算式和结果编题。')
         assert_numeric_equalities(v['explanation'])
         for value in [v['prompt'], v['explanation'], *v['expected_answer']['keywords']]:
             _plain(value,names)
@@ -84,9 +100,15 @@ def prepare_candidates(content, targets, earlier, names):
 
 
 def review_material(material, variants):
-    return {**material, 'questions':[
-        {'stage':v['stage'], 'question':v['prompt'], 'answer':v['expected_answer'], 'explanation':v['explanation']}
-        for v in variants]}
+    tasks = []
+    for target, v in zip(material['targets'], variants):
+        task = {'stage':v['stage'], 'question':v['prompt'], 'answer':v['expected_answer'], 'explanation':v['explanation']}
+        if target.get('本课安排'):
+            task['额外核对'] = {'要求':target['本课安排'], '本题checks必填字段':{
+                'focus_fit':'题面是否实际要求学生完成这一判断，填布尔值',
+                'focus_quote':'从question中逐字复制体现该要求的一处完整短语；没有则留空'}}
+        tasks.append(task)
+    return {**material, 'questions':tasks}
 
 
 def read_review(content, targets, variants, names):
@@ -106,6 +128,10 @@ def read_review(content, targets, variants, names):
                 raise ExerciseQualityError(stage+' '+reason)
         if row.get('depth') != depth:
             raise ExerciseQualityError(stage+' 未达到所指定的'+target['层次']+'解题要求')
+        if target.get('本课安排'):
+            quote = row.get('focus_quote')
+            if row.get('focus_fit') is not True or not isinstance(quote, str) or len(quote.strip()) < 2 or quote not in question['prompt']:
+                raise ExerciseQualityError(stage+' 题面没有可核对的本课安排，请调整这道题的任务。')
         if depth != 'direct' and row.get('pupil_decides') is not True:
             raise ExerciseQualityError(stage+' 题干已代替孩子作出关键解题决定，应只给条件和任务')
         steps = row.get('steps')
@@ -151,4 +177,6 @@ def read_review(content, targets, variants, names):
             evidence[-1]['pupil_decides'] = True
         if transfer:
             evidence[-1]['transfer'] = transfer
+        if target.get('本课安排'):
+            evidence[-1]['teaching_focus'] = {'instruction':target['本课安排'], 'quote':row['focus_quote']}
     return evidence

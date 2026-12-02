@@ -813,7 +813,9 @@ class LearningStateService:
             connection.commit()
 
     def dashboard(self, child_id: str) -> dict:
+        from .learner_state import project_learner_state
         with self.database.connect() as connection:
+            connection.execute('BEGIN')
             child = connection.execute("SELECT grade FROM child_profile WHERE child_id = ?", (child_id,)).fetchone()
             if not child:
                 raise UnknownChildError(child_id)
@@ -843,9 +845,23 @@ class LearningStateService:
                     mastery_fields_source="historical_cache", mastery_claim_allowed=False)
                 item.update(self._path_context(connection, child_id, row["knowledge_node_id"], context=context))
                 items.append(item)
+            learning = project_learner_state(connection, child_id=child_id, as_of=context['as_of'],
+                                             _formal_projections=context['projections'])
+            # The parent view needs the learning step and its basis. Source IDs,
+            # receipts, raw answers and provider records remain in the local store.
+            progress = [{
+                'subject': skill['subject'], 'topic': skill['topic'], 'observation': skill['summary'],
+                'next_step': skill['action_summary'], 'probe': skill['next_probe'],
+                'recorded_days': skill['counts']['distinct_days'], 'distinct_tasks': skill['counts']['distinct_tasks'],
+                'independent_tasks': skill['counts']['independent_distinct_tasks'],
+                'delayed_check_observed': skill['retention'] == 'observed_on_due_new_task',
+                'transfer_observed': skill['transfer'] == 'observed_on_qualified_transfer',
+                'last_at': skill['last_at'], 'next_review_at': skill['next_review_at'],
+            } for skill in learning['skills']]
         return {
             "child_id": child_id,
             "algorithm_version": "mastery_rules_v2",
+            "learning_progress": progress,
             "knowledge_version": "starter_v2",
             "items": items,
             "pet_baseline": self.pet_baseline(child_id) if child["grade"] == "四年级" else None,
@@ -1137,7 +1153,8 @@ class LearningStateService:
                     "mastery_probability": edge["mastery_probability"], "status_confidence": edge["status_confidence"]})
             next_paths.setdefault(edge["source_node_id"], []).append({"knowledge_node_id": edge["target_node_id"],
                 "title": edge["target_title"], "relation_type": edge["relation_type"]})
-        return {"projections": projections, "feedback": {node["knowledge_node_id"]: node for node in feedback["nodes"]},
+        return {"as_of": now, "projections": projections,
+                "feedback": {node["knowledge_node_id"]: node for node in feedback["nodes"]},
                 "prerequisites": prerequisites, "next_paths": next_paths}
 
     @staticmethod

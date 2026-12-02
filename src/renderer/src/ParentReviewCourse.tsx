@@ -155,6 +155,7 @@ export function ParentReviewCourse({childId}:{childId:string}){
       <ol className="course-log">{plan.days.map(d=><li key={d.day_number}><b>{d.scheduled_date} · 第 {d.day_number} 课 · {title(d)}</b>
         {d.original_date!==d.scheduled_date&&<small> 原排 {d.original_date}</small>}
         {d.review_goals.length>0&&<p>再巩固 · {topicsForDay(d)}</p>}
+        {d.teaching_focus?.map(item=><p key={item.title}>{item.title} · {item.basis}{item.instruction}</p>)}
         {d.completed_at?<p>完成于 {dateValue(d.completed_at)}</p>:<button disabled={!!pending} onClick={()=>{setMove(d);setTarget(d.scheduled_date)}}>调整第 {d.day_number} 课日期</button>}
         {move?.day_number===d.day_number&&<form onSubmit={e=>{e.preventDefault();change(plan,{operation:'reschedule',day_number:d.day_number,scheduled_date:target})}}>
           <label>新的上课日期<input type="date" required value={target} onChange={e=>setTarget(e.target.value)}/></label>

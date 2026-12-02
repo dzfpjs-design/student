@@ -35,6 +35,16 @@ beforeEach(()=>{
 })
 afterEach(()=>{cleanup();vi.restoreAllMocks()})
 
+it('shows the family why this lesson will start differently',async()=>{
+  const adapted=course('guided','数学')
+  adapted.days[0].teaching_focus=[{title:'等份除法',basis:'在帮助下作答 1 次。',instruction:'先看一小步，再独立试一道。'}]
+  vi.mocked(api.parent).mockResolvedValue(list([adapted]))
+  render(<ParentReviewCourse childId="c1"/>)
+  const card=(await screen.findByRole('heading',{name:'数学复习'})).closest('article')!
+  fireEvent.click(within(card).getByRole('button',{name:'管理课程'}))
+  expect(await screen.findByText('等份除法 · 在帮助下作答 1 次。先看一小步，再独立试一道。')).toBeInTheDocument()
+})
+
 it('starts exactly the selected plan with its board, rather than the first of two due courses',async()=>{
   const {props}=child()
   const card=(await screen.findByRole('heading',{name:'英语复习 · 第 1 课'})).closest('article')!

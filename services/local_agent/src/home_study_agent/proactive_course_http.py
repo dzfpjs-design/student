@@ -140,10 +140,13 @@ def review_title(goal):
 def signature(day, *, include_time=True):
     # Only the approved curriculum and pending review, never an OCR draft,
     # nickname, publisher excerpt, upstream system ID or an inferred child quote.
-    return [day['subject'], day['grade'], day['semester'], day['day_number'],
+    material = [day['subject'], day['grade'], day['semester'], day['day_number'],
             *([day['minutes_per_lesson']] if include_time else []),
             [[g['node_id'], g['title']] for g in day['goals']],
             [[g['node_id'], review_title(g)] for g in day['review_goals']]]
+    if day.get('teaching_focus'):
+        material.append(['course_state_opening_v1', [[x['node_id'], x['action']] for x in day['teaching_focus']]])
+    return material
 
 
 def lesson_key(scope, material):
@@ -168,15 +171,21 @@ class LessonSource:
             raise TutorDispatchRevokedError() from None
 
     def question(self):
+        from .course_learning_state import MOVES, OPENING
         day = self.day
         budget = lesson_budget(day['minutes_per_lesson'])
         topics = '、'.join(g['title'] for g in day['goals'])
         review = '、'.join(review_title(g) for g in day['review_goals'])
         focus = f'先用一个短问题复测上次留下的“{review}”，听孩子回答再决定要不要补讲。' if review else ''
+        opening = '结合一个符合年级的新例题，用讲述和分步板书引入，给孩子一个能辨别当前理解的问题，然后等孩子回答。'
+        if day.get('teaching_focus'):
+            item = day['teaching_focus'][0]
+            focus = f'上次留下的复习目标是“{review}”。' if review else ''
+            opening = ('本课先处理“'+item['title']+'”。'+MOVES[item['action']][0]+
+                       '本轮讲述和板书按以下安排展开：'+OPENING[item['action']])
         return (f"开始{day['grade']}{day['subject']}{day['semester']}复习计划第{day['day_number']}课。"
                 f"本课共{budget['lesson_minutes']}分钟，讲解和互动约{budget['teaching_minutes']}分钟，给独立练习留{budget['practice_minutes']}分钟。"
-                f"今天的学习目标是“{topics}”。{focus}结合一个符合年级的新例题，用讲述和分步板书引入，"
-                "给孩子一个能辨别当前理解的问题，然后等孩子回答。课后另做独立练习。")
+                f"今天的学习目标是“{topics}”。{focus}{opening}课后另做独立练习。")
 
 
 def saved_lesson_current(c, session_id, child_id, envelope):
@@ -216,7 +225,7 @@ def create_course_router(db, gateway, parent_auth, local_auth, workflow, start_t
     def summary(child_id, date):
         owned = plans.list(child_id=child_id)
         return {'plans': owned, 'plan': next((p for p in owned if p['status']=='active'), None),
-                'agenda': plans.agenda(child_id=child_id, date=date.isoformat() if date else None)}
+                'agenda': plans.agenda_for_plans(owned, date.isoformat() if date else None)}
 
     @router.get(parent_base+'/textbooks')
     def editions(child_id: str, subject: str, semester: str, request: Request):
@@ -271,7 +280,9 @@ def create_course_router(db, gateway, parent_auth, local_auth, workflow, start_t
         with course_errors():
             bound = scope(session_id, plan_id, day_number)
             with db.connect() as c:
-                lesson = LessonSource(bound, day_context(c, **bound))
+                c.execute('BEGIN IMMEDIATE')
+                lesson = LessonSource(bound, day_context(c, **bound, freeze_learning_state=True))
+                c.commit()
             return await start_tutor(lesson, body.confirm_unknown_outcome_retry)
 
     @router.get(day_base + '/practice')

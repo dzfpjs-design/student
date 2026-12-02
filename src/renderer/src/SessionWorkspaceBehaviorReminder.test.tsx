@@ -56,6 +56,16 @@ describe.each(['behavior_intervention', 'oral_supply_ready', 'oral_daily_supply_
   }
   const release = async (text: string) => { await act(async () => { ends.get(text)?.() }) }
 
+  it('keeps a queued task-time reminder silent when the child has since started an independent question', async () => {
+    await mount()
+    read = async () => receipt(false)
+    await emit({ sourceType: 'task_overtime' })
+    expect(checks).toHaveLength(1)
+    expect(heard).toEqual([])
+    expect(screen.queryByText(message)).toBeNull()
+    expect(localApi.acknowledgeProactiveAgentPrompt).not.toHaveBeenCalled()
+  })
+
   it.each(['dialogue', 'lesson'] as const)('aborts a hung reminder GET and immediately speaks the new %s; late true cannot replay it', async priority => {
     await mount()
     const pending = deferred<Response>(), stop = vi.spyOn(voice, 'stopCompanionSpeech')

@@ -58,6 +58,10 @@ def _pending_source_state(c, child, report):
     try:
         evidence = json.loads(report['evidence_json'])
         summary = json.loads(report['summary_json'])
+        from .daily_learner_progress import report_progress
+        progress = report_progress(c, child, sid)
+        if progress:
+            state['learner_progress_version'] = progress['source_version']
         feedback = session_report_feedback(c, sid)
         dependencies = evidence.get('reliable_learning_dependencies')
         dependency_states = []

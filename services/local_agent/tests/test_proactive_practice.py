@@ -59,6 +59,9 @@ class Teacher:
             content = {'candidates':[{'stage':t['stage'],'prompt':question,'expected_answer':{'exact_answers':[answer],
                 'answer_format':'rational'},'explanation':'根据题目中的总量和每份数量核对所求。','difficulty':i+1,'answer_type':'text'}
                 for i,(t,(question,answer)) in enumerate(zip(material['targets'],samples))]}
+            for target, candidate, (_, answer) in zip(material['targets'], content['candidates'], samples):
+                if target.get('本课安排'):
+                    candidate['expected_answer'] = {'keywords':['指出总量和每份或份数的关系', '算得的数值为'+answer]}
         elif request.request_type == 'mistake_learning_verify':
             rows = []
             for t, q in zip(material['targets'],material['questions']):
@@ -70,6 +73,8 @@ class Teacher:
                 depth = {'基础题':'direct','变式题':'transfer','提高题':'linked'}[t['层次']]
                 rows.append(dict(stage=t['stage'],sound=self.verify,on_target=True,grade_fit=True,workload_fit=True,
                                  distinct=True,depth=depth,pupil_decides=True,steps=steps))
+                if t.get('本课安排'):
+                    rows[-1].update(focus_fit=self.verify, focus_quote=question[:half])
                 if depth=='transfer':
                     rows[-1]['transfer'] = dict(kind='reverse',cue=question[:half],baseline='按题面顺序直接计算每份数量',
                                                 new_decision='从已知每份数量反推组数或另一份数量')
@@ -283,31 +288,46 @@ def test_dedicated_gateway_verifies_minimal_cloud_questions_before_publication(c
         assert proof['check']['generation']['prompt_tokens']==81 and proof['check']['verification']['completion_tokens']==55
 
 
-def test_explained_answer_scored_only_with_two_evidence_based_reviews(classroom):
+@pytest.mark.parametrize("steps_shown", [True, False])
+def test_explained_answer_scored_only_with_two_evidence_based_reviews(classroom, steps_shown):
+    from dataclasses import replace
     db,_,cloud,svc,(scope,_) = classroom
-    item = run(svc.generate(**scope,client_action_id='make'))['items'][0]
     original=cloud.complete
     replies=[]
     async def review(req):
+        if req.request_type == 'mistake_learning_practice':
+            generated=await original(req)
+            payload=json.loads(generated.content)
+            first=payload['candidates'][0]
+            first['prompt']+='请写出算式和结果。'
+            first['expected_answer']={'keywords':['列出81÷27','商为三，允许等价说法']}
+            return replace(generated,content=json.dumps(payload,ensure_ascii=False))
         if req.request_type != 'mistake_learning_answer':
             return await original(req)
         req.pre_dispatch()
         payload=json.loads(req.messages[-1]['content'])
         replies.append(payload)
         if 'response' not in payload:
-            reply={'status':'ready','task_points':['商为三，允许等价说法']}
+            reply={'status':'ready','task_points':['列出81÷27','商为三，允许等价说法']}
         else:
             reply={'version':'formative_criterion_review_v1','confidence':.94,'rubric_dimensions':[],
-                   'criterion_checks':[{'criterion_index':0,'status':'supported','response_quotes':['每组分到三个'],
+                   'criterion_checks':[{'criterion_index':0,'status':'supported' if steps_shown else 'not_addressed',
+                                        'response_quotes':['81÷27'] if steps_shown else [],'rationale':'核对列式。'},
+                                       {'criterion_index':1,'status':'supported','response_quotes':['三个'],
                                        'rationale':'孩子说明了平均分以后每组所得。'}],
-                   'feedback':{'acknowledgement':'你解释了平均分后每组所得。','focus_index':None,'question':None},
+                   'feedback':{'acknowledgement':'你解释了平均分后每组所得。','focus_index':None if steps_shown else 0,
+                               'question':None if steps_shown else '你是怎样列式的？'},
                    'next_check':'换一个分组情境独立计算。'}
         return ModelResult(content=json.dumps(reply,ensure_ascii=False),provider='controlled',
                            model='criterion-check',latency_ms=2)
     cloud.complete=review
-    result=run(svc.answer(**scope,item_id=item['item_id'],answer='把总数平均分配后，每组分到三个。',client_action_id='explain'))
-    assert result['judgement']=='correct' and len(replies)==3
+    item=run(svc.generate(**scope,client_action_id='make'))['items'][0]
+    answer='用81÷27求组数，共三个组。' if steps_shown else '共有三个组。'
+    result=run(svc.answer(**scope,item_id=item['item_id'],answer=answer,client_action_id='explain'))
+    expected='correct' if steps_shown else 'partial'
+    assert result['judgement']==expected and len(replies)==3
+    assert ProactivePractice(db,cloud).list_items(**scope)['items'][0]['judgement']==expected
     with db.connect() as c:
         evidence=json.loads(c.execute('SELECT validation_json FROM proactive_practice_item WHERE item_id=?',(item['item_id'],)).fetchone()[0])
-        assert evidence['answer_check']['checks'][0]['response_quotes']==['每组分到三个']
+        assert evidence['answer_check']['checks'][1]['response_quotes']==['三个']
         assert set(evidence['answer_check']['calls'])=={'rubric','assessment','verify'}

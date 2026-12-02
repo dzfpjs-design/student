@@ -509,6 +509,9 @@ describe('ParentReportDeliveryPanel', () => {
 
   it.each(['legacy', 'qualified'] as const)('puts %s evidence and uncertainty before parent approval, without exposing internal IDs', async (kind) => {
     const current = structuredClone(snapshot)
+    current.content.summary = { ...current.content.summary, learner_progress: [{
+      subject: '数学', topic: '数量关系与说理', observation: '独立列式一次。', next_step: '换一题复测。'
+    }] }
     if (kind === 'qualified') {
       current.content.evidence_detail!.knowledge_evidence![0] = {
         ...current.content.evidence_detail!.knowledge_evidence![0],
@@ -525,6 +528,9 @@ describe('ParentReportDeliveryPanel', () => {
     render(<ParentReportDeliveryPanel childId="child-1" />)
 
     expect(await screen.findByText('依据的事实')).toBeInTheDocument()
+    const progress = screen.getByRole('region', { name: '本次作答与下次教学' })
+    expect(progress).toHaveTextContent('数量关系与说理')
+    expect(progress).toHaveTextContent('换一题复测')
     expect(screen.getByText('计划20分钟，已记录完成18分钟')).toBeInTheDocument()
     expect(screen.getByText('未记录的信息不作推断。')).toBeInTheDocument()
     expect(screen.getByText((_, node) => node?.tagName === 'P' && node.textContent?.includes('证据不足：这份报告只反映已确认的少量记录') === true)).toBeInTheDocument()

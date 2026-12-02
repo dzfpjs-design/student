@@ -2652,7 +2652,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
       if (!message) return
       if ((detail.sessionId && detail.sessionId !== workspace.session.session_id)
         || (detail.childId && detail.childId !== workspace.session.child_id)) return
-      const behavior = ['behavior_intervention', 'oral_supply_ready', 'oral_daily_supply_ready', 'due_commitment', 'task_ready'].includes(detail.sourceType ?? '')
+      const behavior = Boolean(detail.promptId && detail.sessionId && detail.childId) || ['behavior_intervention', 'oral_supply_ready', 'oral_daily_supply_ready', 'due_commitment', 'task_ready', 'task_overtime'].includes(detail.sourceType ?? '')
       if (behavior && (!detail.promptId || detail.sessionId !== workspace.session.session_id
         || detail.childId !== workspace.session.child_id || behaviorPrompts.has(detail.promptId))) return
       const generation = commandGenerationRef.current

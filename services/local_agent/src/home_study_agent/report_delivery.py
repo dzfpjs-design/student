@@ -1802,9 +1802,16 @@ def render_message(snapshot: dict, redaction_level: str = "standard") -> tuple[s
                 scripts = [edit["coaching_script"]]
         observation = "" if decision == "skip" else str(edit.get("coaching_observation") or "").strip()
         avoid = coaching.get("avoid") or []
+        progress_lines = []
+        for item in summary.get('learner_progress', []):
+            label = ' · '.join(filter(None, (item['subject'], item.get('topic'))))
+            if item.get('skill_count', 1) > 1:
+                label += f"（{item['skill_count']} 个学习点各有以下记录）"
+            progress_lines.extend([f"- {label} · {item['observation']}", f"  下次小知会怎么教　{item['next_step']}"])
         lines = [
             edit.get("delivery_intro") or "", summary.get("headline", ""), "", "已确认的学习事实：",
-            *[f"- {item}" for item in facts], "", "下一步：",
+            *[f"- {item}" for item in facts],
+            *(["", "本次作答与下次教学", *progress_lines] if progress_lines else []), "", "下一步：",
             f"- {action.get('what') or '请查看报告中的下一步'}",
             *([f"- 约{action['duration_minutes']}分钟"] if action.get("duration_minutes") is not None else []),
             "", "建议这样和孩子说：", *[f"- {item}" for item in scripts],

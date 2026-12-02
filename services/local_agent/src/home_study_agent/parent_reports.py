@@ -972,6 +972,11 @@ class ParentReportService:
         from .parent_supply_followup import report_supply_matches
         if not report_supply_matches(connection, child_id, row['session_id'], json.loads(row['summary_json'])):
             return None
+        from .daily_learner_progress import report_progress
+        progress = report_progress(connection, child_id, row['session_id'])
+        if (evidence.get('learner_progress_version') != progress.get('source_version')
+                or json.loads(row['summary_json']).get('learner_progress', []) != progress.get('items', [])):
+            return None
         reliable = session_report_feedback(connection, row['session_id'])
         current = reliable['evidence_fingerprint']
         from .repository import StudyRepository

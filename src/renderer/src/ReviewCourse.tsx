@@ -13,6 +13,7 @@ function Schedule({plan}:{plan:ReviewCourse}) {
   return <details><summary>查看 {plan.days.length} 天安排</summary>
     <ol className="course-days">{plan.days.map(day=><li key={day.day_number}>
       {topics(day.goals)}{day.review_goals.length>0 && <span> · 巩固{topics(day.review_goals)}</span>}
+      {day.teaching_focus?.map(item=><small key={item.title}>{item.title} · {item.instruction}</small>)}
       {day.status==='completed' && <small>已完成</small>}
     </li>)}</ol>
   </details>
@@ -176,7 +177,8 @@ function Lesson({sessionId,childId,captureRef,voiceRef,onPresent,onPracticeActiv
     <button onClick={onBack}>返回今日课表</button></header>
     <p>{day?.scheduled_date} · {plan.subject} · 第 {dayNumber} / {plan.total_days} 课 · 已完成 {plan.completed_days} 课</p>
     {day && <><h3>第 {day.day_number} 天 · {topics(day.goals)}</h3>
-      {day.review_goals.length>0 && <p>这节课再练一练 · {topics(day.review_goals)}</p>}</>}
+      {day.review_goals.length>0 && <p>这节课再练一练 · {topics(day.review_goals)}</p>}
+      {day.teaching_focus?.map(item=><p key={item.title}>{item.title} · {item.instruction}</p>)}</>}
     <div className="course-controls">
       {canStart && <><button className="course-primary" disabled={!!pending || retryNeedsConsent} onClick={start}>开始上课</button>
         {retryNeedsConsent&&<button disabled={!!pending} onClick={()=>void run('重试讲解','start:'+plan.plan_id+'/'+dayNumber,(signal,id)=>teach(signal,id,true))}>确认重新请求讲解</button>}

@@ -454,7 +454,10 @@ class ModelGateway:
                 pre_dispatch()
             payload = self.request_payload(endpoint, messages, request_type, dedicated_explanation=dedicated_explanation,
                                            unified_deepseek=self.settings.unified_deepseek,
-                                           interactive_teaching=request.context_manifest.get('interactive_teaching') is True)
+                                           interactive_teaching=(request.context_manifest.get('interactive_teaching') is True
+                                               or request.context_manifest.get('course_lesson_opening') is True),
+                                           course_worksheet=(request.policy_version == 'proactive_course_practice_v2'
+                                               and request.context_manifest.get('scope') == request.policy_version))
             scorer_provenance = _scorer_request_provenance(endpoint, payload)
             physical_guard = getattr(pre_dispatch, 'authorize_physical', None)
             if physical_guard is not None:
@@ -535,7 +538,7 @@ class ModelGateway:
 
     @staticmethod
     def request_payload(endpoint, messages, request_type, *, dedicated_explanation=False, unified_deepseek=False,
-                        interactive_teaching=False):
+                        interactive_teaching=False, course_worksheet=False):
         provider = endpoint.provider.strip().lower()
         host = (urlparse(endpoint.base_url).hostname or "").lower()
         thinking = {}
@@ -543,8 +546,10 @@ class ModelGateway:
         mistake_reasoning = request_type in MISTAKE_REASONING_TYPES and not dedicated_explanation
         interactive = (unified_deepseek and dedicated_explanation and interactive_teaching is True
                        and request_type.startswith('tutor_hint_level_'))
+        short_paper = (unified_deepseek and dedicated_explanation and course_worksheet is True
+                       and request_type in {'mistake_learning_practice','mistake_learning_verify'})
         fast_check = request_type in {TUTOR_LESSON_INTENT, TUTOR_TURN_QUALITY, TUTOR_MATH_METHOD_CHECK, TUTOR_INDEPENDENT_REPLY}
-        if fast_check or interactive:
+        if fast_check or interactive or short_paper:
             # A live tutoring turn asks for one step, with a board and a note.
             # Do not let hidden deliberation consume the pupil's response window.
             reasoning = False
@@ -561,12 +566,16 @@ class ModelGateway:
                 thinking['reasoning_effort'] = 'high'
         elif provider in {'qwen', 'deepseek'}:
             thinking['enable_thinking'] = False
-        deterministic_request = fast_check or request_type in VOICE_INTENT_REQUEST_TYPES | {'agent_plan', 'voice_interaction'}
+        deterministic_request = (fast_check or short_paper and request_type == 'mistake_learning_verify'
+                                 or request_type in VOICE_INTENT_REQUEST_TYPES | {'agent_plan', 'voice_interaction'})
         payload = {'model': endpoint.model, 'messages': messages,
             'temperature': 0 if deterministic_request else 0.3,
             'max_tokens': ModelGateway._max_output_tokens(request_type), 'stream': False, **thinking}
         if mistake_reasoning:
             payload['max_tokens'] = 6144
+        elif short_paper:
+            # Each request covers at most three items, including all scoring and transfer evidence.
+            payload['max_tokens'] = 4096
         elif interactive:
             payload['max_tokens'] = 2048
         elif dedicated_explanation and not fast_check:

@@ -31,6 +31,7 @@ def journey(environment, monkeypatch, request=None, *, raw_media=False):
     mode, child = getattr(request, 'param', ('capture', 'child-primary-4'))
     capability = 'learning.capture_question' if mode == 'capture' else 'document.monitor_control'
     settings = replace(settings, model_api_key='synthetic-only', model_base_url='https://document-goal.invalid/v1',
+        tutor_explanation_api_key='synthetic-document-teacher', tutor_explanation_base_url='https://document-goal.invalid/v1',
         model_name='controlled-document-goal', agent_runtime_enabled=True, data_encryption_key=b'G' * 32)
     payload = Planner(capability, {} if mode == 'capture' else {'command': mode}, QUOTE, objective_type='learning').payload
     payload.update(after_execution='replan', continuation_scope=[

@@ -12,6 +12,7 @@ from typing import Callable
 from uuid import uuid4
 
 from .database import Database, SESSION_TRANSITION_TARGETS
+from .daily_learner_progress import report_progress
 from .family_clock import family_time, family_today
 from .curriculum_selection import current_curriculum_predicate
 from .goal_program import GoalProgramService
@@ -2845,6 +2846,7 @@ class StudyRepository:
             from .parent_supply_followup import report_supply_facts
             from .report_calendar import study_day
             report_day = study_day(connection, session_id)
+            learner_progress = report_progress(connection, session['child_id'], session_id)
             # get_session is a public projection and omits ended_at; use the
             # stored cutoff for as-of weekly and cycle evidence.
             report_end = connection.execute('SELECT ended_at FROM daily_session WHERE session_id=? AND child_id=?',
@@ -3138,6 +3140,7 @@ class StudyRepository:
             "behavior_source_fingerprint": behavior_fingerprint,
             'pet_audio_practice': oral_memory['items'],
             'document_revisit_practice': revisits['items'],
+            'learner_progress': learner_progress,
             'document_revisit_practice_fingerprint': revisits['fingerprint'],
             'pet_audio_practice_fingerprint': oral_memory['fingerprint'],
             "legacy_behavior_intervention_feedback": legacy_behavior_intervention_feedback,
@@ -3203,6 +3206,7 @@ class StudyRepository:
         if summary.get('behavior_source_fingerprint') != evidence['behavior_source_fingerprint']:
             evidence = self.report_evidence(session_id)
         if (summary.get('report_task_source_fingerprint') != evidence['report_task_source_fingerprint']
+                or summary.get('learner_progress', []) != evidence['learner_progress'].get('items', [])
                 or summary.get("reliable_learning_fingerprint") != evidence["reliable_learning"]["evidence_fingerprint"]
                 or summary.get('document_revisit_practice_fingerprint') != evidence['document_revisit_practice_fingerprint']
                 or summary.get('pet_audio_practice_fingerprint') != evidence['pet_audio_practice_fingerprint']
@@ -3248,6 +3252,7 @@ class StudyRepository:
             from .pet_audio_memory import report_memory
             from .document_revisit_memory import report_memory as revisit_memory
             if (session_report_feedback(connection, session_id)["evidence_fingerprint"] != evidence["reliable_learning"]["evidence_fingerprint"]
+                    or report_progress(connection, evidence['child']['child_id'], session_id) != evidence['learner_progress']
                     or revisit_memory(connection, evidence['child']['child_id'], session_id)['fingerprint'] != evidence['document_revisit_practice_fingerprint']
                     or report_memory(connection, evidence['child']['child_id'], session_id)['fingerprint'] != evidence['pet_audio_practice_fingerprint']
                     or daily_behavior_fingerprint(connection, evidence['child']['child_id'], session_id) != evidence['behavior_source_fingerprint']
@@ -3259,6 +3264,7 @@ class StudyRepository:
             evidence_manifest = {
                 "session_id": session_id,
                 "report_task_source_fingerprint": evidence['report_task_source_fingerprint'],
+                **({'learner_progress_version': evidence['learner_progress']['source_version']} if evidence['learner_progress'] else {}),
                 "recall_count": len(evidence["recalls"]),
                 "task_count": len(evidence["tasks"]),
                 "knowledge_evidence_count": len(evidence.get("knowledge_evidence") or []),
@@ -3485,6 +3491,7 @@ class StudyRepository:
             ).fetchone()
             from .learning_feedback import session_report_feedback
             reliable_report = session_report_feedback(connection, row["session_id"])
+            learner_progress = report_progress(connection, row['child_id'], row['session_id'])
             from .parent_supply_followup import report_supply_matches
             supply_current = report_supply_matches(connection, row['child_id'], row['session_id'], json.loads(row['summary_json']))
             from .learning_feedback import report_dependencies_match
@@ -3531,6 +3538,8 @@ class StudyRepository:
         for key in ("evidence_json", "summary_json", "parent_coaching_json"):
             result[key.removesuffix("_json")] = json.loads(result.pop(key))
         if (result["evidence"].get("reliable_learning_fingerprint") != reliable_report["evidence_fingerprint"]
+                or result['evidence'].get('learner_progress_version') != learner_progress.get('source_version')
+                or result['summary'].get('learner_progress', []) != learner_progress.get('items', [])
                 or result['evidence'].get('document_revisit_practice_fingerprint', EMPTY_FINGERPRINT) != revisits['fingerprint']
                 or result['evidence'].get('pet_audio_practice_fingerprint', EMPTY_FINGERPRINT) != oral_memory['fingerprint']
                 or result['evidence'].get('behavior_source_fingerprint') != behavior_fingerprint
@@ -3545,6 +3554,7 @@ class StudyRepository:
             summary, coaching = build_daily_report(current)
             fingerprint = current["reliable_learning"]["evidence_fingerprint"]
             manifest = {**result["evidence"], "reliable_learning_fingerprint": fingerprint,
+                        "learner_progress_version": current['learner_progress'].get('source_version'),
                         "reliable_learning_dependencies": current["reliable_learning_dependencies"],
                         "specialized_reference_fingerprint": current["specialized_reference_fingerprint"],
                         "mistake_mastery_fingerprint": current["mistake_mastery_fingerprint"],
@@ -3567,6 +3577,7 @@ class StudyRepository:
                     raise ReportNotReadyError('原报告的任务依据已变化，已保留原报告，请先核对。')
                 if (checked["evidence_fingerprint"] == fingerprint and report_dependencies_match(
                         connection, row["child_id"], current["reliable_learning_dependencies"])
+                        and report_progress(connection, row['child_id'], row['session_id']) == current['learner_progress']
                         and daily_behavior_fingerprint(connection, row['child_id'], row['session_id']) == current['behavior_source_fingerprint']
                         and report_memory(connection, row['child_id'], row['session_id'])['fingerprint'] == current['pet_audio_practice_fingerprint']
                         and revisit_memory(connection, row['child_id'], row['session_id'])['fingerprint'] == current['document_revisit_practice_fingerprint']
@@ -3590,6 +3601,8 @@ class StudyRepository:
                 connection.commit()
             # Approved delivery snapshots and parent edits are separate immutable records.
             return self.get_daily_report(report_id, _refresh_attempts=_refresh_attempts - 1)
+        if learner_progress:
+            result['learner_progress_detail'] = learner_progress['local_detail']
         result["evidence_detail"] = {
             "supply_obligations_as_of": result['summary'].get('supply_obligations_as_of', []),
             "recalls": [dict(item) for item in recalls],

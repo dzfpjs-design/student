@@ -15,6 +15,7 @@ import { findBoundVideoDevice, isNamedDocumentCamera, matchVideoHardwareInventor
 import type { BackupManifest, BehaviorBaseline, BehaviorPersonalization, BehaviorReplay, HabitExperimentList, BootstrapState, CaptureArtifactSummary, ChildModelCorrection, ChildModelCorrectionTarget, ChildProfile, ChildSafetyEvent, CurriculumCapability, CurriculumCorpus, CurriculumCoverage, CurriculumInternalizationJob, CurriculumInternalizationScope, CurriculumSearchResult, CurriculumStandardAlignmentSummary, CurriculumStandardSource, DailyReport, DeviceBinding, DeviceQualificationMode, DeviceQualificationRun, DeviceQualificationSummary, ExamBlueprintReadiness, FamilyRule, GoalProgramCycle, KnowledgeSource, LearningState, LongitudinalChildModel, MasteryHistoryItem, ModelCallAudit, ModelPricing, ModelRuntimePolicyStatus, ParentStatus, ParentToday, PeriodReport, PrivacyPreferences, SensorReleaseReview, SpecializedRoadmap, SpecializedSupplyCandidate, SpecializedSupplyGap, StrategyExperiment, SystemHealth, VariantCandidate, WeaknessCluster, WeeklyGoal } from './types'
 import { PetBaselineProgress } from './PetBaselineProgress'
 import { ParentReportDeliveryPanel } from './ParentReportDeliveryPanel'
+import { DailyLearningProgress, LongitudinalLearningProgress } from './DailyLearningProgress'
 import { ParentDailyVisualPreview } from './ParentDailyVisualPreview'
 import { beginParentVisualInvalidation, endParentVisualInvalidation, beginCaptureDeletion, confirmCaptureDeletion, parentVisualInvalidationActive } from './parentVisualInvalidation'
 import { ParentDiagnosticEmail } from './ParentDiagnosticEmail'
@@ -3426,6 +3427,7 @@ export function LearningOverview({ state }: { state: LearningState }): React.JSX
   return (
     <section className="learning-overview">
       <div><span>可解释学习状态</span><h2>知识与能力证据</h2></div>
+      {state.learning_progress && <LongitudinalLearningProgress items={state.learning_progress} />}
       {state.pet_baseline && <PetBaselineProgress baseline={state.pet_baseline} />}
       <div className="learning-tracks">
         {tracks.map(([track, label]) => {
@@ -3467,6 +3469,7 @@ export function ReportDetail({ report }: { report: DailyReport }): React.JSX.Ele
   return (
     <article className="report-detail">
       <div className="report-title"><span>{report.report_date} · {['local_rules_v1', 'local_rules_v2', 'local_rules_revalidated_v3'].includes(report.source) ? '本地证据规则' : report.source}</span><h2>{report.summary.headline}</h2><p>{report.summary.interpretation}</p></div>
+      <DailyLearningProgress items={report.summary.learner_progress} detail={report.learner_progress_detail} />
       <section>
         <h3>今天发生了什么</h3>
         <ul>{report.summary.facts.map((fact) => <li key={fact}>{fact}</li>)}</ul>

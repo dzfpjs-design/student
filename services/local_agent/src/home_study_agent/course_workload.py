@@ -11,6 +11,7 @@ def lesson_budget(minutes):
 
 
 def plan_worksheet(day, coverage):
+    from .course_learning_state import MOVES
     budget = lesson_budget(day['minutes_per_lesson'])
     # Each time slot is a constraint on the question the model is asked to design.
     # Writing a passage or a lab explanation needs longer than a short calculation.
@@ -19,10 +20,11 @@ def plan_worksheet(day, coverage):
     lines = dict(zip(LEVELS, (3, 6, 10) if extended else (2, 5, 9)))
     remaining = budget['practice_minutes']
     priority = list(LEVELS)
+    focus_levels = {item['node_id']: MOVES[item['action']][2] for item in day.get('teaching_focus', [])}
     if remaining < sum(costs.values()):
         weak = [level for goal, level in coverage if any(f.get('level') == level for f in goal.get('weak_at', []))]
         # In a short session, favour a known difficulty that still fits on paper.
-        priority = list(dict.fromkeys([*weak, *LEVELS]))
+        priority = list(dict.fromkeys([*weak, *focus_levels.values(), *LEVELS]))
     counts = Counter()
     for level in priority:
         if costs[level] <= remaining:
@@ -48,7 +50,7 @@ def plan_worksheet(day, coverage):
             def ranking(goal):
                 key = goal['node_id']
                 weak = any(f.get('level') == level for f in goal.get('weak_at', []))
-                return (tier_use[key, level], not weak, total_use[key], key not in assigned)
+                return (tier_use[key, level], not weak, total_use[key], key not in assigned, focus_levels.get(key) != level)
             goal = min(goals.values(), key=ranking)
             key = goal['node_id']
             slots.append({'goal': goal, 'level': level, 'estimated_minutes': costs[level], 'answer_lines': lines[level]})

@@ -563,7 +563,10 @@ describe('ReportDetail', () => {
   it('shows the evidence used to personalize executable parent coaching', () => {
     const report: DailyReport = {
       report_id: 'report-1', session_id: 'session-1', child_id: 'child-1', report_date: '2026-08-26', source: 'local_rules_v2',
-      summary: { headline: '完成1/1项计划', facts: ['数学任务已记录'], interpretation: '只汇总事实。', evidence_count: 2 },
+      summary: { headline: '完成1/1项计划', facts: ['数学任务已记录'], interpretation: '只汇总事实。', evidence_count: 2,
+        learner_progress: [{ subject: '数学', observation: '在帮助下完成一次。', next_step: '换道题自己列式。' }] },
+      learner_progress_detail: [{ subject: '数学', topic: '面积差', observation: '在帮助下完成一次。',
+        next_step: '换道题自己列式。', probe: '请指出两块面积的位置。' }],
       parent_coaching: {
         focus: 'correction',
         evidence_basis: ['应用题订正被孩子标记为仍需订正', '孩子自述困难：数量关系'],
@@ -586,6 +589,8 @@ describe('ReportDetail', () => {
     report.evidence_detail!.tasks.push({ ...report.evidence_detail!.tasks[0], title: '错题延迟复测',
       completion_evidence_type: 'review_evidence' })
     render(<ReportDetail report={report} />)
+    expect(screen.getByRole('region', { name: '本次作答与下次教学' })).toHaveTextContent('数学 · 面积差')
+    expect(screen.getByText(/从这一步开始/)).toHaveTextContent('请指出两块面积的位置')
     expect(screen.getByText(/复测已记录，不等于长期掌握/)).toBeInTheDocument()
 
     expect(screen.getByText('本次建议依据')).toBeInTheDocument()
@@ -679,6 +684,21 @@ const history = (summary: string): MasteryHistoryItem => ({
 
 describe('LearningOverview', () => {
   afterEach(() => { cleanup(); vi.restoreAllMocks() })
+
+  it('shows cross-day independence, pending transfer and the specific next probe for the selected child', () => {
+    const progress = [{ subject: '数学', topic: '用除法求每份的量', observation: '在帮助下作答 1 次；独立答对 1 次。',
+      next_step: '换个情境让孩子自己列式。', probe: '每分钟走多少米该用哪个量作除数？',
+      recorded_days: 2, distinct_tasks: 2, independent_tasks: 1, delayed_check_observed: true,
+      transfer_observed: false, last_at: '2026-12-02T08:00:00Z', next_review_at: '2026-12-05T08:00:00Z' }]
+    const { rerender } = render(<LearningOverview state={{ ...state('child-a'), learning_progress: progress }} />)
+    const panel = screen.getByRole('region', { name: '跨次学习与复测' })
+    expect(panel).toHaveTextContent('2 道不同任务，其中 1 道曾独立答对')
+    expect(panel).toHaveTextContent('隔后换题已独立答对 · 换情境迁移待核对')
+    expect(panel).toHaveTextContent(progress[0].probe)
+    rerender(<LearningOverview state={{ ...state('child-b'), learning_progress: [] }} />)
+    expect(panel).toHaveTextContent('还没有可以核对的学习过程或作答记录')
+    expect(screen.queryByText(progress[0].topic)).not.toBeInTheDocument()
+  })
 
   it('uses current receipts instead of stale high mastery and updates after withdrawal', () => {
     const learning = state('child-a')

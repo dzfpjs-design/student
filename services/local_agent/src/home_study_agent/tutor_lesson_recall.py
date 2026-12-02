@@ -16,6 +16,8 @@ def parse_intent(content, question):
     intent, focus = obj['intent'], obj['focus']
     if intent in ('resume', 'other') and focus == '':
         return intent, ''
+    if intent == 'resume_alone' and isinstance(focus, str) and 1 < len(focus) <= 80 and focus in question:
+        return intent, focus
     if intent == 'topic' and isinstance(focus, str) and 1 < len(focus) <= 80 and focus in question:
         return intent, focus
     return 'unavailable', ''
@@ -28,6 +30,8 @@ async def resolve(*, repository, gateway, session_id, child_id, subject, questio
             '判断孩子现在要学什么，不回答题目。JSON只含intent和focus。'
             '孩子要求上该科新一节课、接着上回没解决的地方继续，并且没指定具体任务，intent为resume，focus为空。'
             '还没说科目但明确要续上次也选resume，由本机问清科目。'
+            '明确要求自己独立试做上次内容时用resume_alone，focus逐字引用自己试做的请求。'
+            '孩子只是说以前独立做过或明确要你带着做，不属于这项。'
             '孩子点名当前想学的具体知识点或题目，intent为topic，focus逐字摘录当前目标，至多80字。'
             '只提到或否定以前学过的东西不算要求继续；转话题时只取新目标。'
             '拒绝复习、指定其他科目、意图不清或无具体学习目标时，intent为other，focus为空。'
@@ -36,11 +40,11 @@ async def resolve(*, repository, gateway, session_id, child_id, subject, questio
     )
     manifest = {'object_types': ['subject', 'sanitized_current_question'], 'history_included': False}
     call_id = repository.start_model_call(session_id, child_id, TUTOR_LESSON_INTENT, provider, model,
-        sum(len(message['content']) for message in messages), 'lesson_recall_v1', manifest, 'low',
+        sum(len(message['content']) for message in messages), 'lesson_recall_v2', manifest, 'low',
         provider, 'tutor_safety_v2', None)
     request = ModelRequest(request_id=call_id, child_id=child_id, session_id=session_id,
         request_type=TUTOR_LESSON_INTENT, risk_level='low', context_manifest=manifest,
-        provider_preference=provider, policy_version='tutor_safety_v2', prompt_version='lesson_recall_v1',
+        provider_preference=provider, policy_version='tutor_safety_v2', prompt_version='lesson_recall_v2',
         knowledge_version=None, output_type='tutoring', evidence_refs=(), messages=messages,
         pre_dispatch=pre_dispatch)
     try:

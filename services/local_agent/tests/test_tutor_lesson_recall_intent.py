@@ -9,6 +9,13 @@ from test_app import client_for
 from test_tutor_teaching_notes_http import ask, switch
 
 
+def test_learner_may_ask_to_try_the_prior_step_without_a_demonstration():
+    words = '数学，昨天的那一步我想独立再试试。'
+    assert parse_intent(json.dumps({'intent':'resume_alone','focus':'我想独立再试试'}), words) == (
+        'resume_alone','我想独立再试试')
+    assert parse_intent(json.dumps({'intent':'resume_alone','focus':'我想独立再试试'}), '请示范一次。')[0] == 'unavailable'
+
+
 class RecallGateway:
     configured = True
 

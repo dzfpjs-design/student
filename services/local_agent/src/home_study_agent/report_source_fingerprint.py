@@ -23,6 +23,10 @@ def report_source_fingerprint(c: sqlite3.Connection, session_id: str) -> str:
         raise ValueError('REPORT_SOURCE_SESSION_NOT_FOUND')
     child_id = session[0]
     payload = {'version': 'report_source_v1', 'session_id': session_id, 'child_id': child_id}
+    from .daily_learner_progress import report_progress
+    progress = report_progress(c, child_id, session_id)
+    if progress:
+        payload['learner_progress_version'] = progress['source_version']
     from .pet_audio_memory import report_memory
     oral = report_memory(c, child_id, session_id)['items']
     if oral:

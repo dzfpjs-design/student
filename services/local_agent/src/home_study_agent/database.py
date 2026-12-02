@@ -3701,6 +3701,7 @@ class Database:
             connection.native_database_path = str(self.path.resolve())
             connection.local_media_runtime = self.local_media_runtime
             connection.local_semantic_matcher = self.local_semantic_matcher
+            connection.learner_graph_version_reader = getattr(self, "learner_graph_version_reader", None)
             connection.row_factory = sqlite3.Row
             self._original_connections[id(connection)] = connection
             try:

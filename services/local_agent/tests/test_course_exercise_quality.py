@@ -17,6 +17,12 @@ def test_subject_specific_transfer_and_dependent_reasoning_require_evidence():
                steps=[dict(quote='address your friend directly',decision='把第三人称复数改为直接称呼对方。',uses=0)],
                transfer=dict(kind='context_choice',cue='one friend',baseline='询问其他人的感受',new_decision='改用第二人称询问谈话对象'))
     assert read_review(json.dumps({'checks':[row]}),[english],[q],[])[0]['transfer']['cue']=='one friend'
+    focus = {**english, '本课安排':'换语境，独立选择向谁发问。'}
+    for finding in ({}, {'focus_fit':False, 'focus_quote':'one friend'}, {'focus_fit':True, 'focus_quote':'your mother'}):
+        with pytest.raises(ExerciseQualityError, match='本课安排'):
+            read_review(json.dumps({'checks':[row | finding]}), [focus], [q], [])
+    aligned = read_review(json.dumps({'checks':[row | {'focus_fit':True, 'focus_quote':'one friend'}]}), [focus], [q], [])
+    assert aligned[0]['teaching_focus']['quote'] == 'one friend'
     for bad in [dict(depth='direct'),dict(workload_fit=False),dict(grade_fit=False),dict(distinct=False),dict(pupil_decides=False),
                 dict(transfer={**row['transfer'],'kind':'replace_name'}),dict(transfer={**row['transfer'],'cue':'classroom'}),
                 dict(transfer={**row['transfer'],'baseline':row['transfer']['new_decision']})]:
@@ -94,3 +100,21 @@ def test_repeatedly_overbudget_questions_never_become_available(classroom):
         asyncio.run(svc.generate(**scope,client_action_id='impossible-for-time-and-paper'))
     assert not svc.list_items(**scope)['items']
     assert len([call for call in teacher.calls if call[0]=='mistake_learning_verify'])==2
+
+
+def test_adaptive_paper_rejects_a_bare_answer_to_a_process_task_and_a_solved_story_to_copy():
+    goal = {'stage':'q1', '知识点':'除数是两位数的除法', '层次':'基础题', '本课安排':'独立列出第一步'}
+    base = dict(stage='q1', difficulty=2, explanation='把橡皮按每二十四块分为一盒。',
+                prompt='有72块橡皮，每24块装一盒。请写出得数和关键一步算式。',
+                answer_type='text', expected_answer={'exact_answers':['3','72÷24=3'],'answer_format':'text'})
+    with pytest.raises(ExerciseQualityError, match='裸数值'):
+        prepare_candidates(json.dumps({'candidates':[base]}), [goal], [], [])
+    rubric = {'keywords':['把总数72除以每盒数24','得到3盒']}
+    assert prepare_candidates(json.dumps({'candidates':[dict(base, expected_answer=rubric)]}), [goal], [], [])
+    supplied = dict(base, prompt='用96÷32=3编一道也用这个算式解决的数学题，并写出题目和答案。', expected_answer=rubric)
+    with pytest.raises(ExerciseQualityError, match='编题'):
+        prepare_candidates(json.dumps({'candidates':[supplied]}), [dict(goal, 独立应用=True)], [], [])
+    # A misplaced but unambiguous response-format object still has to pass all ordinary checks.
+    sample = dict(base, answer_type=rubric)
+    del sample['expected_answer']
+    assert prepare_candidates(json.dumps({'candidates':[sample]}), [goal], [], [])[0]['expected_answer']['keywords'] == rubric['keywords']

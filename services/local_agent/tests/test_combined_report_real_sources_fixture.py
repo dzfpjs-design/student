@@ -24,7 +24,7 @@ CANARY='PRIVATE_SYNTHETIC_TRANSCRIPT_SHOULD_NOT_BE_IN_ZIP'
 
 
 @pytest.fixture
-def synthetic_combined_family(tmp_path):
+def synthetic_combined_family(tmp_path, request):
     db=Database(tmp_path/'family.db'); db.initialize()
     repo=StudyRepository(db); repo.seed_family(); LearningStateService(db).seed_catalog()
     child='child-junior-3'
@@ -46,6 +46,8 @@ def synthetic_combined_family(tmp_path):
             (child,session,OCR_TEXT,utc_now())); c.commit()
     revision=monitor.record_revision(session,'fixture-art','fixture-page','fixture-revision')
     repo.start_plan_item(item['plan_item_id'],'fixture-task-start')
+    if hasattr(request, 'param'):
+        request.param(db, child, session)
     repo.complete_plan_item(item['plan_item_id'],20,'fixture-task-complete')
     repo.transition(session,'study','reflection','计划已执行','fixture-reflection-stage')
     repo.complete_with_reflection(session,'记录了判别式练习的步骤。','','还可以','明天复核第一步。',False,'fixture-reflection')

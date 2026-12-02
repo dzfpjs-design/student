@@ -996,6 +996,8 @@ def build_planner_messages(context: dict[str, Any], transcript: str, registry: C
         "例如确认修改唤醒词后要求操作摄像头，设备操作是新execution目标，不属于命名确认；旧目标是否完成不可凭模型猜测。"
         "只询问无关现状可以mode=none或另建查询目标，不要把查询记成旧命名目标的进展。"
         "孩子纠正你时优先修正。学习目标必须把独立回答或迁移检查写进成功标准。"
+        "孩子明确想先自己想、稍后再提醒时，用session.snooze暂缓主动打断，保留孩子随时求助的入口；"
+        "孩子说自己已经列了式或现在有问题时，应继续当前题。"
         "先按本轮请求选择能力，再从该能力声明的objective_types选择目标类型，不能为了沿用旧目标而改选能力。"
         "请求给一道题、自测或考考我用diagnostic.start及learning目标；要求启动已有日计划待办才用task.start及execution目标。"
         "孩子只提出开始某科课程或承接上次那科的待查问题时，用learning.explain，subject为明确科目，"
@@ -2449,10 +2451,20 @@ class AgentRuntimeStore:
     def _proactive_source_current(cls, connection, row, now) -> bool:
         if row['status'] != 'delivered' or _aware_datetime(row['expires_at']) <= now:
             return False
-        session = connection.execute('SELECT child_id,status FROM daily_session WHERE session_id=?',
+        session = connection.execute('SELECT child_id,status,state,snooze_until FROM daily_session WHERE session_id=?',
                                      (row['session_id'],)).fetchone()
         if not session or session['child_id'] != row['child_id'] or session['status'] != 'active':
             return False
+        from . import study_pacing
+        if session['snooze_until'] and _aware_datetime(session['snooze_until']) > now:
+            return False
+        if session['state'] == 'study' and study_pacing.independent_work_started(
+                connection, row['child_id'], row['session_id'], now):
+            return False
+        if row['source_type'] == 'task_overtime':
+            item = study_pacing.active_item(connection, row['child_id'], row['session_id'])
+            return bool(session['state'] == 'study' and item and item['plan_item_id'] == row['source_id'] and
+                        study_pacing.time_for_check_in(connection, row['child_id'], row['session_id'], item, now))
         if row['source_type'] == 'document_revisit':
             from .document_revisit import offer_current
             return offer_current(connection, row['child_id'], row['source_id'], now.isoformat())
@@ -2537,6 +2549,11 @@ class AgentRuntimeStore:
             if waiting_child:
                 connection.rollback()
                 return {"status": "waiting_child", "prompt": None}
+            from . import study_pacing
+            if session['state'] == 'study' and study_pacing.independent_work_started(
+                    connection, session['child_id'], session_id, now):
+                connection.rollback()
+                return {"status": "independent_work", "prompt": None}
             pending_delivery = connection.execute(
                 """
                 SELECT * FROM agent_proactive_prompt
@@ -2718,24 +2735,12 @@ class AgentRuntimeStore:
                         candidate = ('document_revisit', original,
                             '之前约好再试的那道原题到时间了。你想现在自己试试，还是另约时间？', 15)
             if not candidate and session["state"] == "study":
-                active = connection.execute(
-                    """
-                    SELECT pi.plan_item_id, pi.title, pi.expected_minutes, pi.active_seconds,
-                           pi.active_segment_started_at
-                    FROM plan_item pi JOIN daily_plan dp ON dp.plan_id = pi.plan_id
-                    WHERE dp.session_id = ? AND pi.status = 'active' LIMIT 1
-                    """,
-                    (session_id,),
-                ).fetchone()
-                if active and active["active_segment_started_at"]:
-                    elapsed = int(active["active_seconds"] or 0) + max(
-                        0, int((now - _aware_datetime(active["active_segment_started_at"])).total_seconds())
+                active = study_pacing.active_item(connection, session['child_id'], session_id)
+                if study_pacing.time_for_check_in(connection, session['child_id'], session_id, active, now):
+                    candidate = (
+                        "task_overtime", active["plan_item_id"],
+                        f"“{active['title']}”还在进行。你想自己再做一会儿、听一个提示，还是先休息？", 10,
                     )
-                    if elapsed >= int(active["expected_minutes"]) * 60 + 180:
-                        candidate = (
-                            "task_overtime", active["plan_item_id"],
-                            f"“{active['title']}”比预计时间多了几分钟。你想继续、需要提示，还是先暂停？", 10,
-                        )
                 if not active:
                     from .oral_daily_reminder import task_current
                     pending_rows = connection.execute(

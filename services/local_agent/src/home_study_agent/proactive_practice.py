@@ -16,7 +16,8 @@ from .mistake_original_review import (REVIEW_PROMPT, VERIFY_PROMPT, RUBRIC_PROMP
 from .model_gateway import ModelRequest, ModelNotConfiguredError, ModelResponseError
 from .ordinary_learning_text_projection import _known_family_names, _plain, _privacy, TextProjectionBlocked
 from .privacy_operation_receipt import generation
-from .proactive_plan import PlanError, day_context, record_day_result
+from .proactive_plan import PlanError, day_context, record_day_result, _now
+from .course_learning_state import MOVES
 
 SCOPE = 'proactive_course_practice_v2'
 SCHEMA = """
@@ -93,7 +94,7 @@ def _usage(result):
     return {key:getattr(result,key,None) for key in ('provider','model','prompt_tokens','completion_tokens','latency_ms')}
 
 
-def _receipt(c, scope, day):
+def _receipt(c, scope, day, *, preparing=False):
     try:
         consent = _privacy(c)
         names = _known_family_names(c)
@@ -101,7 +102,8 @@ def _receipt(c, scope, day):
             _plain(g['title'], names)
     except TextProjectionBlocked:
         raise ProactivePracticeError('PRACTICE_CLOUD_TEXT_UNAVAILABLE', 403) from None
-    return (_material(day), consent, names, generation(c), day['minutes_per_lesson'])
+    return (_material(day), consent, names, generation(c), day['minutes_per_lesson'],
+            _hash(day['teaching_focus']) if preparing else None)
 
 
 def _owner(c, child_id, session_id):
@@ -194,11 +196,11 @@ class ProactivePractice:
     def _guard(self, scope, receipt, claim=None):
         def validate(c):
             _owner(c, scope['child_id'], scope['session_id'])
-            day = _day(c, scope)
+            day = day_context(c, **scope, include_learning_state=bool(claim))
             batch = _batch(c, scope)
             if (not batch or batch['scope_hash'] != _material(day)
                     or claim and (batch['claim'] != claim or batch['state'] != 'working')
-                    or receipt and _receipt(c, scope, day) != receipt):
+                    or receipt and _receipt(c, scope, day, preparing=bool(claim)) != receipt):
                 raise ProactivePracticeError('PRACTICE_SOURCE_CHANGED')
         return validate
 
@@ -270,8 +272,8 @@ class ProactivePractice:
             if batch and batch['state'] in ('ready','done'):
                 c.rollback()
                 return self.list_items(**scope)
-            day = _day(c, scope)
-            receipt = _receipt(c,scope,day)
+            day = day_context(c, **scope, freeze_learning_state=True)
+            receipt = _receipt(c,scope,day,preparing=True)
             budget, slots = plan_worksheet(day, _sequence(day))
             if batch and batch['state']=='working' and batch['lease_until'] > time.time():
                 raise ProactivePracticeError('PRACTICE_GENERATION_IN_PROGRESS')
@@ -283,6 +285,15 @@ class ProactivePractice:
         validate = self._guard(scope, receipt, claim)
         check = self._before(validate)
         sequence = [(slot['goal'], slot['level']) for slot in slots]
+        # Adapt a real allocated question. Keep the approved time, difficulty
+        # distribution and all other worksheet slots unchanged.
+        focus_at = {}
+        for item in day['teaching_focus']:
+            _, instruction, preferred = MOVES[item['action']]
+            positions = [idx for idx,(goal,_) in enumerate(sequence) if goal['node_id']==item['node_id']]
+            if positions:
+                idx = next((p for p in positions if sequence[p][1]==preferred), positions[0])
+                focus_at[idx] = (instruction, item['action'])
         accepted = []
         try:
             # Only previously generated question text for this child's course may be reused as examples.
@@ -303,6 +314,12 @@ class ProactivePractice:
                             'targets':[{'stage':stage,'知识点':g['title'],'层次':level, 'task_index':start+i+1,
                                          '预计分钟':slots[start+i]['estimated_minutes'], '书写行数':slots[start+i]['answer_lines'], '复测': [w['kind'] for w in g.get('weak_at',[]) if w.get('level')==level and w.get('kind') in ('incorrect','partial','needed_help')]}
                                        for i,(stage,(g,level)) in enumerate(zip(stages,part))]}
+                for i, target in enumerate(material['targets'], start):
+                    if i in focus_at:
+                        target['本课安排'], action = focus_at[i]
+                        target['计分要求'] = '若要求写算式、过程或依据，用expected_answer.keywords填写至少两个本题具体要点。只交最终数字不能算展示了过程。'
+                        if day['subject'] == '数学' and action in ('vary', 'delayed_review'):
+                            target['独立应用'] = True
                 earlier = previous_questions + [v['prompt'] for v,_ in accepted]
                 material['previous_questions'] = earlier[-12:]
                 correction = None
@@ -510,7 +527,7 @@ class ProactivePractice:
             c.execute('UPDATE proactive_practice_item SET pending_answer=?,pending_artifact_ref=?,pending_assisted=?,pending_session=? WHERE item_id=?',
                       (answer,artifact_id,int(assisted),session_id,item_id))
             c.commit()
-            receipt = _receipt(c,scope,_day(c,scope)) if local is None else None
+            receipt = _receipt(c,scope,day_context(c, **scope, include_learning_state=False)) if local is None else None
             material_hash = _hash([row['question'],row['reference_json'],row['validation_json']])
         def fresh(c):
             self._guard(scope,receipt)(c)
@@ -538,6 +555,10 @@ class ProactivePractice:
                 second = read_assessment(context,await ask('verify',VERIFY_PROMPT,context))
                 result = reconcile_assessments(first,second,receipt[2])
                 judgement, feedback, checks = result.judgement,result.feedback+' '+result.hint,result.checks
+                if judgement == 'incorrect' and any(check['status'] in ('supported','partial') for check in checks):
+                    # Both independent readings recognized a real part of this
+                    # answer. Preserve that distinction when planning the next lesson.
+                    judgement = 'partial'
             except UncertainReview:
                 # No conclusion and no schedule change. Leave the saved questions and OCR available.
                 return dict(item_id=item_id,judgement='needs_review',feedback='这次还不能可靠判读，请核对作答或补充解题步骤。',day_completed=False)
@@ -552,7 +573,8 @@ class ProactivePractice:
                 return previous
             fresh(c)
             validation = json.loads(row['validation_json'])
-            validation['answer_check'] = {'method':'two_assessments' if local is None else 'local_exact','checks':checks,'calls':model_calls}
+            validation['answer_check'] = {'method':'two_assessments' if local is None else 'local_exact','checks':checks,
+                                          'calls':model_calls,'submitted_at':_now()}
             c.execute("""UPDATE proactive_practice_item SET answer=?,judgement=?,feedback=?,independent=?,
                       submit_session=?,submit_key=?,submit_hash=?,artifact_ref=?,validation_json=?,
                       pending_answer=NULL,pending_artifact_ref=NULL,pending_assisted=NULL,pending_session=NULL WHERE item_id=?""",

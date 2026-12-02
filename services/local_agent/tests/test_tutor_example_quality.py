@@ -90,12 +90,21 @@ def test_targeted_independent_check_requires_a_visible_action_and_vetoes_already
     board = {'title': '独立试一试', 'segments': [{'narration': '再来看一题。', 'blocks': [
         {'kind': 'question', 'text': '每本三元，十二元能买几本？只列式。'}]}]}
     row = {'turn_fit': {'status': 'aligned'}, 'applicability': 'not_needed', 'reason': 'independent_attempt'}
-    def check(**change):
+    def check(*, wrapped=None, **change):
         info = {'outputs': ['第一行算式'], 'given': '', 'matches_skill': True, 'self_contained': True,
                 'grade_appropriate': True, 'ref': 'B1.1'}
-        return assess(json.dumps(dict(row, task_check={**info, **change})), board,
+        task = {**info, **change}
+        evidence = task if wrapped == "flat" else dict(row, task_check=task if wrapped is None else [task] * wrapped)
+        return assess(json.dumps(evidence), board,
                       require_turn_check=True, require_worked_example=False, require_independent_check=True)
     assert check()['status'] == 'not_needed'
+    assert check(ref=['B1.1', 'N1'])['status'] == 'not_needed'
+    assert check(ref=['B1.1','B9.2'])['status'] == 'unavailable'
+    assert check(wrapped='flat')['status'] == 'not_needed'
+    assert check(wrapped='flat', given='N1')['status'] == 'needs_refocus'
+    assert check(wrapped=1)['status'] == 'not_needed'
+    assert check(wrapped=1, matches_skill=False)['status'] == 'needs_refocus'
+    assert check(wrapped=2)['status'] == 'unavailable'
     for failed in ({'given': 'N1'}, {'outputs': []}, {'matches_skill': False}, {'outputs': ['边名', '列式']},
                    {'grade_appropriate': False}):
         assert check(**failed)['reason'] == 'independent_task'

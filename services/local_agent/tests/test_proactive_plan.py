@@ -243,3 +243,12 @@ def test_form_edit_preserves_single_day_moves_and_history_minutes(family):
     assert not service.agenda(child_id=CHILD, date=combined)['scheduled']
     old_day = service.agenda(child_id=CHILD, date=start.isoformat())
     assert old_day['total_minutes'] == 25 and old_day['scheduled'][0]['status'] == 'completed'
+
+
+def test_observed_page_alone_does_not_change_course_or_paper_difficulty(monkeypatch):
+    from home_study_agent import course_learning_state, learner_state
+    skill = {'subject':'数学', 'state':'observed_only', 'evidence_refs':['observed'], 'node_id':'n1',
+             'topic':'单位量', 'next_action':'probe', 'last_at':'2026-11-28T00:00:00Z', 'summary':'仅看见作业页。'}
+    monkeypatch.setattr(learner_state, 'project_learner_state', lambda *args, **kwargs: {'skills':[skill]})
+    assert course_learning_state.choices(None, child_id=CHILD, subject='数学',
+        goals=[{'node_id':'n1','title':'单位量','cloud_eligible':True}]) == []

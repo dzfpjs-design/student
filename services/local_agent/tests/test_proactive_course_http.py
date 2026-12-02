@@ -123,3 +123,67 @@ def test_parent_course_to_current_lesson_and_actual_progress_survives_restart(tm
         assert '变式题未做对' in second['question'] and 'How many' not in second['question']
         last_request=next(msg for kind,msg in reversed(gateway.calls) if kind.startswith('tutor_hint_level'))
         assert '变式题未做对' in str(last_request) and 'How many apples' not in str(last_request)
+
+
+def test_same_paper_answer_yesterday_changes_actual_course_and_printable_work_today(tmp_path, monkeypatch):
+    """Two isolated installations. The sole difference in the first paper answer is assistance."""
+    from datetime import datetime, timezone
+    import home_study_agent.proactive_plan as plan_module
+    import home_study_agent.proactive_practice as paper_module
+
+    now = datetime.now(timezone.utc).astimezone()
+    yesterday = now - timedelta(days=1)
+    child = 'child-primary-4'
+    outcomes = {}
+    for assisted in (True, False):
+        store = tmp_path / ('guided' if assisted else 'independent')
+        store.mkdir()
+        gateway = CourseGateway()
+        with monkeypatch.context() as clock, client_for(store,model_gateway=gateway) as client:
+            clock.setattr(plan_module, '_today', lambda:yesterday.date())
+            clock.setattr(plan_module, '_now', lambda:yesterday.isoformat())
+            clock.setattr(paper_module, '_now', lambda:yesterday.isoformat())
+            token = ok(client.post('/v1/parent/setup',json={'pin':'2468'}))['parent_token']
+            headers = {'X-HSC-Parent':token}
+            ok(client.put('/v1/parent/privacy',headers=headers,json={'cloud_model_text_allowed':True}))
+            db = client.app.state.repository.database
+            seed_books(db)
+            with db.connect() as c:
+                c.execute("DELETE FROM curriculum_topic WHERE topic_id='sample-1'")
+                c.commit()
+            plan = ok(client.post('/v1/parent/children/'+child+'/review-course',headers=headers,json=dict(
+                subject='数学',semester='上册',days=2,edition='测试版',minutes_per_lesson=5,
+                client_action_id='scope-course-start')))['plan']
+            first_id = plan['plan_id']
+            sid = ok(client.post('/v1/sessions',json={'child_id':child,'client_action_id':'begin-child-school'}))['session_id']
+            api = f'/v1/sessions/{sid}/review-course'
+            day1 = f'{api}/{first_id}/days/1'
+            initial = ok(client.post(day1+'/practice',json={'client_action_id':'make-first-sheet'}))
+            assert [q['level'] for q in initial['items']] == ['基础题']
+            item = initial['items'][0]
+            result = ok(client.post(day1+'/practice/'+item['item_id']+'/answer',json={
+                'answer':'3', 'assisted':assisted, 'client_action_id':'submit-first-sheet'}))
+            assert result['day_completed'] and result['judgement']=='correct'
+        with client_for(store,model_gateway=gateway) as client:
+            day2 = f'{api}/{first_id}/days/2'
+            overview = ok(client.get(api))['plan']
+            assert overview['completed_days']==1
+            day = overview['days'][1]
+            assert len(day['teaching_focus']) == 1
+            saved = ok(client.post(day2+'/start',json={'client_action_id':'play-second-lesson'}))
+            assert day['teaching_focus'][0]['instruction'] in saved['question']
+            sheet = ok(client.post(day2+'/practice',json={'client_action_id':'prepare-second-sheet'}))
+            assert sheet['time_budget']['planned_minutes'] <= 3
+            assert len(sheet['items']) == 1
+            issued = sheet['items'][0]
+            assert not issued['judgement'] and issued['worksheet_ref'].startswith('XZ-')
+            outcomes[assisted] = (day['teaching_focus'][0]['instruction'], issued['level'], issued['question'])
+        with client_for(store,model_gateway=gateway) as client:
+            count = len(gateway.calls)
+            restored = ok(client.get(day2+'/practice'))
+            assert restored['items'] == sheet['items']
+            assert ok(client.post(day2+'/start',json={'client_action_id':'restore-second-lesson'}))['turn_id'] == saved['turn_id']
+            assert len(gateway.calls) == count
+    assert outcomes[True][1]=='基础题'
+    assert outcomes[False][1]=='变式题'
+    assert outcomes[True][0]!=outcomes[False][0] and outcomes[True][2]!=outcomes[False][2]

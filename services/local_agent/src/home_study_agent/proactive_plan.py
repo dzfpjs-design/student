@@ -66,9 +66,21 @@ def ensure_schema(c):
     c.execute("""CREATE TABLE IF NOT EXISTS proactive_plan_day(
       plan_id TEXT NOT NULL REFERENCES proactive_plan(plan_id) ON DELETE CASCADE,day_number INTEGER NOT NULL,
       original_date TEXT NOT NULL,scheduled_date TEXT NOT NULL,goals_json TEXT NOT NULL,
-      review_json TEXT NOT NULL,results_json TEXT,completed_at TEXT,completed_minutes_planned INTEGER,PRIMARY KEY(plan_id,day_number))""")
+      review_json TEXT NOT NULL,results_json TEXT,completed_at TEXT,completed_minutes_planned INTEGER,
+      learner_state_cutoff TEXT,PRIMARY KEY(plan_id,day_number))""")
     if 'completed_minutes_planned' not in {row[1] for row in c.execute('PRAGMA table_info(proactive_plan_day)')}:
         c.execute('ALTER TABLE proactive_plan_day ADD COLUMN completed_minutes_planned INTEGER')
+    if 'learner_state_cutoff' not in {row[1] for row in c.execute('PRAGMA table_info(proactive_plan_day)')}:
+        c.execute('ALTER TABLE proactive_plan_day ADD COLUMN learner_state_cutoff TEXT')
+        # A sheet or lesson delivered by an older release already has a fixed teaching contract.
+        if _table(c, 'proactive_practice_batch'):
+            c.execute("""UPDATE proactive_plan_day AS d SET learner_state_cutoff='legacy' WHERE EXISTS
+                (SELECT 1 FROM proactive_practice_batch b WHERE b.plan_id=d.plan_id AND b.day_number=d.day_number)""")
+        if _table(c, 'tutor_turn'):
+            c.execute("""UPDATE proactive_plan_day SET learner_state_cutoff='legacy' WHERE (plan_id,day_number) IN
+                (SELECT json_extract(t.output_envelope_json,'$.review_course_lesson.plan_id'),
+                        json_extract(t.output_envelope_json,'$.review_course_lesson.day_number') FROM tutor_turn t
+                 WHERE json_valid(t.output_envelope_json) AND json_type(t.output_envelope_json,'$.review_course_lesson')='object')""")
     c.execute("""CREATE TABLE IF NOT EXISTS proactive_plan_action(
       child_id TEXT NOT NULL,action_id TEXT NOT NULL,plan_id TEXT NOT NULL REFERENCES proactive_plan(plan_id) ON DELETE CASCADE,
       request_hash TEXT NOT NULL,PRIMARY KEY(child_id,action_id))""")
@@ -300,11 +312,12 @@ def _current_lesson_minutes(c, row):
 
 
 def _view(c,row):
+    from .course_learning_state import choices, family_view
     plan={key:row[key] for key in ('plan_id','child_id','title','grade','subject','semester','edition','start_date',
                             'end_date','minutes_per_lesson','total_days','current_day','status','version')}
     current_minutes = _current_lesson_minutes(c, row)
     days=[]
-    for day in c.execute('SELECT * FROM proactive_plan_day WHERE plan_id=? ORDER BY day_number',(row['plan_id'],)):
+    for day in c.execute('SELECT * FROM proactive_plan_day WHERE plan_id=? ORDER BY day_number',(row['plan_id'],)).fetchall():
         state='completed' if day['completed_at'] else ('current' if day['day_number']==row['current_day'] else 'upcoming')
         results=json.loads(day['results_json'] or '[]')
         outcomes={'correct_independent':0,'correct_assisted':0,'incorrect':0,'partial':0}
@@ -317,6 +330,11 @@ def _view(c,row):
                      'day_number':day['day_number'],'status':state,'original_date':day['original_date'],
                     'scheduled_date':day['scheduled_date'],'completed_at':day['completed_at'],'goals':json.loads(day['goals_json']),
                     'review_goals':json.loads(day['review_json'])})
+        if state == 'current' and row['status'] == 'active':
+            focus = choices(c, child_id=row['child_id'], subject=row['subject'],
+                            goals=days[-1]['goals'] + days[-1]['review_goals'], as_of=day['learner_state_cutoff'])
+            if focus:
+                days[-1]['teaching_focus'] = family_view(focus)
     return {**plan,'days':days,'weekdays':json.loads(row['weekdays_json']),'coverage':json.loads(row['coverage_json']),
             'completed_days':sum(bool(day['completed_at']) for day in days),'weak_goals':json.loads(row['weak_json'])}
 
@@ -385,7 +403,8 @@ class ProactivePlan:
                 # Extra classes are spaced retrieval of the current topic when the number of
                 # available book goals is smaller than the number of requested teaching days.
                 selected_goals=goals[start_goal:max(start_goal+1,stop_goal)]
-                c.execute("INSERT INTO proactive_plan_day VALUES(?,?,?,?,?,?,NULL,NULL,NULL)",
+                c.execute("""INSERT INTO proactive_plan_day
+                          (plan_id,day_number,original_date,scheduled_date,goals_json,review_json) VALUES(?,?,?,?,?,?)""",
                           (key,i+1,when,when,_json(selected_goals),'[]'))
             c.execute('INSERT INTO proactive_plan_action VALUES(?,?,?,?)',(child_id,client_action_id,key,_hash(request)))
             c.commit()
@@ -398,16 +417,21 @@ class ProactivePlan:
     def list(self,*,child_id):
         with self.database.connect() as c:
             _profile(c,child_id)
-            return [_view(c,row) for row in c.execute('SELECT * FROM proactive_plan WHERE child_id=? ORDER BY rowid DESC',(child_id,))]
+            rows = c.execute('SELECT * FROM proactive_plan WHERE child_id=? ORDER BY rowid DESC',(child_id,)).fetchall()
+            return [_view(c,row) for row in rows]
 
     def current(self,*,child_id,subject=None):
         plans=[p for p in self.list(child_id=child_id) if subject is None or p['subject']==subject]
         return next((p for p in plans if p['status']=='active'),plans[0] if plans else None)
 
     def agenda(self,*,child_id,date=None):
+        return self.agenda_for_plans(self.list(child_id=child_id), date)
+
+    @staticmethod
+    def agenda_for_plans(plans, date=None):
         when=_date(date).isoformat() if date else _today().isoformat()
         scheduled=[]
-        for p in self.list(child_id=child_id):
+        for p in plans:
             for d in p['days']:
                 if p['status']=='paused' and not d['completed_at']:
                     continue
@@ -474,7 +498,7 @@ class ProactivePlan:
             return _view(c,_owned(c,child_id,plan_id))
 
 
-def day_context(c,*,child_id,session_id,plan_id,day_number):
+def day_context(c,*,child_id,session_id,plan_id,day_number,freeze_learning_state=False,include_learning_state=True):
     row=_owned(c,child_id,plan_id)
     _need(c.execute("SELECT 1 FROM daily_session WHERE child_id=? AND session_id=? AND status='active'",(child_id,session_id)).fetchone(),
           'PLAN_SESSION_REQUIRED','请先进入这名学生当前的学习会话。')
@@ -496,9 +520,17 @@ def day_context(c,*,child_id,session_id,plan_id,day_number):
     goals,reviews=json.loads(day['goals_json']),json.loads(day['review_json'])
     _need(all(g['cloud_eligible'] for g in goals+reviews),'PLAN_LOCAL_ONLY_TOPIC',
           '本节含仅供本地查阅的教材单元，缺少能用于云端讲题的知识点映射。')
+    cutoff = day['learner_state_cutoff']
+    if freeze_learning_state and cutoff is None:
+        _need(c.in_transaction, 'PLAN_TRANSACTION_REQUIRED', '请重试打开本课。')
+        cutoff = _now()
+        c.execute('UPDATE proactive_plan_day SET learner_state_cutoff=? WHERE plan_id=? AND day_number=?',
+                  (cutoff, plan_id, day_number))
+    from .course_learning_state import choices
+    focus = choices(c, child_id=child_id, subject=row['subject'], goals=goals+reviews, as_of=cutoff) if include_learning_state else []
     return {'grade':grade,'subject':row['subject'],'semester':row['semester'],'edition':row['edition'],'plan_id':plan_id,
             'minutes_per_lesson':_current_lesson_minutes(c, row),
-            'day_number':day_number,'status':'current','goals':goals,'review_goals':reviews}
+            'day_number':day_number,'status':'current','goals':goals,'review_goals':reviews, 'teaching_focus':focus}
 
 
 def _apply_results(weak, by_id, results):
@@ -530,7 +562,8 @@ def _apply_results(weak, by_id, results):
 def record_day_result(c,*,child_id,session_id,plan_id,day_number,results):
     """Only the practice service may call this, after checking stored host-verified receipts, in the same transaction."""
     _need(c.in_transaction,'PLAN_TRANSACTION_REQUIRED','本次练习未能保存，请重试。')
-    context=day_context(c,child_id=child_id,session_id=session_id,plan_id=plan_id,day_number=day_number)
+    context=day_context(c,child_id=child_id,session_id=session_id,plan_id=plan_id,day_number=day_number,
+                        include_learning_state=False)
     by_id={goal['node_id']:goal for goal in context['goals']+context['review_goals']}
     _need(isinstance(results,list) and bool(results) and all(isinstance(r,dict) and r.get('node_id') in by_id
           and r.get('judgement') in ('correct','incorrect','partial') and type(r.get('independent')) is bool for r in results)
