@@ -82,7 +82,11 @@ def test_lesson_carries_actual_pending_step_across_restart_and_subject_start(tmp
         ask(client, current, subject, f"开始上{subject}课", "teaching-notes-return")
         messages = gateway.requests[-1].messages
         recalled = json.loads(messages[-1]["content"])["相关教学记录（待核实的历史资料）"]
-        assert recalled == [note]
+        if subject == "化学":
+            assert recalled[0]["topic"] == topic and recalled[0]["observed"] == observed
+            assert topic in recalled[0]["next_check"] and "第一步" in recalled[0]["next_check"]
+        else:
+            assert recalled == [note]
         assert sid not in messages[-1]["content"]
 
 
@@ -172,3 +176,50 @@ def test_tutor_observation_preserves_the_childs_negation():
     content = json.dumps({"teaching_note": note}, ensure_ascii=False)
     assert teaching_note_from_presentation(content, "我还不会计算。", [])["observed"] == "本轮尚无可核对的独立作答。"
     assert teaching_note_from_presentation(content, "会计算，但不懂推导。", [])["observed"] == "会计算"
+
+
+def test_numbered_observation_persists_the_childs_qualification_and_rejects_recycled_evidence(tmp_path):
+    words = "题给了五分钟。我找到了时间，但列式是看着别人写的。为什么要用它除？"
+    statement = "我找到了时间，但列式是看着别人写的。"
+    note = dict(topic="每分钟的路程", observed="@2", uncertainty="能否独立判断每分钟所求的量",
+                move="按一分钟分段解释", next_check="给一段新路程和用时，让孩子先列式并说单位")
+    gate = LessonGateway(note, "如果只看其中的一分钟，你想知道哪一个量？")
+    with client_for(tmp_path, model_gateway=gate) as client:
+        token = client.post("/v1/parent/setup", json={"pin": "2468"}).json()["parent_token"]
+        client.put("/v1/parent/privacy", headers={"X-HSC-Parent": token}, json={"cloud_model_text_allowed": True}).raise_for_status()
+        sid = client.post("/v1/sessions", json={"child_id": "child-primary-4", "client_action_id": "observation-initial"}).json()["session_id"]
+        first = ask(client, sid, "数学", words, "observation-trial")
+        assert json.loads(gate.requests[-1][1]["content"].split("observation_quotes=")[1])["@2"] == statement
+        other = switch(client, sid, "child-junior-3", "observation-switch-out")
+    with client_for(tmp_path, model_gateway=gate) as client:
+        sid = switch(client, other, "child-primary-4", "observation-switch-back")
+        with client.app.state.repository.database.connect() as c:
+            saved = c.execute("SELECT content_json,is_pending FROM lesson_teaching_note WHERE tutor_turn_id=?",
+                              (first["turn_id"],)).fetchone()
+        assert saved["is_pending"] and json.loads(saved["content_json"]) == {**note, "observed": statement}
+        gate.note = {**note, "observed": statement}
+        second = ask(client, sid, "数学", "开始上数学课", "observation-next")
+        assert second["output_envelope"]["consulted_teaching_notes"]
+        with client.app.state.repository.database.connect() as c:
+            assert c.execute("SELECT COUNT(*) FROM lesson_teaching_note").fetchone()[0] == 1
+
+
+def test_observation_references_do_not_reintroduce_redacted_or_stale_text():
+    from home_study_agent.teaching_notes import observed_from_turn, observation_quotes
+    from home_study_agent.mistake_learning import _source_only_coaching_note
+    words = "测试称呼抄好了。我的邮箱是a@example.com。我自己只会证明，还不知道第一步怎么算。你能看一下吗？"
+    quotes = observation_quotes(words, ["测试称呼"])
+    assert quotes == {"@1": "我自己只会证明，还不知道第一步怎么算。"}
+    assert observed_from_turn("@2", words, quotes) is None
+    assert observed_from_turn("@1", "完全不同的题目。", quotes) is None
+    qualified = "我能找出时间，但为什么用它除呢？"
+    assert observed_from_turn("我能找出时间", qualified, observation_quotes(qualified)) == qualified
+    old = dict(topic="圆综合计算", observed="我自己能算", uncertainty="第一行列式是否正确",
+               move="核对第一行算式", next_check="换一道题独立写第一行")
+    source = {"question": "如何求半径？", "title": "圆综合计算", "original_answer": old["observed"]}
+    parsed = {"phase": "question", "teaching_note": old}
+    assert _source_only_coaching_note(parsed, source, words, graph_material=False, prior_notes=[old]) is None
+    assert _source_only_coaching_note(parsed, source, None, graph_material=False)["observed"] == old["observed"]
+    parsed["teaching_note"] = {**old, "observed": "@1"}
+    assert _source_only_coaching_note(parsed, source, words, graph_material=False, prior_notes=[old],
+                                      observation_quotes=quotes)["observed"] == quotes["@1"]

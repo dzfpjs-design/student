@@ -49,6 +49,50 @@ def put(c, tid, sid, topic, observed, uncertainty='等待独立尝试', subject=
 def get(c, words, *, subject='数学', sid='new', child='student-a'):
     return notes.relevant_notes(c,child_id=child,session_id=sid,subject=subject,question=words)
 
+
+def test_old_science_checkpoint_is_rechecked_without_mutating_the_original_note(lesson_db):
+    with connect(lesson_db) as c:
+        observed = '我不知道怎样从质量比较原子个数比。'
+        turn(c, 'old-science', 'old', observed, subject='化学')
+        original = dict(topic='原子个数比', observed=observed, uncertainty='换算待查',
+                        move='用了元素质量', next_check='独立写出实际铁原子个数=112÷56')
+        ident = notes.save_note(c, child_id='student-a', session_id='old', subject='化学',
+                                source_kind='tutor', source_id='old-science', note=original)
+        c.execute("UPDATE daily_session SET status='completed' WHERE session_id='old'")
+        c.execute("UPDATE daily_session SET status='active' WHERE session_id='new'")
+    with connect(lesson_db) as c:
+        resumed = get(c, '开始化学课', subject='化学')
+        assert resumed[0]['observed'] == observed and resumed[0]['topic'] == '原子个数比'
+        assert '112' not in resumed[0]['next_check'] and '第一步' in resumed[0]['next_check']
+        assert notes.assert_current(c, child_id='student-a', session_id='new', notes=resumed)
+        source = c.execute('SELECT content_json FROM lesson_teaching_note WHERE note_id=?', (ident,)).fetchone()[0]
+        assert json.loads(source) == original
+
+
+@pytest.mark.parametrize('enrichment', [False, True])
+def test_old_checked_science_note_cannot_grant_its_own_vocabulary_exception(lesson_db, enrichment):
+    with connect(lesson_db) as c:
+        question = ('我想拓展摩尔质量，再试一次原子个数比。' if enrichment else
+                    '我只知道铁和氧的元素质量，不会比较原子个数比。')
+        turn(c, 'audited-science', 'old', question, subject='化学')
+        c.execute("""UPDATE tutor_turn SET output_envelope_json=json_set(output_envelope_json,
+            '$.science_handoff_review','checked') WHERE turn_id='audited-science'""")
+        stale = dict(topic='原子个数比', observed=question, move='用物质的量讲解',
+                     uncertainty='能否用摩尔质量换算', next_check='新题先求物质的量，单位为mol。')
+        ident = notes.save_note(c, child_id='student-a', session_id='old', subject='化学',
+                                source_kind='tutor', source_id='audited-science', note=stale)
+        c.execute("UPDATE daily_session SET status='completed' WHERE session_id='old'")
+        c.execute("UPDATE daily_session SET status='active' WHERE session_id='new'")
+    with connect(lesson_db) as c:
+        recalled = get(c, '开始化学课', subject='化学')
+        assert recalled[0]['note_id'] == ident and recalled[0]['observed'] == question
+        assert notes.assert_current(c, child_id='student-a', session_id='new', notes=recalled)
+        assert ('物质的量' in recalled[0]['next_check']) == enrichment
+        assert ('amount_of_substance' in recalled[0].get('learner_requested_terminology', [])) == enrichment
+        assert 'learner_requested_terminology' not in notes.cloud_notes(recalled)[0]
+        if not enrichment:
+            assert '原子个数比' in recalled[0]['next_check']
+
 def test_new_class_proposes_one_current_subject_check_and_preserves_differences(lesson_db):
     with connect(lesson_db) as c:
         turn(c,'proof','old','怎么求圆里这一段的长度？')
@@ -89,8 +133,11 @@ def test_specific_same_question_updates_or_dismisses_without_marking_mastery(les
     with connect(lesson_db) as c:
         turn(c,'first','old','怎么判断二次函数图像？')
         first = put(c,'first','old','二次函数的系数','已听过示范')
-        turn(c,'second','new','开始上数学课',consulted=(first,))
-        second = put(c,'second','new','二次函数的系数','能指出开口方向，尚未解释原因',prior_id=first)
+        turn(c,'open','new','开始上数学课',consulted=(first,))
+        c.execute("UPDATE tutor_turn SET output_envelope_json=? WHERE turn_id='open'", (json.dumps({
+            'consulted_teaching_notes': [first], 'resumed_teaching_note': first}),))
+        turn(c,'second','new','开口向上，我还不知道怎么说明理由。',parent='open',consulted=(first,))
+        second = put(c,'second','new','二次函数的系数','开口向上，我还不知道怎么说明理由。',prior_id=first)
         assert [row['note_id'] for row in get(c,'二次函数的系数')] == [second]
         turn(c,'dismiss','new','下次不用提醒这一步了',parent='second')
         notes.apply_turn_preference(c,'dismiss')
@@ -117,7 +164,7 @@ def test_model_or_unbound_preference_cannot_close_an_existing_note(lesson_db):
         assert get(c,'开始上化学课',subject='化学')[0]['note_id'] == step
 
 
-def test_voice_lesson_opening_requires_bound_live_request_and_preserves_named_new_work(tmp_path, monkeypatch):
+def test_voice_lesson_handoff_requires_exact_live_opening_dispatch(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from home_study_agent.app import create_app
     from home_study_agent.config import Settings
@@ -141,16 +188,17 @@ def test_voice_lesson_opening_requires_bound_live_request_and_preserves_named_ne
             assert not notes.lesson_opening(words,'数学')
             identity = native_voice(client,root,key,words)
             outcome = propose(client,root,identity,'learning.explain',{'subject':'数学','question_source':'spoken_request',
-                'material_scope':'standalone_concept','support_level':6,'question_relation':'next_lesson'})
+                'material_scope':'standalone_concept','support_level':6,'question_relation':'next_lesson' if should_resume else 'new'})
             assert outcome['execution']['status'] == 'pending', outcome
             dispatch = outcome['client_dispatch']
             request = dispatch['turn']['action']['tutor_request_action_id']
             with app.state.repository.database.connect() as c:
-                assert not notes._semantic_opening(c,request,'数学',words,sid,CHILD)
+                assert not notes.allows_lesson_handoff(c,request,'数学',words,sid,CHILD)
             assert signed_post(client,root,'client',{**identity,'phase':'claim','dispatch_id':dispatch['dispatch_id']})['status'] == 'claimed'
             with app.state.repository.database.connect() as c:
-                assert notes._semantic_opening(c,request,'数学',words,sid,CHILD) is should_resume
-                assert not notes._semantic_opening(c,request,'数学',words,sid,'other-child')
+                assert notes.allows_lesson_handoff(c,request,'数学',words,sid,CHILD) is should_resume
+                assert not notes.allows_lesson_handoff(c,request,'数学',words,sid,'other-child')
+                assert not notes.allows_lesson_handoff(c,request,'数学','串改了数学原话',sid,CHILD)
 
 
 def test_untagged_original_revised_since_linked_followup_blocks_derived_note(lesson_db):
@@ -184,3 +232,51 @@ def test_knowledge_erasure_removes_notebook_trace_and_all_derivatives_but_keeps_
     assert privacy.delete_child_scope('learner','knowledge','确认删除','clear-notebook-history')['status']=='completed'
     with db.connect() as c:
         assert [r[0] for r in c.execute('SELECT note_id FROM lesson_teaching_note')] == ['free']
+
+
+def test_reply_after_resuming_a_lesson_updates_the_prior_step(lesson_db):
+    with connect(lesson_db) as c:
+        topic = '圆综合题的第一行算式'
+        turn(c, 'first', 'old', '证明会做，列式不会。')
+        old_id = put(c, 'first', 'old', topic, '证明会做，列式不会')
+        turn(c, 'opening', 'new', '数学课接着上。', consulted=[old_id])
+        row = c.execute("SELECT output_envelope_json FROM tutor_turn WHERE turn_id='opening'").fetchone()
+        envelope = dict(json.loads(row[0]), resumed_teaching_note=old_id)
+        c.execute("UPDATE tutor_turn SET output_envelope_json=? WHERE turn_id='opening'", (json.dumps(envelope),))
+        turn(c, 'reply', 'new', '我找出了两段相等的线，但没法算长度。', parent='opening')
+        bound = c.execute("SELECT * FROM tutor_turn WHERE turn_id='opening'").fetchone()
+        handoff = notes.followup_notes(c, child_id='student-a', session_id='new', subject='数学',
+                                       source={'turn_id': 'opening', 'source_sha256': notes._tutor_version(bound)})
+        assert [n['note_id'] for n in handoff] == [old_id]
+        newer = put(c, 'reply', 'new', topic, '我找出了两段相等的线，但没法算长度',
+                    prior_id=old_id, consulted_ids=[old_id])
+        assert newer
+        assert c.execute('SELECT superseded_by FROM lesson_teaching_note WHERE note_id=?', (old_id,)).fetchone()[0] == newer
+
+
+@pytest.mark.parametrize('elapsed_days, due', [(0, False), (2, True)])
+def test_confirmed_independent_answer_matures_after_its_review_interval(lesson_db, elapsed_days, due):
+    from datetime import datetime, timedelta, timezone
+
+    with connect(lesson_db) as c:
+        now = datetime.now(timezone.utc) - timedelta(days=elapsed_days)
+        schedule = notes.independent_review_schedule(c, child_id='student-a', subject='数学', consulted=[], now=now)
+        assert schedule['interval_index'] == 0
+        assert (datetime.fromisoformat(schedule['next_review_at']) - now).days == 1
+        turn(c, 'solved', 'old', '三分钟走240米，每分钟80米。')
+        row = c.execute("SELECT output_envelope_json FROM tutor_turn WHERE turn_id='solved'").fetchone()
+        envelope = dict(json.loads(row[0]), independent_practice_result={'status': 'correct', **schedule})
+        c.execute("UPDATE tutor_turn SET output_envelope_json=? WHERE turn_id='solved'", (json.dumps(envelope),))
+        key = put(c, 'solved', 'old', '速度中的平均分', '三分钟走240米，每分钟80米。')
+        assert key
+        c.execute("UPDATE daily_session SET status='completed' WHERE session_id='old'")
+        c.execute("UPDATE daily_session SET status='active' WHERE session_id='new'")
+    with connect(lesson_db) as c:
+        at_opening = get(c, '开始上数学课')
+        assert [row['note_id'] for row in at_opening] == ([key] if due else [])
+        # A child who explicitly asks to revisit the named topic may do so early.
+        requested = get(c, '讲速度中的平均分')
+        assert [row['note_id'] for row in requested] == [key]
+        later = notes.independent_review_schedule(c, child_id='student-a', subject='数学', consulted=requested, now=now)
+        assert later['interval_index'] == 1
+        assert (datetime.fromisoformat(later['next_review_at']) - now).days == 3

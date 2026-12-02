@@ -999,7 +999,7 @@ def build_planner_messages(context: dict[str, Any], transcript: str, registry: C
         "先按本轮请求选择能力，再从该能力声明的objective_types选择目标类型，不能为了沿用旧目标而改选能力。"
         "请求给一道题、自测或考考我用diagnostic.start及learning目标；要求启动已有日计划待办才用task.start及execution目标。"
         "孩子只提出开始某科课程或承接上次那科的待查问题时，用learning.explain，subject为明确科目，"
-        "保留原话，support_level为6，question_relation为next_lesson，本机从该科可用的教学记录续课；有具体新任务时以新任务为先。同题明确要求下次取消或恢复这一步的提醒走learning.explain followup，保留原话，不把该偏好解释为掌握。"
+        "保留原话，support_level为6，question_relation为next_lesson，本机从该科可用的教学记录续课。刚问接着上哪科、孩子只答科名时同样用next_lesson和孩子说的科目；有具体新任务时以新任务为先。同题明确要求下次取消或恢复这一步的提醒走learning.explain followup，保留原话，不把该偏好解释为掌握。"
         "使用learning.explain时，明确追问刚讲过的同一道题或例题，arguments.question_relation设为followup；"
         "问具体题为什么这样列式、一个量在式子中的角色或自己卡住的一步时，使用learning.explain；若刚从Tutor补问了必要条件，孩子补充该条件也沿用同题。"
         "明确提出新题或新主题设为new。拿不准关系时先澄清，不得猜测沿用旧题；不要输出讲解记录ID。"

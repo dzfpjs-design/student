@@ -1943,10 +1943,10 @@ def local_media_scope(connection) -> dict:
 
 
 class Database:
-    def __init__(self, path: Path, *, media_root: Path | None = None, data_encryption_key: str | None = None, runtime_mode: str = 'formal'):
+    def __init__(self, path: Path | str, *, media_root: Path | None = None, data_encryption_key: str | None = None, runtime_mode: str = 'formal'):
         if runtime_mode not in {'formal', 'trial'}:
             raise ValueError('RUNTIME_PROFILE_MODE_INVALID')
-        self.path = path
+        self.path = Path(path)
         self.runtime_mode = runtime_mode
         self.local_media_runtime = LocalMediaRuntime(Path(media_root), data_encryption_key) if media_root is not None else None
         self.local_semantic_matcher = None

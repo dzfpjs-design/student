@@ -2451,7 +2451,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
     if ((!tutorRecovery && !pendingTutorCompletion) || busyRef.current || pendingTutorCompletion?.presentationStarted || tutorialSpeechOwners.has(workspace.session.session_id)) return
     const message = pendingTutorCompletion ? tutorCompletionMessage(pendingTutorCompletion) : tutorRecovery!.sourceBlocked ? tutorSourceBlockMessage(tutorRecovery!.sourceBlocked) : tutorRecovery!.requiresExplicitRetryConfirmation
       ? '上次讲解结果没有确认保存。你可以说“确认再次请求”，或者说“保留问题重新问”。'
-      : `${tutorFailureMessage(tutorRecovery!.attempts)} 你可以说“重试讲解”。`
+      : tutorFailureMessage(tutorRecovery!.attempts, tutorRecovery!.reviewFailed)
     setReply(message)
     if (!speechSuppressedRef.current) speakReply(message)
   }, [tutorRecovery?.actionId, tutorRecovery?.attempts, tutorRecovery?.requiresExplicitRetryConfirmation, tutorRecovery?.sourceBlocked, pendingTutorCompletion?.turnId, tutorialOwnsSpeech])
@@ -2589,6 +2589,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
       const next = {
         ...recovery,
         attempts: Math.min(3, recovery.attempts + 1),
+        reviewFailed: cause instanceof ApiError && cause.code === 'TUTOR_EXPLANATION_REVIEW_FAILED',
         ...(sourceBlocked ? { sourceBlocked } : {}),
         requiresExplicitRetryConfirmation: !sourceBlocked && (unknownOutcome || recovery.requiresExplicitRetryConfirmation),
       }
@@ -2596,7 +2597,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
       setTutorRecovery(next)
       let message = sourceBlocked ? tutorSourceBlockMessage(sourceBlocked) : unknownOutcome
         ? '上次讲解结果没有确认保存。再次请求可能会再次调用模型；请先确认。'
-        : tutorFailureMessage(next.attempts)
+        : tutorFailureMessage(next.attempts, next.reviewFailed)
       try { await draft.saveNow({ text, tutor_recovery: next }) }
       catch { message = '恢复记录还没有保存成功，请不要关闭页面。可以说“重试讲解”先重试保存，不会跳过保存发送请求。' }
       if (!isCurrent()) return
@@ -4131,6 +4132,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
           const recovery: TutorToolRecovery = {
             turnId: turn.agent_turn_id, actionId, subject, question, hintLevel,
             version: 1, createdAt: new Date().toISOString(), attempts: 1,
+            reviewFailed: cause instanceof ApiError && cause.code === 'TUTOR_EXPLANATION_REVIEW_FAILED',
             ...(followupSource ? { followupSourceTurnId: followupSource } : {}),
             ...(questionReference ? { questionReference } : {}),
             ...(ocrConfirmationId ? { ocrConfirmationId } : {}),
@@ -4148,7 +4150,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
           setTutorRecovery(recovery)
           let failureResponse = sourceBlocked ? tutorSourceBlockMessage(sourceBlocked) : unknownOutcome
             ? '上次讲解结果没有确认保存。再次请求可能会再次调用模型；请先确认。'
-            : tutorFailureMessage(1)
+            : tutorFailureMessage(1, recovery.reviewFailed)
           try { await draft.saveNow({ text, tutor_recovery: recovery }) }
           catch { failureResponse = '恢复记录还没有保存成功，请不要关闭页面。可以说“重试讲解”先重试保存，不会跳过保存发送请求。' }
           if (!isCurrent()) throw new SupersededDeviceCommand()
@@ -4587,11 +4589,13 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
           } catch (cause) {
             if (isCurrent()) {
               const sourceBlocked = cause instanceof ApiError ? tutorSourceBlock(cause.code) : undefined
-              const next = sourceBlocked ? { ...recovery, sourceBlocked, requiresExplicitRetryConfirmation: false } : recovery
+              const next = { ...recovery, reviewFailed: cause instanceof ApiError && cause.code === 'TUTOR_EXPLANATION_REVIEW_FAILED',
+                ...(sourceBlocked ? { sourceBlocked, requiresExplicitRetryConfirmation: false } : {}) }
               tutorRecoveryRef.current = next
               setTutorRecovery(next)
               await draft.saveNow({ text, tutor_recovery: next })
               if (sourceBlocked) throw new VoiceActionUnavailableError(tutorSourceBlockMessage(sourceBlocked))
+              if (next.reviewFailed) throw new VoiceActionUnavailableError(tutorFailureMessage(next.attempts, true))
             }
             throw cause
           }
@@ -5506,7 +5510,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
       {(evaluationStatus || pendingEvaluation || evaluationRecovery.invalid) && <div className="agent-tool-recovery" role="status"><span>{evaluationStatus ?? (evaluationRecovery.invalid ? '上次作答评价的恢复记录无法读取。为避免重复评价，已停止提交，请家长核对本机记录。' : '正在恢复原作答评价状态，原回答与证据已保留，不会重新提交作答。')}</span>{pendingEvaluation && <button className="secondary-button" onClick={() => setEvaluationCheckSignal((value) => value + 1)}>核对评价状态</button>}</div>}
       {privacySaveStatus && <div role="status">{privacySaveStatus}<button className="secondary-button" onClick={() => void persistPrivacyStop()}>重试保存隐私选择</button></div>}
       {!pendingTutorCompletion && tutorRecovery && <div className="agent-tool-recovery" role="alert" aria-live="assertive">
-        <span>{tutorRecovery.sourceBlocked ? tutorSourceBlockMessage(tutorRecovery.sourceBlocked) : tutorRecovery.requiresExplicitRetryConfirmation ? '上次讲解结果没有确认保存。再次请求可能会再次调用模型；请先确认。' : tutorFailureMessage(tutorRecovery.attempts)}</span>
+        <span>{tutorRecovery.sourceBlocked ? tutorSourceBlockMessage(tutorRecovery.sourceBlocked) : tutorRecovery.requiresExplicitRetryConfirmation ? '上次讲解结果没有确认保存。再次请求可能会再次调用模型；请先确认。' : tutorFailureMessage(tutorRecovery.attempts, tutorRecovery.reviewFailed)}</span>
         <div>{tutorRecovery.sourceBlocked ? null : tutorRecovery.requiresExplicitRetryConfirmation ? <><button className="secondary-button" disabled={busy} onClick={() => void finishTutorRecovery(tutorRecovery, true)}>确认再次请求</button><button className="secondary-button" onClick={() => void abandonUnknownTutorRecovery(tutorRecovery)}>保留问题，改为新请求</button></> : <button className="secondary-button" disabled={busy} onClick={() => void finishTutorRecovery(tutorRecovery)}>重试讲解</button>}
           <button className="secondary-button" onClick={() => { const message = parentHelpMessage(); setReply(message); cancelLocalSpeech() }}>请家长帮忙</button>
         </div>

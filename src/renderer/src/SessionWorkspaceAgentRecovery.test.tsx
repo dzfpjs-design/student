@@ -239,10 +239,10 @@ describe('SessionWorkspace Agent tutor recovery', () => {
     expect(clear).toHaveBeenCalledTimes(1)
   })
 
-  it('shows a child-safe recovery card and persists its retry metadata after a real tool failure', async () => {
+  it.each(['MODEL_NOT_CONFIGURED', 'TUTOR_EXPLANATION_REVIEW_FAILED'])('preserves the question and explains %s on a recoverable tutor failure', async (code) => {
     installSpeech()
     vi.spyOn(localApi, 'agentTurn').mockResolvedValue(agentTurn())
-    vi.spyOn(localApi, 'askTutor').mockRejectedValue(new ApiError('讲解服务暂不可用', 503, 'MODEL_NOT_CONFIGURED'))
+    vi.spyOn(localApi, 'askTutor').mockRejectedValue(new ApiError('本次讲解未返回', 503, code))
     const complete = vi.spyOn(localApi, 'completeAgentTurn').mockImplementation(acknowledgeTurn)
     const saveDraft = vi.spyOn(localApi, 'saveSessionDraft').mockResolvedValue({ section: 'agent_command', payload: {}, updated_at: '2026-08-28T10:01:00Z' })
 
@@ -253,6 +253,12 @@ describe('SessionWorkspace Agent tutor recovery', () => {
     expect(await screen.findByRole('button', { name: '重试讲解' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '请家长帮忙' })).toBeInTheDocument()
     expect(screen.queryByText(/内部错误|MODEL_NOT_CONFIGURED|JSON/)).not.toBeInTheDocument()
+    if (code === 'TUTOR_EXPLANATION_REVIEW_FAILED') {
+      expect(screen.getAllByText(/讲解还没有核对通过/).length).toBeGreaterThan(0)
+      expect(saveDraft).toHaveBeenCalledWith(sessionId, 'agent_command', expect.objectContaining({
+        tutor_recovery: expect.objectContaining({ reviewFailed: true, question: recoveryQuestion })
+      }))
+    }
     await waitFor(() => expect(complete).toHaveBeenCalledWith(
       'agent-turn-recovery', expect.stringContaining('重试讲解'), 'failed', 'CLIENT_TOOL_ACTION_FAILED'
     ))

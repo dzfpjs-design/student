@@ -121,6 +121,7 @@ def test_unknown_coaching_keeps_original_response_and_never_automatically_resubm
 
 
 def test_physical_provider_receives_only_current_source_check_and_response(tmp_path,monkeypatch):
+    from dataclasses import replace
     import httpx
     from home_study_agent.model_gateway import ModelGateway
     posts=[]
@@ -130,9 +131,13 @@ def test_physical_provider_receives_only_current_source_check_and_response(tmp_p
             return await self.physical.complete(request)
     gateway=PhysicalGateway();client,db,settings,sid,parent,heard=heard_check(tmp_path,monkeypatch,gateway)
     def provider(request):
+        assert str(request.url) == 'https://tutor.example.test/v1/chat/completions'
+        assert request.headers['authorization'] == 'Bearer synthetic-coaching-only-key'
         posts.append(json.loads(request.content))
         return httpx.Response(200,json={'choices':[{'message':{'content':COACH}}],'usage':{'prompt_tokens':19,'completion_tokens':31}})
-    gateway.physical=ModelGateway(settings,transport=httpx.MockTransport(provider))
+    teaching_settings = replace(settings, tutor_explanation_base_url='https://tutor.example.test/v1',
+                                tutor_explanation_api_key='synthetic-coaching-only-key')
+    gateway.physical = ModelGateway(teaching_settings, transport=httpx.MockTransport(provider))
     try:
         with db.connect() as c:
             c.execute("UPDATE child_profile SET nickname='私密孩子名字',curriculum_region='私密地区' WHERE child_id='child-junior-3'");c.commit()

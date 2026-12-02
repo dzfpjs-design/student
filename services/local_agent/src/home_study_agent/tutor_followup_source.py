@@ -28,7 +28,7 @@ def snapshot(connection, *, session_id: str, child_id: str, turn_id: str, replay
                                 (session_id, child_id)).fetchone()
     require(bool(session and session['child_id'] == child_id and session['status'] == 'active' and not deleting and row and latest
                  and latest['turn_id'] == (replay_turn_id or turn_id) and row['status'] == 'completed'
-                 and row['safety_status'] == 'passed' and row['hint_level'] == 6
+                 and row['safety_status'] == 'passed' and row['hint_level'] in range(1, 7)
                  and not row['ocr_confirmation_id']))
     require(not replaced_by_question(connection, session_id, child_id, row['created_at']))
     from .teaching_notes import consulted_sources_current
@@ -47,7 +47,7 @@ def snapshot(connection, *, session_id: str, child_id: str, turn_id: str, replay
                  and proof.get('call_id') == model['call_id'] and proof.get('tutor_turn_id') == turn_id
                  and proof.get('child_id') == child_id and proof.get('session_id') == session_id
                  and proof.get('subject') == row['subject']
-                 and model['purpose'] == 'tutor_hint_level_6'
+                 and model['purpose'] == f"tutor_hint_level_{row['hint_level']}"
                  and proof.get('model_identity') == {k: model[k] for k in ('purpose','prompt_version','policy_version','knowledge_version')}
                  and proof.get('source_sha256') == _tutor_version(row)
                  and proof.get('privacy') == _privacy(connection)
@@ -71,8 +71,10 @@ def snapshot(connection, *, session_id: str, child_id: str, turn_id: str, replay
         origin_text = json.dumps(origin_board, ensure_ascii=False, separators=(',', ':'))
         _plain(origin_text, names)
         require(len(origin_question) <= 2000 and len(origin_text) <= 7000)
-    return {'turn_id': turn_id, 'source_sha256': proof['source_sha256'], 'subject': row['subject'],
+    return {'turn_id': turn_id, 'source_sha256': proof['source_sha256'], 'subject': row['subject'], 'hint_level': row['hint_level'],
             'question': question, 'answer': answer, 'blackboard': board,
             'origin_question': origin_question, 'origin_blackboard': origin_board,
             **({'review_course_lesson': envelope['review_course_lesson']} if 'review_course_lesson' in envelope else {}),
+            **({'independent_task': answer, 'practice_target_note': envelope.get('practice_target_note')}
+               if envelope.get('teaching_move') == 'independent_attempt' else {}),
             'privacy_sha256': _hash(proof['privacy'])}

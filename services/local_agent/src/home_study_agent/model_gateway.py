@@ -21,6 +21,10 @@ RISK_LEVELS = frozenset({"low", "medium", "high"})
 VERIFICATION_STATUSES = frozenset({"verified", "partially_verified", "unverified", "rejected"})
 SAFETY_STATUSES = frozenset({"passed", "degraded", "blocked", "escalated"})
 NATIVE_CURRICULUM_INTENT = 'native_curriculum_intent'
+TUTOR_LESSON_INTENT = 'tutor_lesson_recall_intent'
+TUTOR_TURN_QUALITY = 'tutor_turn_quality_check'
+TUTOR_MATH_METHOD_CHECK = 'tutor_math_method_check'
+TUTOR_INDEPENDENT_REPLY = 'tutor_independent_reply_check'
 VOICE_INTENT_REQUEST_TYPES = frozenset({"voice_agent_intent", "voice_agent_intent_eval", NATIVE_CURRICULUM_INTENT})
 LOW_LATENCY_REQUEST_TYPES = VOICE_INTENT_REQUEST_TYPES | {"agent_plan", "voice_interaction"}
 REASONING_TUTOR_REQUEST_TYPES = frozenset({'tutor_whole_explanation','tutor_whole_explanation_check'})
@@ -32,6 +36,7 @@ MISTAKE_LEARNING_OUTPUT_LIMITS = {
 
 MISTAKE_REASONING_TYPES = frozenset(MISTAKE_LEARNING_OUTPUT_LIMITS) - {'mistake_learning_topic'}
 TUTOR_EXPLANATION_REQUEST_TYPES = frozenset({
+    TUTOR_LESSON_INTENT, TUTOR_TURN_QUALITY, TUTOR_MATH_METHOD_CHECK, TUTOR_INDEPENDENT_REPLY,
     'tutor_whole_explanation', 'tutor_whole_explanation_check',
     'mistake_learning_analyze', 'mistake_learning_practice', 'mistake_learning_coach',
     'mistake_learning_verify', 'mistake_learning_topic', 'mistake_variant_generation',
@@ -49,7 +54,7 @@ def requires_json_object(request_type: str) -> bool:
         "curriculum_internalization", "atomic_knowledge_extraction", "agent_plan", "voice_interaction",
         "learning_outcome_evaluation", "mistake_variant_generation",
         "document_learning_knowledge_structuring", "paper_scoring_authority_draft", "paper_printed_score_candidate",
-        "child_daily_analysis", NATIVE_CURRICULUM_INTENT,
+        "child_daily_analysis", NATIVE_CURRICULUM_INTENT, TUTOR_LESSON_INTENT, TUTOR_TURN_QUALITY, TUTOR_MATH_METHOD_CHECK, TUTOR_INDEPENDENT_REPLY,
     } or request_type.startswith("tutor_hint_level_") or request_type in REASONING_TUTOR_REQUEST_TYPES or request_type in MISTAKE_LEARNING_OUTPUT_LIMITS
 
 
@@ -243,8 +248,7 @@ class ModelGateway:
         discarded_completion_known = False
         for endpoint_index, endpoint in enumerate(endpoints):
             try:
-                result = await self._complete_endpoint(endpoint, request.messages, started, request.request_type,
-                                                       pre_dispatch=request.pre_dispatch)
+                result = await self._complete_endpoint(endpoint, request, started)
                 if request.request_type in {"atomic_knowledge_extraction", "agent_plan"} and not self._is_json_object(result.content):
                     last_error = ModelResponseError("MODEL_INVALID_JSON", fallback_eligible=True,
                         response_received=True, prompt_tokens=result.prompt_tokens,
@@ -335,8 +339,7 @@ class ModelGateway:
             if not self.runtime_policy.endpoint_available(endpoint.provider, endpoint.model):
                 raise ModelResponseError("MODEL_ROUTE_UNAVAILABLE", fallback_eligible=False)
         try:
-            result = await self._complete_endpoint(endpoint, request.messages, monotonic(), request.request_type,
-                                                   pre_dispatch=request.pre_dispatch)
+            result = await self._complete_endpoint(endpoint, request, monotonic())
         except ModelResponseError as error:
             if self.runtime_policy:
                 self.runtime_policy.record_failure(endpoint.provider, endpoint.model, error.code)
@@ -367,10 +370,7 @@ class ModelGateway:
             if not self.runtime_policy.endpoint_available(endpoint.provider, endpoint.model):
                 raise ModelResponseError("MODEL_ROUTE_UNAVAILABLE", fallback_eligible=False)
         try:
-            result = await self._complete_endpoint(
-                endpoint, request.messages, monotonic(), request.request_type,
-                pre_dispatch=request.pre_dispatch,
-            )
+            result = await self._complete_endpoint(endpoint, request, monotonic())
             if request.request_type in {"atomic_knowledge_extraction", "agent_plan"} and not self._is_json_object(result.content):
                 raise ModelResponseError("MODEL_INVALID_JSON", fallback_eligible=False,
                     response_received=True, prompt_tokens=result.prompt_tokens,
@@ -439,11 +439,11 @@ class ModelGateway:
     async def _complete_endpoint(
         self,
         endpoint: ModelEndpoint,
-        messages: list[dict[str, str]],
+        request: ModelRequest,
         started: float,
-        request_type: str,
-        pre_dispatch: Callable[[], None] | None = None,
     ) -> ModelResult:
+        messages, request_type = request.messages, request.request_type
+        pre_dispatch = request.pre_dispatch
         last_error: Exception | None = None
         dedicated_explanation = self._is_explanation_endpoint(endpoint, request_type)
         attempts = 1 if dedicated_explanation or request_type in MISTAKE_REASONING_TYPES or request_type == NATIVE_CURRICULUM_INTENT else 2
@@ -453,7 +453,8 @@ class ModelGateway:
             if pre_dispatch is not None:
                 pre_dispatch()
             payload = self.request_payload(endpoint, messages, request_type, dedicated_explanation=dedicated_explanation,
-                                           unified_deepseek=self.settings.unified_deepseek)
+                                           unified_deepseek=self.settings.unified_deepseek,
+                                           interactive_teaching=request.context_manifest.get('interactive_teaching') is True)
             scorer_provenance = _scorer_request_provenance(endpoint, payload)
             physical_guard = getattr(pre_dispatch, 'authorize_physical', None)
             if physical_guard is not None:
@@ -533,13 +534,22 @@ class ModelGateway:
         raise ModelResponseError("MODEL_REQUEST_FAILED", fallback_eligible=True) from last_error
 
     @staticmethod
-    def request_payload(endpoint, messages, request_type, *, dedicated_explanation=False, unified_deepseek=False):
+    def request_payload(endpoint, messages, request_type, *, dedicated_explanation=False, unified_deepseek=False,
+                        interactive_teaching=False):
         provider = endpoint.provider.strip().lower()
         host = (urlparse(endpoint.base_url).hostname or "").lower()
         thinking = {}
         reasoning = dedicated_explanation or (provider == 'deepseek' and host == 'api.deepseek.com' and request_type in REASONING_TUTOR_REQUEST_TYPES)
         mistake_reasoning = request_type in MISTAKE_REASONING_TYPES and not dedicated_explanation
-        if dedicated_explanation:
+        interactive = (unified_deepseek and dedicated_explanation and interactive_teaching is True
+                       and request_type.startswith('tutor_hint_level_'))
+        fast_check = request_type in {TUTOR_LESSON_INTENT, TUTOR_TURN_QUALITY, TUTOR_MATH_METHOD_CHECK, TUTOR_INDEPENDENT_REPLY}
+        if fast_check or interactive:
+            # A live tutoring turn asks for one step, with a board and a note.
+            # Do not let hidden deliberation consume the pupil's response window.
+            reasoning = False
+            thinking['thinking'] = {'type': 'disabled'}
+        elif dedicated_explanation:
             thinking.update(thinking={'type': 'enabled'}, reasoning_effort='high')
         elif mistake_reasoning:
             if not _qwen_hybrid_reasoning_endpoint(endpoint):
@@ -551,13 +561,15 @@ class ModelGateway:
                 thinking['reasoning_effort'] = 'high'
         elif provider in {'qwen', 'deepseek'}:
             thinking['enable_thinking'] = False
-        deterministic_request = request_type in VOICE_INTENT_REQUEST_TYPES | {'agent_plan', 'voice_interaction'}
+        deterministic_request = fast_check or request_type in VOICE_INTENT_REQUEST_TYPES | {'agent_plan', 'voice_interaction'}
         payload = {'model': endpoint.model, 'messages': messages,
             'temperature': 0 if deterministic_request else 0.3,
             'max_tokens': ModelGateway._max_output_tokens(request_type), 'stream': False, **thinking}
         if mistake_reasoning:
             payload['max_tokens'] = 6144
-        elif dedicated_explanation:
+        elif interactive:
+            payload['max_tokens'] = 2048
+        elif dedicated_explanation and not fast_check:
             payload['max_tokens'] = 12288
         if reasoning or mistake_reasoning:
             # Official thinking mode ignores temperature. Never include the
@@ -573,6 +585,10 @@ class ModelGateway:
 
     @staticmethod
     def _max_output_tokens(request_type: str) -> int:
+        if request_type in (TUTOR_LESSON_INTENT, TUTOR_MATH_METHOD_CHECK, TUTOR_INDEPENDENT_REPLY):
+            return 192
+        if request_type == TUTOR_TURN_QUALITY:
+            return 850
         if request_type in MISTAKE_LEARNING_OUTPUT_LIMITS:
             return MISTAKE_LEARNING_OUTPUT_LIMITS[request_type]
         if request_type in REASONING_TUTOR_REQUEST_TYPES:

@@ -119,9 +119,10 @@ def test_circle_calculation_resume_adapts_to_new_reply_across_lessons(world):
         c.execute('UPDATE daily_session SET status="completed" WHERE session_id=?', (sid,))
         c.commit()
     next_session = StudyRepository(db).start_session(CHILD, 'circle-next-lesson')['session_id']
+    first_observation = {**note, 'observed': body['utterance']}
     with db.connect() as c:
         assert teaching_notes.cloud_notes(teaching_notes.relevant_notes(c, child_id=CHILD,
-            session_id=next_session, subject='数学', question='我们继续复习圆综合题求半径。')) == [note]
+            session_id=next_session, subject='数学', question='我们继续复习圆综合题求半径。')) == [first_observation]
         assert not teaching_notes.relevant_notes(c, child_id=CHILD, session_id=next_session,
             subject='化学', question='实验室制取二氧化碳需要什么？')
     new_note = {**note, 'observed': '两条线段找到了',
@@ -135,12 +136,12 @@ def test_circle_calculation_resume_adapts_to_new_reply_across_lessons(world):
     assert resumed.status_code == 200 and resumed.json()['action_status'] == 'completed', resumed.text
     request = json.loads(calls[-2]['messages'][1]['content'])
     assert request['coaching_step'] == 'opening' and request['history'] == []
-    assert request['teaching_notes'] == [note] and request['utterance'] == next_reply
+    assert request['teaching_notes'] == [first_observation] and request['utterance'] == next_reply
     assert not any(value in json.dumps(request) for value in (sid, CHILD, mid))
     with db.connect() as c:
         recovered = teaching_notes.relevant_notes(c, child_id=CHILD, session_id=next_session,
             subject='数学', question='继续学圆综合题求半径')
-        assert teaching_notes.cloud_notes(recovered) == [new_note]
+        assert teaching_notes.cloud_notes(recovered) == [{**new_note, 'observed': next_reply}]
         c.execute('UPDATE mistake_case SET prompt_summary=? WHERE mistake_id=?', ('更正后的另一道圆综合题。', mid))
         c.commit()
         assert not teaching_notes.relevant_notes(c, child_id=CHILD, session_id=next_session,

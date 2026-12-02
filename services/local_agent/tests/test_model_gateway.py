@@ -102,7 +102,7 @@ def test_dedicated_explanation_key_is_only_used_for_teaching(tmp_path, normal_pr
     ), transport=httpx.MockTransport(handler))
     teaching = ('tutor_hint_level_1', 'tutor_whole_explanation', 'tutor_whole_explanation_check', 'mistake_learning_analyze',
                 'mistake_learning_practice', 'mistake_learning_coach', 'mistake_learning_verify', 'mistake_learning_topic',
-                'mistake_variant_generation')
+                'mistake_variant_generation', 'tutor_lesson_recall_intent')
     general = ('voice_intent', 'paper_scoring_authority_draft', 'learning_outcome_evaluation', 'mistake_learning_answer')
 
     async def exercise():
@@ -115,11 +115,15 @@ def test_dedicated_explanation_key_is_only_used_for_teaching(tmp_path, normal_pr
             await gateway.close()
 
     asyncio.run(exercise())
-    for url, authorization, payload in calls[:len(teaching)]:
+    for purpose, (url, authorization, payload) in zip(teaching, calls):
         assert url == 'https://tutor.example.test:7791/v1/chat/completions'
         assert authorization == 'Bearer synthetic-teaching-key'
         assert payload['model'] == 'deepseek-v4.1-flash'
-        assert payload['thinking'] == {'type': 'enabled'}
+        if purpose == 'tutor_lesson_recall_intent':
+            assert payload['thinking'] == {'type': 'disabled'} and payload['max_tokens'] == 192
+            assert payload['temperature'] == 0 and 'reasoning_effort' not in payload
+        else:
+            assert payload['thinking'] == {'type': 'enabled'}
         assert payload['response_format'] == {'type': 'json_object'}
     for url, authorization, _ in calls[len(teaching):]:
         assert url == 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'

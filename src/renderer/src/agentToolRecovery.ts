@@ -24,6 +24,7 @@ export type TutorToolRecovery = {
   actionType?: 'ask_tutor' | 'more_tutor_hint'
   createdAt: string
   attempts: number
+  reviewFailed?: boolean
   localDiagnosticPrompt?: string
   atomicAuditEventId?: string
   courseContext?: LocalCourseRecoveryContext
@@ -77,6 +78,7 @@ export function parseTutorToolRecovery(value: unknown): TutorToolRecovery | null
     hintLevel: Number.isInteger(candidate.hintLevel) && candidate.hintLevel! >= 1 && candidate.hintLevel! <= 6 ? candidate.hintLevel : 1,
     createdAt: candidate.createdAt,
     attempts: candidate.attempts,
+    ...(candidate.reviewFailed === true ? { reviewFailed: true } : {}),
     ...(candidate.localDiagnosticPrompt ? { localDiagnosticPrompt: candidate.localDiagnosticPrompt } : {}),
     ...(candidate.atomicAuditEventId ? { atomicAuditEventId: candidate.atomicAuditEventId } : {}),
     ...(courseContext ? { courseContext } : {}),
@@ -99,7 +101,8 @@ export function tutorSourceBlockMessage(reason: TutorToolRecovery['sourceBlocked
     : '这道题的来源限定在本机使用，这次没有送给云端讲解。可以继续当前任务，或请家长核对题目来源。'
 }
 
-export function tutorFailureMessage(attempts: number): string {
+export function tutorFailureMessage(attempts: number, reviewFailed = false): string {
+  if (reviewFailed) return '这一步的讲解还没有核对通过。原问题已保留，可以说“重试讲解”。'
   return attempts >= 2
     ? '这次讲解还是没有连上。可以请家长到首页的家长中心查看本机服务；你的问题已经保留在这里。'
     : '这次讲解暂时没有完成。你可以说“重试讲解”；如果还是不行，请家长帮忙。'
