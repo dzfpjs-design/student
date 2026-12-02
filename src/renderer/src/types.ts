@@ -1374,7 +1374,7 @@ export type OcrArtifact = {
   }
 }
 
-export type DocumentMonitorState = 'no_page' | 'stabilizing' | 'writing' | 'occluded' | 'page_changed' | 'stable' | 'capture_failed'
+export type DocumentMonitorState = import('./documentFrameMonitor').DocumentFrameState | 'capture_failed'
 
 export type DocumentMonitorEvent = {
   event_id: string

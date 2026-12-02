@@ -9441,16 +9441,19 @@ def test_continuous_document_monitor_api_keeps_frames_local_and_deletes_derived_
         assert started.json()["raw_frames_stored"] is False
         assert started.json()["cloud_image_calls"] == 0
 
-        event = client.post(
-            f"/v1/sessions/{session_id}/document-monitor/events",
-            json={
-                "event_type": "writing", "confidence": .86,
-                "metrics": {"motion_score": 9.2, "raw_frame_stored": True},
-                "client_action_id": "continuous-document-writing-event",
-            },
-        )
+        motion = {
+            "event_type": "writing", "confidence": .86,
+            "metrics": {"motion_score": 9.2, "raw_frame_stored": True},
+            "client_action_id": "continuous-document-writing-event",
+        }
+        events_url = f"/v1/sessions/{session_id}/document-monitor/events"
+        event = client.post(events_url, json=motion)
         assert event.status_code == 200
+        assert event.json()["event_type"] == "scene_motion"
         assert event.json()["metrics"]["raw_frame_stored"] is False
+        retry = client.post(events_url, json={**motion, "event_type": "scene_motion"})
+        assert retry.status_code == 200
+        assert retry.json() == event.json()
 
         observed_store_raw: list[bool] = []
 

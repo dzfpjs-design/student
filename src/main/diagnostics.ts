@@ -197,7 +197,7 @@ ENUMS.preview_boundary_reason = new Set(['initial', 'source_changed', 'counter_r
 for (const code of ['DOCUMENT_PREVIEW_RESULT_UNCONFIRMED', 'DOCUMENT_PREVIEW_SOURCE_CHANGED', 'DOCUMENT_PREVIEW_ACTION_CONFLICT',
   'DOCUMENT_PREVIEW_RETIRED', 'DOCUMENT_PREVIEW_OCR_FAILED', 'DOCUMENT_PREVIEW_RESOLUTION_MISMATCH', 'DOCUMENT_OCR_BUSY']) ERROR_CODES.add(code)
 ENUMS.protected_startup_reason = new Set(['storage','media_key_recovery','rotation_model_unclassified','tutor_recovery_marker'])
-ENUMS.frame_state = new Set(['no_page', 'stabilizing', 'writing', 'occluded', 'page_changed', 'stable'])
+ENUMS.frame_state = new Set(['no_page', 'stabilizing', 'scene_motion', 'occluded', 'page_changed', 'stable'])
 ENUMS.frame_motion_band = new Set(['lt_2', '2_to_4_5', '4_5_to_7', '7_to_11', 'ge_11'])
 ENUMS.frame_skin_band = new Set(['lt_025', '025_to_10', '10_to_22', 'ge_22'])
 ENUMS.frame_content_motion = new Set(['changed', 'unchanged', 'unavailable'])
@@ -255,6 +255,7 @@ export function sanitizeDiagnosticValue(value: unknown, depth = 0, budget = { re
       else if (['physical_audibility_verified', 'completion_verified', 'acoustic_quality_verified', 'contains_transcript'].includes(key) && item === false) safe[key] = false
       else if (['code', 'error_code'].includes(key) && knownError(item)) safe[key] = item
       else if (key === 'reason_code' && typeof item === 'string' && REASON_CODES.has(item)) safe[key] = item
+      else if (key === 'frame_state' && item === 'writing') safe[key] = 'scene_motion'
       else if (Object.prototype.hasOwnProperty.call(ENUMS, key) && ENUMS[key].has(item as string)) safe[key] = item
       else if (CONTAINERS.has(key) && item && typeof item === 'object') safe[key] = sanitizeDiagnosticValue(item, depth + 1, budget)
     }

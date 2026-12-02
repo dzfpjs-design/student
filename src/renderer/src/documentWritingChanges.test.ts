@@ -95,7 +95,7 @@ describe('local writing changes between OCR captures', () => {
     for (let i = 0; i < 6; i++) {
       const next = page(); strokes(next, i * 4)
       const result = monitor.observe(measure(next), 18000 + i * 400)
-      expect(result.state).toBe('writing')
+      expect(result.state).toBe('scene_motion')
       expect(result.captureRecommended).toBe(false)
     }
   })

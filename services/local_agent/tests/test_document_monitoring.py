@@ -216,21 +216,55 @@ def test_status_counts_vision_requests_with_legacy_or_unrelated_artifact_details
     assert service.status("study")["cloud_image_calls"] == 3
 
 
-def test_document_monitor_persists_state_events_and_resumes_after_restart(tmp_path: Path) -> None:
+@pytest.mark.parametrize("motion_label", ["scene_motion", "writing"])
+def test_document_monitor_persists_state_events_and_resumes_after_restart(tmp_path: Path, motion_label: str) -> None:
     database, service = _service(tmp_path)
     started = service.start("study", "monitor-start")
     event = service.record_event(
-        "study", "writing", .84,
+        "study", motion_label, .84,
         {"motion_score": 12.4, "skin_ratio": .08, "raw_frame_stored": False},
         "monitor-event-writing",
     )
-    assert event["event_type"] == "writing"
+    assert event["event_type"] == "scene_motion"
     assert event["metrics"]["raw_frame_stored"] is False
 
     reopened = DocumentMonitoringService(database).start("study", "monitor-start-replay")
     assert reopened["monitor_id"] == started["monitor_id"]
     assert reopened["status"] == "active"
-    assert reopened["latest_event"]["event_type"] == "writing"
+    assert reopened["latest_event"]["event_type"] == reopened["current_state"] == "scene_motion"
+    with database.connect() as connection:
+        assert connection.execute("SELECT event_type FROM document_monitor_event").fetchone()[0] == "scene_motion"
+
+
+@pytest.mark.parametrize("has_receipt", [True, False])
+def test_legacy_motion_is_projected_and_retried_without_rewriting_camera_evidence(tmp_path, has_receipt):
+    database, service = _service(tmp_path)
+    service.start("study", "start")
+    original = service.record_event("study", "writing", .84, {"motion_score": 9}, "motion-sample")
+    # Restore the persisted representation from the previous release. Its
+    # receipt (if present) contains the digest of the original writing request.
+    with database.connect() as connection:
+        connection.execute("UPDATE document_monitor_event SET event_type='writing'")
+        connection.execute("UPDATE document_monitor_session SET current_state='writing'")
+        if not has_receipt:
+            connection.execute("DELETE FROM document_monitor_request")
+        connection.commit()
+    before = _history(database)
+
+    reopened = DocumentMonitoringService(database)
+    restored = reopened.status("study")
+    assert restored["current_state"] == restored["latest_event"]["event_type"] == "scene_motion"
+    for label in ("scene_motion", "writing"):
+        result = reopened.record_event("study", label, .84, {"motion_score": 9}, "motion-sample")
+        assert result == original
+    with pytest.raises(ValueError, match="payload conflict"):
+        reopened.record_event("study", "scene_motion", .84, {"motion_score": 12}, "motion-sample")
+    after = _history(database)
+    assert after["document_monitor_event"] == before["document_monitor_event"]
+    assert after["document_monitor_session"] == before["document_monitor_session"]
+    assert len(after["document_monitor_request"]) == 1
+    if has_receipt:
+        assert after["document_monitor_request"] == before["document_monitor_request"]
 
 
 def test_page_revisions_reference_local_ocr_and_compute_text_delta(tmp_path: Path) -> None:

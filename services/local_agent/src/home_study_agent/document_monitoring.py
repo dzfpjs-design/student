@@ -9,10 +9,10 @@ from typing import Any
 from uuid import uuid4
 
 from .database import Database
+from .document_frame_state import DOCUMENT_FRAME_STATES, normalize_document_frame_state
 from .repository import utc_now
 
 
-EVENT_TYPES = {"no_page", "stabilizing", "writing", "occluded", "page_changed", "stable", "capture_failed"}
 PREVIEW_SESSION_STATES = {"check_in", "classroom_recall", "homework_capture", "plan_review", "study"}
 DOCUMENT_ANALYSIS_STATES = {"homework_capture", "plan_review", "study"}
 
@@ -25,7 +25,7 @@ class DocumentMonitorGenerationConflictError(ValueError):
 
 
 class DocumentMonitoringService:
-    """Persists frame-free writing progress and references local OCR artifacts."""
+    """Persists document-camera signals and references local OCR artifacts."""
 
     def __init__(self, database: Database):
         self.database = database
@@ -285,19 +285,27 @@ class DocumentMonitoringService:
         client_action_id: str,
         observed_at: str | None = None,
     ) -> dict:
-        if event_type not in EVENT_TYPES:
+        frame_state = normalize_document_frame_state(event_type)
+        if frame_state not in DOCUMENT_FRAME_STATES:
             raise ValueError("unsupported document monitor event")
         if not math.isfinite(confidence) or confidence < 0 or confidence > 1:
             raise ValueError("invalid document monitor confidence")
         sanitized_metrics = self._metrics(metrics)
-        request_hash = self._request_hash(client_action_id, {
+        payload = {
             "event_type": event_type, "confidence": float(confidence),
             "metrics": metrics, "observed_at": observed_at,
-        })
+        }
+        request_hash = self._request_hash(client_action_id, payload)
+        # Keep the original request digest. An upgraded client can retry the
+        # same action using the new spelling only if every other field matches.
+        alternate_hash = None
+        if frame_state == "scene_motion":
+            alias = "writing" if event_type == "scene_motion" else "scene_motion"
+            alternate_hash = self._request_hash(client_action_id, {**payload, "event_type": alias})
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             monitor = self._active_monitor(connection, session_id)
-            recorded_id = self._replayed_request(connection, monitor, client_action_id, "event", request_hash)
+            recorded_id = self._replayed_request(connection, monitor, client_action_id, "event", request_hash, alternate_hash)
             if recorded_id:
                 return self._event(connection, recorded_id)
             replay = connection.execute(
@@ -306,7 +314,8 @@ class DocumentMonitoringService:
             if replay:
                 if (replay["session_id"] != session_id or replay["child_id"] != monitor["child_id"]
                         or replay["monitor_id"] != monitor["monitor_id"]
-                        or replay["event_type"] != event_type or replay["confidence"] != confidence
+                        or normalize_document_frame_state(replay["event_type"]) != frame_state
+                        or replay["confidence"] != confidence
                         or json.loads(replay["metrics_json"]) != sanitized_metrics
                         or (observed_at is not None and replay["observed_at"] != observed_at)):
                     raise ValueError("document monitor action payload conflict")
@@ -321,11 +330,11 @@ class DocumentMonitoringService:
                      metrics_json,observed_at,client_action_id
                    ) VALUES(?,?,?,?,?,?,?,?,?)""",
                 (event_id, monitor["monitor_id"], monitor["child_id"], session_id,
-                 event_type, confidence, json.dumps(sanitized_metrics, ensure_ascii=False), now, client_action_id),
+                 frame_state, confidence, json.dumps(sanitized_metrics, ensure_ascii=False), now, client_action_id),
             )
             connection.execute(
                 "UPDATE document_monitor_session SET current_state=?,updated_at=? WHERE monitor_id=?",
-                (event_type, now, monitor["monitor_id"]),
+                (frame_state, now, monitor["monitor_id"]),
             )
             self._record_request(connection, monitor, client_action_id, "event", request_hash, event_id)
             connection.commit()
@@ -488,6 +497,7 @@ class DocumentMonitoringService:
                 ).fetchone()[0]
             return {
                 **dict(monitor),
+                "current_state": normalize_document_frame_state(monitor["current_state"]),
                 "latest_event": self._event(connection, latest_event["event_id"]) if latest_event else None,
                 "latest_revision": self._revision(connection, latest_revision["revision_id"]) if latest_revision else None,
                 "raw_frames_stored": False,
@@ -562,14 +572,15 @@ class DocumentMonitoringService:
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _replayed_request(connection: Any, monitor: Any, action_id: str, operation: str, request_hash: str) -> str | None:
+    def _replayed_request(connection: Any, monitor: Any, action_id: str, operation: str,
+                          request_hash: str, alternate_hash: str | None = None) -> str | None:
         row = connection.execute(
             "SELECT * FROM document_monitor_request WHERE client_action_id=?", (action_id,)
         ).fetchone()
         if row:
             if (row["session_id"] != monitor["session_id"] or row["child_id"] != monitor["child_id"]
                     or row["monitor_id"] != monitor["monitor_id"] or row["operation"] != operation
-                    or row["request_sha256"] != request_hash):
+                    or row["request_sha256"] not in (request_hash, alternate_hash)):
                 raise ValueError("document monitor action payload conflict")
             return row["event_id"] if operation == "event" else row["revision_id"]
         other_table = "document_page_revision" if operation == "event" else "document_monitor_event"
@@ -1000,6 +1011,7 @@ class DocumentMonitoringService:
     def _event(connection: Any, event_id: str) -> dict:
         row = connection.execute("SELECT * FROM document_monitor_event WHERE event_id=?", (event_id,)).fetchone()
         result = dict(row)
+        result["event_type"] = normalize_document_frame_state(result["event_type"])
         result["metrics"] = json.loads(result.pop("metrics_json"))
         return result
 

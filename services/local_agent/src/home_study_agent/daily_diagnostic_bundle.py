@@ -20,6 +20,7 @@ import sys
 from typing import Any
 import zipfile
 
+from .document_frame_state import normalize_document_frame_state
 from .daily_diagnostic_schema import (
     BOOLEANS, CONTAINERS, ENUMS, ERROR_CODES, EVENTS, LOGGER_SOURCE_SHA256,
     NUMBERS, REASON_CODES, ROUTES_SOURCE_SHA256, TOKEN_COUNTS,
@@ -323,6 +324,8 @@ def _details(value, counts: Counter, depth: int = 0, budget: list | None = None)
         if index >= 100 or budget[0] < 0:
             counts["fields_dropped"] += len(value) - index
             break
+        if key == "frame_state":
+            item = normalize_document_frame_state(item)
         accepted = False
         if key in {'restored', 'confirmed'} and type(item) is int and 0 <= item <= 1000000:
             result[key] = item

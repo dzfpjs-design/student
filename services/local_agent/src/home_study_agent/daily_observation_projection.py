@@ -14,8 +14,9 @@ import math
 import sqlite3
 from zoneinfo import ZoneInfo
 
+from .document_frame_state import DOCUMENT_FRAME_STATES, normalize_document_frame_state
+
 _BEIJING = ZoneInfo('Asia/Shanghai')
-_DOCUMENT_STATES = frozenset({'no_page', 'stabilizing', 'writing', 'occluded', 'page_changed', 'stable', 'capture_failed'})
 _CAMERA_STATES = frozenset({'present', 'away', 'focused_like', 'writing_like', 'paused_like', 'away_like', 'unknown'})
 _LIMIT = 100
 
@@ -65,7 +66,7 @@ def project_daily_observation(connection: sqlite3.Connection, child_id: str, lea
               'limitation': '离散状态样本不足以证明连续可见、专注、做题或背书时间。',
               'local_only': True}
     for label, table, source_id, state_column, states in (
-        ('document', 'document_monitor_event', 'event_id', 'event_type', _DOCUMENT_STATES),
+        ('document', 'document_monitor_event', 'event_id', 'event_type', DOCUMENT_FRAME_STATES),
         ('camera', 'child_state_event', 'state_event_id', 'state', _CAMERA_STATES),
     ):
         if table not in tables:
@@ -92,6 +93,8 @@ def project_daily_observation(connection: sqlite3.Connection, child_id: str, lea
             stamp = _timestamp(occurred)
             if stamp is None or not begin <= stamp < end:
                 continue
+            if label == 'document':
+                state = normalize_document_frame_state(state)
             safe_state = state if state in states else 'other'
             # The display is bounded, but the source identity must include every
             # valid event, including those beyond the visible first 100 samples.

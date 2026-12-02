@@ -1459,7 +1459,7 @@ function normalizePageOrientation(value: number | undefined): 0 | 90 | 180 | 270
 }
 
 function frameStateLabel(state: DocumentMonitorState): string {
-  return ({ no_page: '等待放好书本或作业纸', stabilizing: '等待页面稳定', writing: '正在书写', occluded: '持续观察中', page_changed: '检测到翻页或大幅变化', stable: '页面稳定', capture_failed: '本地识别失败' })[state]
+  return ({ no_page: '等待放好书本或作业纸', stabilizing: '等待页面稳定', scene_motion: '画面有变化', occluded: '持续观察中', page_changed: '检测到翻页或大幅变化', stable: '页面稳定', capture_failed: '本地识别失败' })[state]
 }
 
 /** A delayed result can complete the original homework snapshot without holding the live camera. */
@@ -1507,5 +1507,5 @@ function recoverLateHomeworkOcr(sessionId: string, actionId: string, signature: 
 }
 
 function frameStateMessage(state: DocumentMonitorState): string {
-  return ({ no_page: '没有看到完整页面，请把作业纸放到高拍仪下。', stabilizing: '页面还在移动，稳定后再识别。', writing: '看到你正在书写，我先不打扰。', occluded: '画面暂时有遮挡，监控仍在继续，清晰后会自动识别。', page_changed: '检测到页面变化，正在等待新页面稳定。', stable: '页面已经稳定。', capture_failed: '本地识别失败，监控仍在继续。' })[state]
+  return ({ no_page: '没有看到完整页面，请把作业纸放到高拍仪下。', stabilizing: '页面还在移动，稳定后再识别。', scene_motion: '高拍仪画面有变化，稳定后再识别。', occluded: '画面暂时有遮挡，监控仍在继续，清晰后会自动识别。', page_changed: '检测到页面变化，正在等待新页面稳定。', stable: '页面已经稳定。', capture_failed: '本地识别失败，监控仍在继续。' })[state]
 }

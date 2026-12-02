@@ -122,6 +122,19 @@ def test_redaction_suppression_count_survives_zip_without_contents(tmp_path):
     assert b'SYNTHETIC_PRIVATE' not in raw
 
 
+def test_legacy_and_current_document_motion_export_as_the_same_sensor_signal(tmp_path):
+    path = logs(tmp_path, [
+        event(event="document.monitor.frame_state", details={"frame_state": state})
+        for state in ("writing", "scene_motion", "invalid")
+    ])
+    original = path.read_bytes()
+    _, rows, _ = unpack(build(tmp_path))
+    assert [row["details"] for row in rows] == [
+        {"frame_state": "scene_motion"}, {"frame_state": "scene_motion"}, {}
+    ]
+    assert path.read_bytes() == original
+
+
 def test_finite_asr_failure_reasons_survive_email_zip_without_private_details(tmp_path):
     reasons = ('ASR_CLOUD_DIALOGUE_UNAVAILABLE', 'ASR_MODEL_NOT_READY', 'ASR_CLIENT_TIMEOUT',
                'ASR_CLIENT_NETWORK_OR_PROTOCOL', 'ASR_CLIENT_UNKNOWN')

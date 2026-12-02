@@ -8,6 +8,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import math
 
+from .document_frame_state import DOCUMENT_FRAME_STATES, normalize_document_frame_state
+
 
 def _instant(value: str) -> datetime:
     if not isinstance(value, str):
@@ -44,7 +46,7 @@ def project_observed_time(connection, child_id: str, session_id: str, start: str
         WHERE child_id=? AND session_id=? AND julianday(observed_at)>=julianday(?)
           AND julianday(observed_at)<julianday(?)''',
         (child_id, session_id, begin, finish)).fetchall()
-    documents = {'no_page', 'stabilizing', 'writing', 'occluded', 'page_changed', 'stable', 'capture_failed'}
+    document_points = ((normalize_document_frame_state(state), at) for state, at in doc)
     cameras = {'unknown', 'away', 'writing_like', 'paused_like', 'present'}
 
     def counts(rows, allowed):
@@ -78,7 +80,7 @@ def project_observed_time(connection, child_id: str, session_id: str, start: str
     return {
         'child_id': child_id, 'session_id': session_id,
         'window_start_utc': begin, 'window_end_utc': finish,
-        'document_point_counts': counts(doc, documents),
+        'document_point_counts': counts(document_points, DOCUMENT_FRAME_STATES),
         'camera_point_counts': counts(camera, cameras),
         'completed_plan_item_timers': timers,
         'plan_timer_note': '系统记录的任务计时，不代表摄像头确认或总学习时长；跨窗口任务未计。',

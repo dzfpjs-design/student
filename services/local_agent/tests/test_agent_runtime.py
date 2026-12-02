@@ -844,8 +844,8 @@ def test_runtime_context_exposes_only_derived_camera_and_document_monitor_state(
         },
         "document_camera": {
             "status": "active",
-            "current_state": "writing",
-            "latest_event_type": "writing",
+            "current_state": "scene_motion",
+            "latest_event_type": "scene_motion",
             "confidence": 0.91,
             "observed_at": "2026-09-01T08:01:00Z",
         },

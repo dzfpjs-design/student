@@ -1277,7 +1277,7 @@ class ObservationFrameRequest(BaseModel):
 
 
 class DocumentMonitorEventRequest(BaseModel):
-    event_type: Literal['no_page', 'stabilizing', 'writing', 'occluded', 'page_changed', 'stable', 'capture_failed']
+    event_type: Literal['no_page', 'stabilizing', 'scene_motion', 'writing', 'occluded', 'page_changed', 'stable', 'capture_failed']
     confidence: float = Field(ge=0, le=1)
     metrics: dict = Field(default_factory=dict)
     observed_at: Optional[str] = None

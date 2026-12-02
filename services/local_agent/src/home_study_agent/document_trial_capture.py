@@ -1,4 +1,5 @@
 """Local document-camera diagnostics, independent of OCR and scoring authority."""
+from collections import Counter
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -10,6 +11,7 @@ import cv2
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import numpy as np
 
+from .document_frame_state import normalize_document_frame_state
 from .pet_media_files import read_managed_media
 from .repository import utc_now
 
@@ -211,7 +213,9 @@ class DocumentTrialCaptureService:
                 COALESCE(SUM(d.correctness IS NULL),0) unscored ''' + question_source, question_scope).fetchone()
             counts = c.execute('SELECT event_type,COUNT(*) n FROM document_monitor_event WHERE session_id=? GROUP BY event_type',
                                (session_id,)).fetchall()
-            event_counts = {r['event_type']: r['n'] for r in counts}
+            event_counts = Counter()
+            for row in counts:
+                event_counts[normalize_document_frame_state(row['event_type'])] += row['n']
             failed = c.execute("SELECT COUNT(*) FROM audit_event WHERE action='document_trial_capture_failed' AND child_id=? AND json_extract(summary_json,'$.session_id')=?",
                                (child_id, session_id)).fetchone()[0]
             items = [dict(r) for r in questions]

@@ -65,6 +65,32 @@ def test_missing_and_invalid_input_are_explicit(tmp_path):
         project_daily_observation(c, 'a', '2026-11-4')
 
 
+def test_old_and_new_document_motion_samples_survive_restart_without_inferring_activity(tmp_path):
+    from home_study_agent.observed_time_projection import project_observed_time
+
+    path = tmp_path / 'synthetic.sqlite'
+    c = _open(path)
+    c.executescript('''
+        CREATE TABLE daily_plan(plan_id TEXT,child_id TEXT,session_id TEXT);
+        CREATE TABLE plan_item(plan_item_id TEXT,plan_id TEXT,status TEXT,started_at TEXT,completed_at TEXT,active_seconds REAL);
+        INSERT INTO document_monitor_event VALUES('old','sa','a','writing','2026-11-04T04:00:00Z');
+        INSERT INTO document_monitor_event VALUES('new','sa','a','scene_motion','2026-11-04T04:10:00Z');
+    ''')
+    c.close()
+    with sqlite3.connect(path) as c:
+        c.execute('BEGIN')
+        daily = project_daily_observation(c, 'a', '2026-11-04')
+        doc = daily['sources']['document']
+        assert doc['states'] == {'scene_motion': 2}
+        assert [s['state'] for s in doc['samples']] == ['scene_motion', 'scene_motion']
+        assert daily['activity_inference'] is None and daily['actual_learning_seconds'] is None
+        observed = project_observed_time(c, 'a', 'sa', '2026-11-04T00:00:00Z', '2026-11-04T12:00:00Z')
+        assert observed['document_point_counts'] == {'scene_motion': 2}
+        assert observed['camera_point_counts'] == {} and observed['completed_plan_item_timers'] == []
+        assert observed['focused_study_seconds'] is None and observed['page_dwell_seconds'] is None
+        assert c.execute("SELECT event_type FROM document_monitor_event WHERE event_id='old'").fetchone()[0] == 'writing'
+
+
 def test_sample_truncation_is_declared(tmp_path):
     c = _open(tmp_path / 'synthetic.sqlite')
     c.executemany('INSERT INTO document_monitor_event VALUES(?,?,?,?,?)', [

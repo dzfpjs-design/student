@@ -68,6 +68,22 @@ def test_pause_and_camera_lease_cannot_retain_images(tmp_path):
     assert not list((tmp_path / 'media').glob('**/*.enc'))
 
 
+def test_diagnostics_combine_legacy_and_current_motion_without_creating_questions(tmp_path):
+    db, service, _, _ = fixture(tmp_path)
+    with db.connect() as c:
+        c.execute("""INSERT INTO document_monitor_event(
+                     event_id, monitor_id, child_id, session_id, event_type, confidence,
+                     metrics_json, observed_at, client_action_id)
+                     SELECT 'legacy', monitor_id, child_id, session_id, 'writing', .9,
+                            '{}', ?, 'legacy' FROM document_monitor_session WHERE session_id=?""",
+                  (utc_now(), 'one-session'))
+        c.commit()
+    service.monitor.record_event('one-session', 'scene_motion', .9, {}, 'current-motion')
+    summary = service.review('one', 'one-session')['summary']
+    assert summary['monitor_events'] == {'scene_motion': 2}
+    assert summary['question_count'] == summary['correct_count'] == summary['wrong_count'] == 0
+
+
 def test_capacity_failure_is_durable_and_does_not_delete_previous_frames(tmp_path):
     db, service, image, fields = fixture(tmp_path)
     saved = service.capture('one-session', image, **fields)

@@ -1,4 +1,4 @@
-export type DocumentFrameState = 'no_page' | 'stabilizing' | 'writing' | 'occluded' | 'page_changed' | 'stable'
+export type DocumentFrameState = 'no_page' | 'stabilizing' | 'scene_motion' | 'occluded' | 'page_changed' | 'stable'
 
 export type DocumentContentFingerprint = { width: number; height: number; pixels: Uint8Array }
 
@@ -90,13 +90,13 @@ export class DocumentFrameMonitor {
       next = 'occluded'
       this.stableCount = 0
     } else if (motionScore >= 7 && features.skinRatio >= 0.025) {
-      next = 'writing'
+      next = 'scene_motion'
       this.stableCount = 0
     } else if (motionScore >= PAGE_MOVEMENT_THRESHOLD) {
       next = this.lastCapturedFingerprint ? 'page_changed' : 'stabilizing'
       this.stableCount = 1
     } else if (contentMoving) {
-      next = 'writing'
+      next = 'scene_motion'
       this.stableCount = 0
     } else if (motionScore <= this.options.stableMotionThreshold && features.skinRatio < 0.1) {
       this.stableCount += 1
@@ -400,7 +400,7 @@ export function contentChanged(left?: DocumentContentFingerprint | null, right?:
 
 function confidenceFor(state: DocumentFrameState, features: DocumentFrameFeatures, motion: number): number {
   if (state === 'stable') return Math.min(0.98, 0.72 + features.paperRatio * 0.22)
-  if (state === 'writing') return Math.min(0.95, 0.55 + features.skinRatio + motion / 100)
+  if (state === 'scene_motion') return Math.min(0.95, 0.55 + features.skinRatio + motion / 100)
   if (state === 'occluded') return Math.min(0.98, 0.65 + features.skinRatio)
   if (state === 'no_page') return Math.max(0, Math.min(0.96, 0.65 + (0.1 - features.paperRatio) * 2))
   if (state === 'page_changed') return Math.min(0.94, 0.62 + motion / 80)

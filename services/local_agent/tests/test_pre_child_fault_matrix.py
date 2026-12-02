@@ -93,7 +93,7 @@ def test_restart_recovers_mixed_child_work_without_cross_profile_leakage(tmp_pat
     assert supply_status["status"] == "pending"
     assert supply_status["error_code"] == "APP_RESTART"
     assert document_status["status"] == "active"
-    assert document_status["latest_event"]["event_type"] == "writing"
+    assert document_status["latest_event"]["event_type"] == "scene_motion"
     assert document_status["latest_event"]["metrics"]["raw_frame_stored"] is False
     assert health["pending_content_generation_jobs"] == queued["created_count"]
     assert health["recent_controlled_game_failures"][0]["child_nickname"]

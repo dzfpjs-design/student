@@ -469,8 +469,8 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
       speakGuidance('no_page', guidance)
       return
     }
-    if (decision.state === 'writing') {
-      setMessage('看到你还在移动或书写，我先等一下。')
+    if (decision.state === 'scene_motion') {
+      setMessage('高拍仪画面有变化，稳定后再拍摄。')
       return
     }
     if (decision.state === 'stable') {

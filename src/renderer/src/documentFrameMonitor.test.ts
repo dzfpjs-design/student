@@ -136,7 +136,7 @@ describe('continuous document frame monitor', () => {
     expect(monitor.observe(syntheticPage(2, 1), 500).captureRecommended).toBe(true)
     const captured = syntheticPage(2, 1)
     monitor.markCaptured(captured.fingerprint, 500, captured.contentFingerprint)
-    expect(monitor.observe(syntheticPage(0, 0, true), 1500).state).toBe('writing')
+    expect(monitor.observe(syntheticPage(0, 0, true), 1500).state).toBe('scene_motion')
     const updated = monitor.observe(syntheticPage(2, 1, true), 2000)
     expect(updated.state).toBe('stabilizing')
     expect(monitor.observe(syntheticPage(0, 0, true), 2500).captureRecommended).toBe(true)
@@ -149,7 +149,7 @@ describe('continuous document frame monitor', () => {
       monitor.observe(before, 0)
       monitor.markCaptured(before.fingerprint, 0, before.contentFingerprint)
       const after = syntheticPage(0, 0, false, edge)
-      expect(monitor.observe(after, 1500).state).toBe('writing')
+      expect(monitor.observe(after, 1500).state).toBe('scene_motion')
       expect(monitor.matchesCapturedPage(after)).toBe(false)
       const settled = monitor.observe(after, 2000)
       expect(settled.state).toBe('stable')
@@ -173,18 +173,18 @@ describe('continuous document frame monitor', () => {
     monitor.observe(before, 0)
     monitor.markCaptured(before.fingerprint, 0, before.contentFingerprint)
     const changed = sparse(2)
-    expect(monitor.observe(changed, 2000).state).toBe('writing')
+    expect(monitor.observe(changed, 2000).state).toBe('scene_motion')
     expect(monitor.matchesCapturedPage(changed)).toBe(false)
   })
 
-  it('classifies hand motion as writing and does not capture through occlusion', () => {
+  it('waits for motion to settle and defers capture through occlusion', () => {
     const monitor = new DocumentFrameMonitor({ stableSamples: 2 })
     monitor.observe(frame(), 0)
     const moving = frame({
       skinRatio: 0.08,
       fingerprint: new Uint8Array(48).map((_, index) => index % 2 ? 210 : 70)
     })
-    expect(monitor.observe(moving, 500).state).toBe('writing')
+    expect(monitor.observe(moving, 500).state).toBe('scene_motion')
     const covered = frame({ skinRatio: 0.28 })
     const result = monitor.observe(covered, 1_000)
     expect(result.state).toBe('occluded')

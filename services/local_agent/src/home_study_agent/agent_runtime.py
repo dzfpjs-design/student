@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from .database import Database, SESSION_TRANSITION_TARGETS
+from .document_frame_state import normalize_document_frame_state
 from .document_monitoring import DOCUMENT_ANALYSIS_STATES
 from .child_model import ChildModelService
 from .child_state_consumption import ChildStateConsumptionService
@@ -3311,8 +3312,8 @@ class AgentRuntimeStore:
                 },
                 "document_camera": {
                     "status": document_monitor["status"] if document_monitor else "inactive",
-                    "current_state": document_monitor["current_state"] if document_monitor else None,
-                    "latest_event_type": latest_document_event["event_type"] if latest_document_event else None,
+                    "current_state": normalize_document_frame_state(document_monitor["current_state"]) if document_monitor else None,
+                    "latest_event_type": normalize_document_frame_state(latest_document_event["event_type"]) if latest_document_event else None,
                     "confidence": float(latest_document_event["confidence"]) if latest_document_event else None,
                     "observed_at": latest_document_event["observed_at"] if latest_document_event else None,
                 },

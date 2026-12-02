@@ -7,7 +7,7 @@ import { DiagnosticRecorder } from './diagnostics'
 
 it('keeps only closed page-state and pending-OCR metadata in the daily log ZIP', async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'hsc-document-export-'))
-  const states = ['no_page', 'stabilizing', 'writing', 'occluded', 'page_changed', 'stable']
+  const states = ['no_page', 'stabilizing', 'scene_motion', 'occluded', 'page_changed', 'stable']
   try {
     const recorder = new DiagnosticRecorder(join(root, 'diagnostics'))
     for (const frame_state of states) await recorder.record({ source: 'renderer', event: 'document.capture.frame_state',
@@ -28,6 +28,7 @@ it('keeps only closed page-state and pending-OCR metadata in the daily log ZIP',
     }
     await recorder.record({ source: 'main', event: 'protected_startup_failed', details: { protected_startup_reason: 'media_key_recovery', path: 'PRIVATE_PATH' } })
     await recorder.record({ source: 'main', event: 'protected_startup_failed', details: { protected_startup_reason: 'PRIVATE_REASON' } })
+    await recorder.record({ source: 'renderer', event: 'document.capture.frame_state', details: { frame_state: 'writing' } })
     expect(await readFile(recorder.logPath, 'utf8')).not.toContain('PRIVATE_')
     const script = ['from datetime import datetime,timedelta,timezone', 'from io import BytesIO', 'import sys,zipfile',
       'from home_study_agent.daily_diagnostic_bundle import build_daily_diagnostic_bundle', 'now=datetime.now(timezone.utc)',
@@ -49,5 +50,6 @@ it('keeps only closed page-state and pending-OCR metadata in the daily log ZIP',
     expect(rows[8].details).toEqual({ frame_state: 'occluded', latency_ms: 1200, count: 1 })
     expect(rows[23].details).toEqual({ protected_startup_reason: 'media_key_recovery' })
     expect(rows[24].details).toEqual({})
+    expect(rows[25].details).toEqual({ frame_state: 'scene_motion' })
   } finally { await rm(root, { recursive: true, force: true }) }
 })

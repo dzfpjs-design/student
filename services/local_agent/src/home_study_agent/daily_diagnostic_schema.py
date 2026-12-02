@@ -2,7 +2,7 @@
 No runtime source parsing or arbitrary field-name passthrough.
 """
 
-LOGGER_SOURCE_SHA256 = 'eff763f4e2d26f587d32b86919eb8dd2bda73276e015263eb1cc1c2930234dc2'
+LOGGER_SOURCE_SHA256 = '57b248b886ef3785072ebe919408bc6c3c4bf9e8afc738c463a114afe7b4a548'
 ROUTES_SOURCE_SHA256 = 'f8205342306a4fbf62f1a9d54651ef8380e023c1a76f7d61159816747313ab14'
 EVENTS = frozenset(('app_process_started',
  'app_quit_codec_disposed',
@@ -347,7 +347,7 @@ EVENTS = EVENTS.union(('document.monitor.frame_state', 'document.monitor.frame_s
     'document.monitor.ocr_failed', 'document.monitor.ocr_unconfirmed', 'document.monitor.revision_failed',
     'document.monitor.revision_unconfirmed', 'document.monitor.post_revision_failed'))
 ENUMS['protected_startup_reason'] = frozenset(('storage', 'media_key_recovery', 'rotation_model_unclassified', 'tutor_recovery_marker'))
-ENUMS['frame_state'] = frozenset(('no_page', 'stabilizing', 'writing', 'occluded', 'page_changed', 'stable'))
+ENUMS['frame_state'] = frozenset(('no_page', 'stabilizing', 'scene_motion', 'occluded', 'page_changed', 'stable'))
 ENUMS['frame_motion_band'] = frozenset(('lt_2', '2_to_4_5', '4_5_to_7', '7_to_11', 'ge_11'))
 ENUMS['frame_skin_band'] = frozenset(('lt_025', '025_to_10', '10_to_22', 'ge_22'))
 ENUMS['frame_content_motion'] = frozenset(('changed', 'unchanged', 'unavailable'))

@@ -296,6 +296,35 @@ describe('continuous document monitor device lifecycle', () => {
 
     const advance = async (ms: number): Promise<void> => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
 
+    it('reports a moved object on an empty desk as a camera change', async () => {
+      vi.mocked(frameMonitor.extractDocumentFrameFeatures).mockRestore()
+      const width = 80, height = 60
+      const desk = (objectLeft: number) => {
+        const data = new Uint8ClampedArray(width * height * 4)
+        for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+          const onObject = x >= objectLeft && x < objectLeft + 24 && y >= 15 && y < 35
+          data.set(onObject ? [160, 94, 57, 255] : [205, 205, 205, 255], (y * width + x) * 4)
+        }
+        return { width, height, data }
+      }
+      let pixels = desk(9)
+      vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue({
+        drawImage: vi.fn(), getImageData: () => pixels
+      } as unknown as CanvasRenderingContext2D)
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active />) })
+      await advance(1000)
+      pixels = desk(48)
+      await advance(500)
+      expect(view.getByText('画面有变化')).toBeTruthy()
+      expect(view.getByText('高拍仪画面有变化，稳定后再识别。')).toBeTruthy()
+      expect(view.queryByText(/正在书写/)).toBeNull()
+      expect(localApi.recordDocumentMonitorEvent).toHaveBeenCalledWith(
+        'session', 'scene_motion', expect.any(Number), expect.objectContaining({ raw_frame_stored: false })
+      )
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+    })
+
     const ownedRevision = () => ({ ...saved, session_id: 'session', child_id: 'child', content_sha256: 'c'.repeat(64),
       page_source: { version: 'document_page_source_v1', status: 'retained', sha256: 'd'.repeat(64),
         byte_length: 128, media_type: 'image/png', encrypted: true, local_only: true,
