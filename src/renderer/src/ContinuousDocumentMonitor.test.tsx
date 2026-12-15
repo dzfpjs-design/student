@@ -1474,6 +1474,56 @@ describe('continuous document monitor device lifecycle', () => {
       expect(nextReport).toHaveBeenCalledOnce()
     })
 
+    it('lets automatic preview OCR finish before submitting a fresh stable page to the same reader', async () => {
+      const result = deferred<typeof warmPreview>()
+      const preview = prepareWarmPreview().mockReturnValueOnce(result.promise)
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(3500)
+      expect(preview).toHaveBeenCalledOnce()
+      features = { ...features, skinRatio: .01 }
+      await advance(2500)
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      expect(preview.mock.calls[0][4]?.aborted).toBe(false)
+      await act(async () => { result.resolve(warmPreview) })
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      await advance(1000)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+    })
+
+    it('never submits a previously clear frame when the page is covered before the preview finishes', async () => {
+      const result = deferred<typeof warmPreview>()
+      const preview = prepareWarmPreview().mockReturnValueOnce(result.promise)
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(3500)
+      expect(preview).toHaveBeenCalledOnce()
+      features = { ...features, skinRatio: .01 }
+      await advance(2500)
+      features = { ...features, skinRatio: .35 }
+      await advance(500)
+      await act(async () => { result.resolve(warmPreview) })
+      await advance(5000)
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      features = { ...features, skinRatio: .01 }
+      await advance(2500)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+    })
+
+    it('does not let a missing preview receipt block a stable worksheet indefinitely', async () => {
+      const result = deferred<typeof warmPreview>()
+      const preview = prepareWarmPreview().mockReturnValueOnce(result.promise)
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(3500)
+      expect(preview).toHaveBeenCalledOnce()
+      features = { ...features, skinRatio: .01 }
+      await advance(13_000)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+      await act(async () => { result.resolve(warmPreview) })
+      await advance(1000)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+    })
+
     it('keeps a warm inspection exclusive when the camera then sees a formally stable clear page', async () => {
       const decisions = vi.spyOn(frameMonitor.DocumentFrameMonitor.prototype, 'observeFreshFrame')
       const result = deferred<typeof warmPreview & { inspection_turn_id: string; inspection_response_text: string; client_action_id: string }>()

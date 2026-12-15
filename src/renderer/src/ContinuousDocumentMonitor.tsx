@@ -204,7 +204,7 @@ export function ContinuousDocumentMonitor({
   }, [sessionId, childId])
   const shouldRun = active && !manualPaused
   const { visible: localPreviewVisible, history: localPreviewHistory, captureStatus: localPreviewStatus,
-    sample: observePreview, cancelFramePreview, invalidatePage: invalidatePreviewPage, refresh: refreshLocalPreviews } =
+    sample: observePreview, previewOwnsReader, cancelFramePreview, invalidatePage: invalidatePreviewPage, refresh: refreshLocalPreviews } =
     useDocumentMonitorPreviews(sessionId, childId, localOcrPreviewPhase, active && analysisActive)
   const previewPhaseRef = useRef(localOcrPreviewPhase)
   useLayoutEffect(() => {
@@ -1269,7 +1269,10 @@ export function ContinuousDocumentMonitor({
           }))
         }
       }
-      if (!pendingInspectRef.current?.partialClaimed && (decision.captureRecommended || (forceCaptureRef.current && decision.state === 'stable'))) {
+      // Check on every fresh sample, without queuing an old page or consuming
+      // an inspection request while the partial frame still owns local OCR.
+      if (!pendingInspectRef.current?.partialClaimed && !previewOwnsReader()
+          && (decision.captureRecommended || (forceCaptureRef.current && decision.state === 'stable'))) {
         void captureStablePage()
       } else if (statusChanged && !processingRef.current && !analysisBlocked) {
         setMessage(partial ? '部分区域有可见笔迹，稳定后会自动读取。增加补光有助于看清整页。'
@@ -1277,7 +1280,7 @@ export function ContinuousDocumentMonitor({
       }
     }, 500)
     return () => window.clearInterval(timer)
-  }, [analysisActive, analysisBlocked, cancelFramePreview, invalidatePreviewPage, captureStablePage, childId, localOcrPreviewPhase, observePreview, persistEvent, release, releaseDocumentCapture, retainTrialFrame, sessionId, shouldRun, status])
+  }, [analysisActive, analysisBlocked, cancelFramePreview, invalidatePreviewPage, captureStablePage, childId, localOcrPreviewPhase, observePreview, previewOwnsReader, persistEvent, release, releaseDocumentCapture, retainTrialFrame, sessionId, shouldRun, status])
 
   useEffect(() => {
     if (!shouldRun || status !== 'active') return

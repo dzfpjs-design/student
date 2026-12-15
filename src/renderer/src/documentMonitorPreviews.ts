@@ -12,6 +12,9 @@ const maximumMotion = 1
 const minimumAttemptInterval = 20_000
 const refreshAttemptInterval = 5 * 60_000
 const receiptPollInterval = 4_000
+// Preview and full-page OCR use the same local reader. Allow two receipt
+// checks, but never let a missing response indefinitely block a clear sheet.
+const previewReaderWaitMs = 10_000
 const previewPixelChange = 12
 type PreviewDiagnostic = 'started' | 'saved' | 'unconfirmed' | 'resolve_saved' | 'resolve_retired' | 'resolve_source_blocked' | 'refresh_due' | 'region_ready'
 const previewErrorCodes = new Set(['DOCUMENT_PREVIEW_SOURCE_CHANGED', 'DOCUMENT_PREVIEW_ACTION_CONFLICT',
@@ -109,6 +112,7 @@ type SampleWindow = {
 }
 type PendingPreview = {
   controller: AbortController
+  startedAtMs: number
   cameraKey: string
   inspectionTurnId?: string
   warmth: Warmth
@@ -539,7 +543,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
     }
     if (!inspection && !regional && last && !refreshDue && !previewContentChanged(last.frame, frozen.features)) return
     const controller = new AbortController()
-    const capture: PendingPreview = { controller, cameraKey, inspectionTurnId, warmth: captureMode, frame: frozen.features }
+    const capture: PendingPreview = { controller, startedAtMs: performance.now(), cameraKey, inspectionTurnId, warmth: captureMode, frame: frozen.features }
     const inScope = () => ownerRef.current === owner && pending.current === capture && pageTokenRef.current === pageToken && current()
     pending.current = capture
     void (async () => {
@@ -627,11 +631,19 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
     })()
   }, [cancelFramePreview, checkLocalReceipt, history, phase, refresh, resolveAttempt, scope, sessionId])
 
+  const previewOwnsReader = useCallback(() => {
+    const active = pending.current
+    // The cloud review and lost-receipt recovery do not hold the OCR lock.
+    return !!active && !active.controller.signal.aborted
+      && performance.now() - active.startedAtMs < previewReaderWaitMs
+  }, [])
+
   return {
     visible: scope !== null && history.scope === scope,
     history: history.scope === scope ? history : emptyHistory,
     captureStatus,
     sample,
+    previewOwnsReader,
     cancelFramePreview,
     invalidatePage,
     refresh
