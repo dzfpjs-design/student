@@ -1,12 +1,15 @@
 export type DocumentFrameState = 'no_page' | 'stabilizing' | 'scene_motion' | 'occluded' | 'page_changed' | 'stable'
 
 export type DocumentContentFingerprint = { width: number; height: number; pixels: Uint8Array }
+// Ink densities within each of the 8 × 6 camera cells. In-memory only.
+export type DocumentInkRegions = ReadonlyMap<number, Uint8Array>
 
 export type DocumentFrameFeatures = {
   brightness: number
   contrast: number
   paperRatio: number
   dimPaperWithInk?: boolean
+  inkRegions?: DocumentInkRegions
   skinRatio: number
   fingerprint: Uint8Array
   contentFingerprint?: DocumentContentFingerprint
@@ -236,6 +239,7 @@ export function extractDocumentFrameFeatures(image: Pick<ImageData, 'data' | 'wi
   const fingerprint = new Uint8Array(rows * columns)
   const cellLuminance = new Float64Array(rows * columns)
   const cellSamples = new Uint32Array(rows * columns)
+  const cellPaper = new Uint32Array(rows * columns)
   const contentPixels = new Uint8Array(image.width * image.height)
   let luminanceSum = 0
   let luminanceSquared = 0
@@ -258,8 +262,15 @@ export function extractDocumentFrameFeatures(image: Pick<ImageData, 'data' | 'wi
     luminanceSum += luminance
     luminanceSquared += luminance * luminance
     const colorSpread = Math.max(red, green, blue) - Math.min(red, green, blue)
-    if (luminance >= 135 && colorSpread <= 70) paper += 1
-    else if (luminance >= 45 && luminance < 135 && colorSpread <= luminance * .38) dimNeutral += 1
+    if (luminance >= 135 && colorSpread <= 70) {
+      paper += 1
+      cellPaper[cell] += 1
+    } else if (luminance >= 30 && luminance < 135 && colorSpread <= Math.max(24, luminance * .38)) {
+      // At low gain a small colour cast dominates the luminance. Only the
+      // preview may use this wider band, never the whole-page paper gate.
+      if (luminance >= 45 && colorSpread <= luminance * .38) dimNeutral += 1
+      cellPaper[cell] += 1
+    }
     if (red > 70 && green > 35 && blue > 20 && red > green * 1.08 && red > blue * 1.18 && Math.max(red, green, blue) - Math.min(red, green, blue) > 18) skin += 1
     samples += 1
   }
@@ -271,8 +282,9 @@ export function extractDocumentFrameFeatures(image: Pick<ImageData, 'data' | 'wi
   // count its neutral midtones if narrow, two-sided ink edges survive in
   // several regions. A single shadow edge or uniform dark background is
   // insufficient evidence to send a frame for recognition.
+  const ink = documentInk(contentPixels, image.width, image.height, cellSamples, cellPaper)
   const dimPaperWithInk = paper < .1 * samples && dimNeutral >= .2 * samples && brightness >= 28
-    && hasDimPaperStrokes(contentPixels, image.width, image.height)
+    && ink.distributed
   // Keep pixel positions: a minus sign or a 2-to-5 correction can have the
   // same regional mean. This normalized map stays in RAM, never in events.
   for (let pixel = 0; pixel < contentPixels.length; pixel += 1) {
@@ -293,24 +305,66 @@ export function extractDocumentFrameFeatures(image: Pick<ImageData, 'data' | 'wi
     contrast: Math.round(Math.sqrt(Math.max(0, luminanceSquared / samples - brightness * brightness)) * 10) / 10,
     paperRatio: (paper + (dimPaperWithInk ? dimNeutral : 0)) / samples,
     dimPaperWithInk,
+    inkRegions: ink.regions,
     skinRatio: skin / samples,
     fingerprint,
     contentFingerprint: { width: image.width, height: image.height, pixels: smoothedContent }
   }
 }
 
-function hasDimPaperStrokes(pixels: Uint8Array, width: number, height: number): boolean {
-  const regions = new Uint16Array(48)
+function documentInk(pixels: Uint8Array, width: number, height: number, samples: Uint32Array, paper: Uint32Array) {
+  const strokes = new Uint16Array(48)
+  const regions = new Map<number, Uint8Array>()
   let supported = 0
-  for (let y = 3; y < height - 4; y += 2) for (let x = 3; x < width - 4; x += 2) {
+  for (let y = 3; y < height - 3; y++) for (let x = 3; x < width - 3; x++) {
     const i = y * width + x
-    // Require a short connected stroke. Isolated sensor noise in a dim
-    // frame can also be much darker than its immediate neighbours.
-    if (!darkStrokeAt(pixels, i, width, 3) && !darkStrokeAt(pixels, i, 1, 3 * width)) continue
     const cell = Math.floor(y * 6 / height) * 8 + Math.floor(x * 8 / width)
-    if (++regions[cell] === 4 && ++supported >= 3) return true
+    // Keep the original whole-frame test on the same lattice.
+    if (x % 2 && y % 2 && x < width - 4 && y < height - 4
+        && (darkStrokeAt(pixels, i, width, 3) || darkStrokeAt(pixels, i, 1, 3 * width))
+        && ++strokes[cell] === 4) supported += 1
+    // The full-frame mean can be near black while a few text lines remain
+    // bright. Test the background and strokes in the same part of the paper.
+    if (paper[cell] < .55 * samples[cell]
+        || (!fineStrokeAt(pixels, i, width, 3) && !fineStrokeAt(pixels, i, 1, 3 * width))) continue
+    let bins = regions.get(cell)
+    if (!bins) {
+      bins = new Uint8Array(64)
+      regions.set(cell, bins)
+    }
+    const row = Math.floor(y * 48 / height) % 8
+    const column = Math.floor(x * 64 / width) % 8
+    bins[row * 8 + column] += 1
   }
-  return false
+  for (const [cell, bins] of regions) {
+    // Reject single edges, ruled lines and isolated spots. Require ink in
+    // two dimensions within a cell, with support across several cells.
+    const rows = new Uint8Array(8), columns = new Uint8Array(8)
+    let left = 8, right = -1, top = 8, bottom = -1, occupied = 0, clusters = 0
+    for (let i = 0; i < bins.length; i++) if (bins[i]) {
+      left = Math.min(left, i % 8)
+      right = Math.max(right, i % 8)
+      top = Math.min(top, Math.floor(i / 8))
+      bottom = Math.max(bottom, Math.floor(i / 8))
+      occupied++
+      rows[Math.floor(i / 8)]++
+      columns[i % 8]++
+      if (bins[i] >= 3) clusters++
+    }
+    // Noise is usually scattered. A ruled page or tiled desktop may have
+    // plenty of edges, but almost all of them span a full row or column.
+    const offGrid = bins.some((count, i) => count >= 2 && rows[Math.floor(i / 8)] < 7 && columns[i % 8] < 7)
+    if (!offGrid || clusters < 3 || occupied < 4 || right - left < 2 || bottom - top < 2) regions.delete(cell)
+  }
+  return { distributed: supported >= 3, regions: regions.size >= 3 ? regions : undefined }
+}
+
+// Printed strokes can be just one pixel wide in a 320px-wide video sample.
+// Require connected ink and light on both sides, including under a shadow.
+function fineStrokeAt(pixels: Uint8Array, i: number, along: number, across: number) {
+  const side = Math.min(pixels[i - across], pixels[i + across])
+  const j = i + along
+  return side >= 27 && side - pixels[i] >= 10 && Math.min(pixels[j - across], pixels[j + across]) - pixels[j] >= 10
 }
 
 function darkStrokeAt(pixels: Uint8Array, center: number, along: number, across: number): boolean {

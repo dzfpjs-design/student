@@ -181,7 +181,8 @@ export function ContinuousDocumentMonitor({
   const [pausedSession, setPausedSession] = useState<string | null>(null)
   const manualPaused = pausedSession === sessionId
   const [status, setStatus] = useState<RuntimeStatus>('inactive')
-  const [frameState, setFrameState] = useState<DocumentMonitorState>('stabilizing')
+  const [frameState, setFrameState] = useState<DocumentMonitorState | 'partial'>('stabilizing')
+  const partialFrameRef = useRef(false)
   const [blackVideo, setBlackVideo] = useState(false)
   const [message, setMessage] = useState('进入作业或学习阶段后，高拍仪会自动进行本地页面识别。')
   const [revision, setRevision] = useState<DocumentPageRevision | null>(null)
@@ -1189,6 +1190,7 @@ export function ContinuousDocumentMonitor({
             && contentChanged(submitted.content, features.contentFingerprint, 12))
           observePreview({ video, features, motion: decision.motionScore, token: frameToken, generation: serverGeneration, leaseId: lease,
             cameraKey: JSON.stringify([generation, serverGeneration, lease]),
+            allowRegions: !inspectionOwner && !processingRef.current && decision.state !== 'stable',
             allowClear: decision.state === 'stable' && (!decision.captureRecommended || newPaperDuringOcr) && !forceCaptureRef.current,
             pageChanged: decision.changed && decision.state === 'page_changed',
             available: (!processingRef.current || newPaperDuringOcr) && (!forceCaptureRef.current || Boolean(inspectionTurnId)) && receiptsReadable.current,
@@ -1225,11 +1227,16 @@ export function ContinuousDocumentMonitor({
             .finally(() => { trialCaptureBusyRef.current = false })
         }
       }
-      setFrameState(decision.state)
+      // Partial imagery is a preview only. Do not certify the whole page or
+      // accrue visibility time when only a few printed regions are readable.
+      const partial = Boolean(localOcrPreviewPhase && decision.state === 'no_page' && features.inkRegions)
+      const statusChanged = decision.changed || previousBlack || partial !== partialFrameRef.current
+      partialFrameRef.current = partial
+      setFrameState(partial ? 'partial' : decision.state)
       persistEvent(decision, features)
       const lowLightMessage = decision.state === 'no_page' && features.brightness < 70
         ? '桌面光线偏弱，暂时看不清笔迹。可以把灯移到纸面侧上方，画面清晰后会自动继续识别。' : undefined
-      if ((decision.changed || previousBlack) && decision.state === 'no_page') {
+      if (statusChanged && !partial && decision.state === 'no_page') {
         const now = Date.now()
         const previous = lastFramingGuidanceRef.current
         if (now - previous.at >= 20_000) {
@@ -1245,8 +1252,9 @@ export function ContinuousDocumentMonitor({
       }
       if (!pendingInspectRef.current?.partialClaimed && (decision.captureRecommended || (forceCaptureRef.current && decision.state === 'stable'))) {
         void captureStablePage()
-      } else if ((decision.changed || previousBlack) && !processingRef.current && !analysisBlocked) {
-        setMessage(lowLightMessage ?? frameStateMessage(decision.state))
+      } else if (statusChanged && !processingRef.current && !analysisBlocked) {
+        setMessage(partial ? '部分区域有可见笔迹，稳定后会自动读取。增加补光有助于看清整页。'
+          : lowLightMessage ?? frameStateMessage(decision.state))
       }
     }, 500)
     return () => window.clearInterval(timer)
@@ -1419,6 +1427,13 @@ export function ContinuousDocumentMonitor({
         {localPreviewVisible && (localPreviewHistory.items.length > 0 || localPreviewStatus !== 'idle' || localPreviewHistory.unavailable) &&
           <section className="document-ocr-preview-history" aria-label="本机待核对预览">
             <strong>本机待核对预览</strong>
+            {status === 'active' && !showBlackVideo && frameState === 'partial' && !manualPaused
+              && localPreviewStatus === 'idle' && !localPreviewHistory.unavailable && localPreviewHistory.items.length > 0 &&
+              <small role="status">{localPreviewHistory.items[0].text.trim()
+                ? localPreviewHistory.items[0].question_count > 0
+                  ? `最近一次本机预览找到 ${localPreviewHistory.items[0].question_count} 道可能的题，整页还要核对。`
+                  : '最近一次本机预览读到文字，还没分清题目。'
+                : '最近一次本机预览没读清文字。请把灯照到纸面，避开反光，光线改善后会自动重读。'}</small>}
             <small>此处显示最近 10 次预览，可查看对应读值及累计草稿，可能缺题或混读。请对照原卷核对。</small>
             {manualPaused && <small>已暂停拍摄，仍可查阅已保存的预览。</small>}
             {localPreviewStatus === 'reading' && <small role="status">正在本机读取可见文字…</small>}
@@ -1458,7 +1473,8 @@ function normalizePageOrientation(value: number | undefined): 0 | 90 | 180 | 270
   return value === 90 || value === 180 || value === 270 ? value : 0
 }
 
-function frameStateLabel(state: DocumentMonitorState): string {
+function frameStateLabel(state: DocumentMonitorState | 'partial'): string {
+  if (state === 'partial') return '部分纸面可见'
   return ({ no_page: '等待放好书本或作业纸', stabilizing: '等待页面稳定', scene_motion: '画面有变化', occluded: '持续观察中', page_changed: '检测到翻页或大幅变化', stable: '页面稳定', capture_failed: '本地识别失败' })[state]
 }
 

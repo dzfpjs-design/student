@@ -9,6 +9,12 @@ import './ReviewCourse.css'
 
 const topics = (goals:ReviewDay['goals']) => goals.map(goal=>goal.title).join('、')
 
+function resultLabel(item:CoursePractice) {
+  if(item.judgement!=='correct')return item.judgement==='partial'?'部分正确':'需要巩固'
+  if(item.independent==null)return '答对了，待独立复测'
+  return item.independent?'独立答对':'提示后答对'
+}
+
 function Schedule({plan}:{plan:ReviewCourse}) {
   return <details><summary>查看 {plan.days.length} 天安排</summary>
     <ol className="course-days">{plan.days.map(day=><li key={day.day_number}>
@@ -82,7 +88,7 @@ export function ChildReviewCourse(props:CourseSessionProps) {
 
 function Lesson({sessionId,childId,captureRef,voiceRef,onPresent,onPracticeActive,plan,dayNumber,date,play,onRefresh,onBack}:
   CourseSessionProps & {plan:ReviewCourse;dayNumber:number;date:string;play:boolean;onRefresh:(data:CourseList)=>void;onBack:()=>void}) {
-  const [assisted,setAssisted]=useState(false)
+  const [assisted,setAssisted]=useState<boolean|null>(null)
   const [retryNeedsConsent,setRetryNeedsConsent]=useState(false)
   const lecture=useRef<AbortController|null>(null)
   useLayoutEffect(()=>()=>lecture.current?.abort(),[])
@@ -97,7 +103,7 @@ function Lesson({sessionId,childId,captureRef,voiceRef,onPresent,onPracticeActiv
   const canStart=!!day && plan.status==='active' && day.status==='current' && day.scheduled_date<=date
   const item=items.find(i=>i.item_id===selected)
   const select=(next?:CoursePractice)=>{
-    setAssisted(next?.pending_assisted??false);setSelected(next?.item_id??null);setAnswer(next?.pending_answer??next?.pending_capture?.recognized_text??'')
+    setAssisted(next?.pending_assisted??null);setSelected(next?.item_id??null);setAnswer(next?.pending_answer??next?.pending_capture?.recognized_text??'')
     setCapture(next?.pending_capture??null)
   }
   const show=(rows:CoursePractice[],budget?:CourseTimeBudget|null)=>{
@@ -167,7 +173,14 @@ function Lesson({sessionId,childId,captureRef,voiceRef,onPresent,onPracticeActiv
       const grade=await api.answer(sessionId,plan.plan_id,day.day_number,item.item_id,answer.trim(),capture?.artifact_id,assisted,id,signal)
       signal.throwIfAborted()
       if(grade.item_id!==item.item_id)throw Error('练习已变化，请重新读取。')
-      if(grade.judgement==='needs_review'){setNotice(grade.feedback || '这道题还要核对，可以补充步骤再提交。');return}
+      if(grade.judgement==='needs_review'){
+        const savedHelp=grade.pending_assisted===undefined?assisted:grade.pending_assisted
+        setAssisted(savedHelp)
+        setItems(rows=>rows.map(row=>row.item_id===item.item_id
+          ? {...row,pending_assisted:savedHelp,pending_answer:answer.trim(),pending_capture:capture} : row))
+        setNotice(grade.feedback || '这道题还要核对，可以补充步骤再提交。')
+        return
+      }
       setNotice(grade.feedback)
       await readDay(plan,day.day_number,signal)
       const next=await api.active(sessionId,signal);signal.throwIfAborted();onRefresh(next)
@@ -190,12 +203,18 @@ function Lesson({sessionId,childId,captureRef,voiceRef,onPresent,onPracticeActiv
     {items.length>0 && day && <CourseWorksheetPrint timeBudget={timeBudget??undefined} title={plan.title} subject={plan.subject} dayNumber={day.day_number} items={items}/>}
     {items.map((row,index)=><div key={row.item_id} className="course-exercise">
       <strong>练习 {index+1} · {row.level}</strong>{row.estimated_minutes!=null && <span> · 预计 {row.estimated_minutes} 分钟</span>}<small>纸上题号 {row.worksheet_ref}</small><div><SubjectText text={row.question}/></div>
-      {row.status==='answered'? <p>{row.judgement==='correct'?(row.independent===false?'提示后答对':'答对了'):row.judgement==='partial'?'部分正确':'需要巩固'} · {row.feedback}
+      {row.status==='answered'? <p>{resultLabel(row)} · {row.feedback}
         {row.reviewed_answer&&<small> · {row.answer_source==='paper'?'已核对的纸面作答':'已提交作答'}：{row.reviewed_answer}</small>}</p>
       : !canStart?<p>请按课表完成当日练习。</p>: selected!==row.item_id?<div><button disabled={!!pending} onClick={()=>{lecture.current?.abort();select(row);setNotice('')}}>作答第 {index+1} 题</button></div>
       : <><label>{capture?'核对纸面识别结果':'我的作答'}<textarea value={answer} maxLength={4000}
         disabled={!!pending} onFocus={()=>lecture.current?.abort()} onChange={event=>setAnswer(event.target.value)}/></label>
-        <label className="course-inline"><input type="checkbox" checked={assisted} disabled={!!pending} onChange={e=>setAssisted(e.target.checked)}/>这道题我用过提示</label>
+        <div className="course-controls" role="group" aria-label="这道题怎么做的">
+          <button aria-pressed={assisted===false} disabled={!!pending||row.pending_assisted===true}
+            onClick={()=>setAssisted(false)}>我自己做的</button>
+          <button aria-pressed={assisted===true} disabled={!!pending} onClick={()=>setAssisted(true)}>我用过提示</button>
+          <button aria-pressed={assisted===null} disabled={!!pending||row.pending_assisted===true}
+            onClick={()=>setAssisted(null)}>暂不确定</button>
+        </div>
         <div className="course-controls"><button disabled={!!pending} onClick={readPaper}>用高拍仪读取作答</button>
           <button className="course-primary" disabled={!answer.trim()||!!pending} onClick={submit}>{capture?'确认纸面作答并提交':'提交作答'}</button></div></>}
     </div>)}

@@ -15,7 +15,7 @@ import unicodedata
 
 from . import teaching_notes
 from .family_clock import family_time
-from .ordinary_learning_text_projection import TUTOR_KEY, _hash as source_hash, _material, _privacy, _tutor_version
+from .ordinary_learning_text_projection import TUTOR_KEY, _hash as source_hash, _material, _privacy, _tutor_call_matches, _tutor_version
 from .tutor_independent_reply import _current_help_disclosure
 
 VERSION = 'learner_state_v1'
@@ -54,6 +54,16 @@ def _identity(text):
     # width differences should ever collapse separate assessment opportunities.
     clean = unicodedata.normalize('NFKC', text or '')
     return _digest(' '.join(clean.split())) if clean.strip() else None
+
+
+def _tutor_task_identity(text):
+    """Do not count a new instruction or typographic change as a new task."""
+    clean = unicodedata.normalize('NFKC', text or '').strip()
+    body = re.sub(r'^(?:请你|请|你来)?(?:自己|独立)?(?:试一试|试试看|试试|做一做|算一算|再试一次)[:!,。 ]*', '', clean)
+    body = re.sub(r'(?:[!?,。;:\s]+(?:请你|请|你来)?(?:自己|独立)?(?:列式计算|列式|算一算|完成|试试看|试一试|作答))?[!?,。;:\s]*$', '', body)
+    body = re.sub(r'\s*([+÷×=−\-*/])\s*', r'\1', body)
+    body = re.sub(r'(?<=[\u3400-\u9fff])\s+|\s+(?=[\u3400-\u9fff])', '', body)
+    return _identity(body or clean)
 
 
 def _mapping(value):
@@ -102,7 +112,7 @@ def _proof_valid(c, row, env, grant):
         return False
     model = c.execute("SELECT * FROM model_call WHERE call_id=? AND child_id=? AND session_id=? AND status='completed'",
                       (env.get('request_id'), row['child_id'], row['session_id'])).fetchone()
-    if not model or model['purpose'] != f"tutor_hint_level_{row['hint_level']}":
+    if not model or not _tutor_call_matches(c, row, model, env):
         return False
     manifest = _obj(model['context_manifest_json'])
     proof = _mapping(manifest.get(TUTOR_KEY))
@@ -270,10 +280,10 @@ def _teaching(c, child_id, subject, tables, session_id):
                 actual_at = _moment(row['created_at'],stored=True)
                 delayed = bool(actual_at and previous_due <= actual_at and old_task and old_task['answer'] and
                     _tutor_version(old_task) == _mapping(earlier_env.get('ordinary_followup_source')).get('source_sha256')
-                    and _identity(old_task['answer']) != _identity(prior['answer']))
+                    and _tutor_task_identity(old_task['answer']) != _tutor_task_identity(prior['answer']))
         yield _Event(row['subject'], view['topic'], None, row['session_id'], row['created_at'],
                      'tutor:'+row['turn_id'], _digest([_tutor_version(row), note['source_hash'], view]),
-                     _identity(prior['answer']), result, view['next_check'],
+                     _tutor_task_identity(prior['answer']), result, view['next_check'],
                      receipt.get('next_review_at') if result == 'independent_correct' else '',
                      delayed, _reported_correction(row['question']),
                      view['move'] if target and not previous_due else '',
@@ -349,7 +359,8 @@ def _courses(c, child, subject, session_id):
              JOIN proactive_plan_day d ON d.plan_id=i.plan_id AND d.day_number=i.day_number
              JOIN daily_session s ON s.session_id=i.submit_session AND s.child_id=i.child_id
              WHERE i.child_id=? AND (? IS NULL OR p.subject=?) AND p.grade=? AND i.submit_key IS NOT NULL
-             AND (? IS NULL OR i.submit_session=?) AND i.judgement IN ('correct','incorrect','partial','uncertain') AND i.independent IN (0,1)""",
+             AND (? IS NULL OR i.submit_session=?) AND i.judgement IN ('correct','incorrect','partial','uncertain')
+             AND (i.independent IN (0,1) OR i.independent IS NULL)""",
              (child['child_id'],subject,subject,child['grade'],session_id,session_id)):
         key = row['plan_id']
         if key not in checked:
@@ -373,8 +384,7 @@ def _courses(c, child, subject, session_id):
         except (TypeError, ValueError, AttributeError):
             continue
         validation = _mapping(_obj(row['validation_json']).get('answer_check'))
-        digest = practice._hash([child['child_id'],row['submit_session'],key,row['day_number'],row['item_id'],
-                                 row['answer'],row['artifact_ref'],not bool(row['independent'])])
+        digest = practice.saved_answer_hash(row, validation)
         if digest != row['submit_hash'] or validation.get('method') not in ('local_exact', 'two_assessments'):
             continue
         if row['artifact_ref']:
@@ -387,10 +397,10 @@ def _courses(c, child, subject, session_id):
                    (row['artifact_ref'],row['item_id'],row['submit_session'],row['child_id'])).fetchone()
             if not capture or _mapping(_obj(capture[1]).get('local_pipeline')).get('image_sha256') != capture[0]:
                 continue
-        solved_with_help = not row['independent'] or bool(_current_help_disclosure({'1':row['answer']}))
-        result = 'assisted' if solved_with_help else row['judgement']
+        independent = practice.answer_independence(row)
+        result = 'assisted' if independent is False else row['judgement']
         if result == 'correct':
-            result = 'independent_correct'
+            result = 'independent_correct' if independent else 'correct_unconfirmed'
         at = validation.get('submitted_at') or row['completed_at']
         yield _Event(row['subject'], title, row['node_id'], row['submit_session'], at,
                      'course:'+row['item_id'], _digest([digest, validation, row['judgement'],row['source_hash']]),
@@ -517,13 +527,13 @@ def _summarize(events):
         state = 'independent_once'
     elif decisive.result == 'assisted':
         state = 'assisted'
-    elif decisive.result in ('incorrect','partial'):
+    elif decisive.result in ('incorrect','partial','correct_unconfirmed'):
         state = 'needs_probe'
     else:
         state = 'observed_only'
     if decisive.result == 'assisted':
         action = 'scaffold'
-    elif decisive.result in ('incorrect','partial'):
+    elif decisive.result in ('incorrect','partial','correct_unconfirmed'):
         action = 'probe'
     elif decisive.result == 'independent_correct':
         action = 'delayed_review' if due_time or retained or len(distinct) > 1 else 'vary'
@@ -536,7 +546,8 @@ def _summarize(events):
         action = 'probe'
         if 'independent_correct' in simultaneous:
             state = 'mixed'
-    labels = [('independent_correct','独立答对'), ('assisted','在帮助下作答'), ('incorrect','作答有误'),
+    labels = [('independent_correct','独立答对'), ('correct_unconfirmed','答对，独立性待核对'),
+              ('assisted','在帮助下作答'), ('incorrect','作答有误'),
               ('partial','完成部分要求'), ('uncertain','尚不能判定'), ('observed','只记录到学习过程')]
     graded = Counter(e.judged for e in events)
     assisted_grades = Counter(e.judged for e in events if e.result == 'assisted')

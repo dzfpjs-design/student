@@ -97,16 +97,19 @@ def test_invalid_presentation_never_speaks_private_teaching_note(malformed):
     assert "私下笔记" not in answer and "teaching_note" not in str(board)
 
 
-def test_tutor_notebook_and_next_lesson_share_a_correctable_step(tmp_path):
+@pytest.mark.parametrize('with_help', [False, True])
+def test_tutor_notebook_and_next_lesson_share_a_correctable_step(tmp_path, with_help):
     child = "child-junior-3"
     topic = "反比例函数面积"
     initial_words = "我列对了面积关系，最后一行漏减了小三角形。"
+    if with_help:
+        initial_words = "妈妈帮我列了面积关系，最后一行漏减了小三角形。"
     correction = "这次减了三角形，是把点的纵坐标抄错了。"
     first_note = dict(topic=topic, observed=initial_words, move="核对末行减数",
                       uncertainty="下一次能否独立完成减法", next_check="独立核对面积差的最后一行")
     revised = dict(topic=topic, observed=correction, move="对照原图的纵坐标",
                    uncertainty="新图能否独立读准坐标", next_check="换图独立读出点的纵坐标")
-    ordinary_inputs, notebook_inputs = [], []
+    ordinary_inputs, notebook_inputs, notebook_system = [], [], []
 
     async def provider(req):
         messages = json.loads(req.content)["messages"]
@@ -117,6 +120,7 @@ def test_tutor_notebook_and_next_lesson_share_a_correctable_step(tmp_path):
             payload = {"claim_status": "no_claim", "facts": "应核对本次所读纵坐标。"}
         elif "teaching_note" in system and "coaching_step" in messages[1]["content"]:
             notebook_inputs.append(json.loads(messages[1]["content"]))
+            notebook_system.append(system)
             payload = {"phase": "explain_step", "text": "先沿原图把点移到纵轴，对照算式里抄下的纵坐标。", "teaching_note": revised}
         else:
             ordinary_inputs.append(messages)
@@ -149,6 +153,14 @@ def test_tutor_notebook_and_next_lesson_share_a_correctable_step(tmp_path):
             "utterance": correction})
         assert response.status_code == 200 and response.json()["action_status"] == "completed", response.text
         assert notebook_inputs[-1]["teaching_notes"] == [first_note] and notebook_inputs[-1]["utterance"] == correction
+        assert ('从本题原答中找到需要帮助的那一步' in notebook_system[-1]) == with_help
+        if with_help:
+            with db.connect() as c:
+                meta = c.execute("SELECT provider_json FROM mistake_learning_action WHERE client_action_id=?",
+                                 ('shared-notebook-correct',)).fetchone()
+            policy = json.loads(meta[0])['learner_teaching_policy']
+            assert policy['action'] == 'scaffold'
+            assert policy['basis'] not in notebook_system[-1] + str(notebook_inputs[-1])
         other = switch(client, sid, "child-primary-4", "shared-notebook-switch-away")
 
     with open_client() as client:

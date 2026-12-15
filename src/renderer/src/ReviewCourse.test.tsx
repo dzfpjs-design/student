@@ -99,10 +99,27 @@ it('requires confirmation of the selected paper answer and shows feedback on the
   expect(field).toHaveValue('1O');expect(capture).toHaveBeenCalledWith('s1','math-plan',1,'x1','live-lease','paper-image',expect.any(String),expect.any(AbortSignal))
   expect(answer).not.toHaveBeenCalled()
   fireEvent.change(field,{target:{value:'10'}})
-  fireEvent.click(screen.getByRole('checkbox',{name:'这道题我用过提示'}))
+  expect(screen.getByRole('button',{name:'暂不确定',pressed:true})).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'我用过提示'}))
   fireEvent.click(screen.getByRole('button',{name:'确认纸面作答并提交'}))
   await waitFor(()=>expect(answer).toHaveBeenCalledWith('s1','math-plan',1,'x1','10','artifact',true,expect.any(String),expect.any(AbortSignal)))
   expect(await screen.findByText(/已核对的纸面作答：10/)).toBeInTheDocument()
+})
+it('keeps a saved help disclosure while correcting or switching away from an unresolved answer',async()=>{
+  vi.mocked(api.items).mockResolvedValue({items:[item,{...item,item_id:'x2'}],day_completed:false})
+  vi.spyOn(api,'answer').mockResolvedValue({item_id:'x1',judgement:'needs_review',feedback:'请核对作答。',day_completed:false,pending_assisted:true})
+  child()
+  const card=(await screen.findByRole('heading',{name:'数学复习 · 第 1 课'})).closest('article')!
+  fireEvent.click(within(card).getByRole('button',{name:'查看课程'}))
+  fireEvent.change(await screen.findByLabelText('我的作答'),{target:{value:'妈妈告诉我答案。'}})
+  fireEvent.click(screen.getByRole('button',{name:'提交作答'}))
+  expect(await screen.findByText('请核对作答。')).toBeVisible()
+  expect(screen.getByRole('button',{name:'我自己做的'})).toBeDisabled()
+  fireEvent.click(screen.getByRole('button',{name:'作答第 2 题'}))
+  expect(screen.getByRole('button',{name:'暂不确定',pressed:true})).toBeEnabled()
+  fireEvent.click(screen.getByRole('button',{name:'作答第 1 题'}))
+  expect(screen.getByLabelText('我的作答')).toHaveValue('妈妈告诉我答案。')
+  expect(screen.getByRole('button',{name:'我用过提示',pressed:true})).toBeVisible()
 })
 it('recovers an unresolved answer and prevents a different child’s Tutor response from playing',async()=>{
   vi.mocked(api.items).mockResolvedValue({items:[{...item,pending_answer:'修改后的草稿',pending_assisted:true}],day_completed:false})
@@ -113,7 +130,31 @@ it('recovers an unresolved answer and prevents a different child’s Tutor respo
   expect(await screen.findByRole('alert')).toHaveTextContent('课程已切换')
   expect(props.onPresent).not.toHaveBeenCalled()
   expect(screen.getByLabelText('我的作答')).toHaveValue('修改后的草稿')
-  expect(screen.getByRole('checkbox',{name:'这道题我用过提示'})).toBeChecked()
+  expect(screen.getByRole('button',{name:'我用过提示',pressed:true})).toBeVisible()
+  expect(screen.getByRole('button',{name:'我自己做的'})).toBeDisabled()
+})
+it.each([null,false] as const)('submits the selected independence status %s and shows the saved judgment',async assisted=>{
+  const independent=assisted===false ? true : null
+  vi.mocked(api.items).mockResolvedValueOnce({items:[item],day_completed:false})
+    .mockResolvedValueOnce({items:[{...item,status:'answered',judgement:'correct',independent,reviewed_answer:'10'}],day_completed:true})
+  const answer=vi.spyOn(api,'answer').mockResolvedValue({item_id:'x1',judgement:'correct',feedback:'计算正确。',day_completed:true,independent})
+  child()
+  const card=(await screen.findByRole('heading',{name:'数学复习 · 第 1 课'})).closest('article')!
+  fireEvent.click(within(card).getByRole('button',{name:'查看课程'}))
+  fireEvent.change(await screen.findByLabelText('我的作答'),{target:{value:'10'}})
+  if(independent)fireEvent.click(screen.getByRole('button',{name:'我自己做的'}))
+  fireEvent.click(screen.getByRole('button',{name:'提交作答'}))
+  await waitFor(()=>expect(answer).toHaveBeenCalledWith('s1','math-plan',1,'x1','10',undefined,assisted,expect.any(String),expect.any(AbortSignal)))
+  expect(await screen.findByText(independent?/独立答对/:/答对了，待独立复测/)).toBeVisible()
+})
+it('separates correct work awaiting independent confirmation in the parent history',async()=>{
+  const plan=course('history','数学')
+  plan.days[0].completed_at='2026-11-29T08:00:00Z'
+  plan.days[0].outcome_counts={correct_independent:0,correct_assisted:1,correct_unconfirmed:2,incorrect:0}
+  vi.mocked(api.parent).mockResolvedValue(list([plan]))
+  render(<ParentReviewCourse childId="c1"/>)
+  fireEvent.click(await screen.findByRole('button',{name:'管理课程'}))
+  expect(await screen.findByText(/独立答对 0 题 · 提示后答对 1 题 · 答对但独立性待核对 2 题/)).toBeVisible()
 })
 it('requires the parent to choose an unbound installed edition and submits the confirmed calendar',async()=>{
   vi.spyOn(api,'textbooks').mockResolvedValue({textbooks:[{edition:'苏教版',semester:'上册',topic_count:50,selected:false}]})

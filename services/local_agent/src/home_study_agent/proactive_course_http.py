@@ -9,7 +9,7 @@ from datetime import date as CalendarDate
 from contextlib import contextmanager
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, StrictInt, StrictBool
 
 from .course_workload import lesson_budget
 from .local_ocr.cache_lifecycle import OcrActionConflict, OcrSourceInvalid
@@ -64,7 +64,8 @@ class Capture(Action):
 
 class Answer(Action):
     answer: StrictStr = Field(min_length=1, max_length=4000)
-    assisted: bool = False
+    assisted: Optional[StrictBool] = None
+    independent_confirmed: StrictBool = False
     artifact_id: Optional[StrictStr] = Field(default=None, min_length=1, max_length=150)
 
 
@@ -130,7 +131,8 @@ def course_errors():
 
 
 def review_title(goal):
-    labels = {'incorrect':'未做对', 'needed_help':'提示后做对', 'partial':'部分正确'}
+    labels = {'incorrect':'未做对', 'needed_help':'提示后做对', 'partial':'部分正确',
+              'unconfirmed':'答对，待独立复测'}
     outcomes = [f"{item['level']}{labels[item['kind']]}" for item in goal.get('weak_at', [])
                 if isinstance(item, dict) and item.get('level') in ('基础题','变式题','提高题')
                 and item.get('kind') in labels]
@@ -315,6 +317,8 @@ def create_course_router(db, gateway, parent_auth, local_auth, workflow, start_t
     @router.post(day_base + '/practice/{item_id}/answer')
     async def answer(session_id: str, plan_id: str, day_number: int, item_id: str, body: Answer):
         with course_errors():
+            # Older clients always sent false for an untouched checkbox.
+            assisted = body.assisted if body.assisted or body.independent_confirmed else None
             return await practice.answer(**scope(session_id, plan_id, day_number), item_id=item_id,
-                **body.model_dump())
+                answer=body.answer, artifact_id=body.artifact_id, assisted=assisted, client_action_id=body.client_action_id)
     return router

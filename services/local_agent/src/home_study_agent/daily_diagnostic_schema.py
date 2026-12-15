@@ -381,7 +381,7 @@ ENUMS['route_template'] = ENUMS['route_template'].union(('/v1/parent/children/{c
 ENUMS['route_template'] = ENUMS['route_template'].union(('/v1/sessions/{session_id}/document-monitor/previews',))
 ENUMS['route_template'] = ENUMS['route_template'].union(('/v1/sessions/{session_id}/document-monitor/previews/{action_id}/resolve',))
 EVENTS = EVENTS.union(tuple('document.preview.' + event for event in (
-    'started', 'saved', 'unconfirmed', 'resolve_saved', 'resolve_retired', 'resolve_source_blocked', 'refresh_due')))
+    'started', 'saved', 'unconfirmed', 'resolve_saved', 'resolve_retired', 'resolve_source_blocked', 'refresh_due', 'region_ready')))
 ERROR_CODES = ERROR_CODES.union(('DOCUMENT_PREVIEW_RESULT_UNCONFIRMED', 'DOCUMENT_PREVIEW_SOURCE_CHANGED',
     'DOCUMENT_PREVIEW_ACTION_CONFLICT', 'DOCUMENT_PREVIEW_RETIRED', 'DOCUMENT_PREVIEW_OCR_FAILED',
     'DOCUMENT_PREVIEW_RESOLUTION_MISMATCH', 'DOCUMENT_OCR_BUSY'))

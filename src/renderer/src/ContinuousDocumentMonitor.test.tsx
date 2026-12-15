@@ -342,6 +342,162 @@ describe('continuous document monitor device lifecycle', () => {
       return vi.spyOn(localApi, 'createDocumentMonitorPreview').mockResolvedValue(warmPreview)
     }
 
+    // The 1280 × 720 feed is sampled at 320 × 180 by the mounted monitor.
+    // Four cells contain illuminated ink, the rest can be in deep shadow.
+    function worksheet(top: number, background = 6, handLeft?: number, print = true) {
+      const width = 320, height = 180, data = new Uint8ClampedArray(width * height * 4)
+      for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+        const lit = x >= 40 && x < 200 && y >= top && y < top + 30
+        const ink = print && lit && x % 10 < 3 && y >= top + 5 && y < top + 23
+        const hand = handLeft !== undefined && x >= handLeft && x < handLeft + 76 && y >= 80 && y < 164
+        const value = ink ? 12 : lit ? 75 : background
+        data.set(hand ? [163, 98, 63, 255] : [value, value, value, 255], (y * width + x) * 4)
+      }
+      return { width, height, data }
+    }
+
+    function readPixels(read: () => ReturnType<typeof worksheet>) {
+      vi.mocked(frameMonitor.extractDocumentFrameFeatures).mockRestore()
+      vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue({
+        drawImage: vi.fn(), getImageData: read
+      } as unknown as CanvasRenderingContext2D)
+    }
+
+    it('uses visible ink for a partial preview when the whole frame fails both light gates', async () => {
+      const preview = prepareWarmPreview()
+      const pixels = worksheet(30)
+      readPixels(() => pixels)
+      const frame = frameMonitor.extractDocumentFrameFeatures(pixels)
+      expect(frame.brightness).toBeLessThan(28)
+      expect(frame.paperRatio).toBeLessThan(.1)
+      const record = vi.fn().mockResolvedValue(undefined)
+      const previous = Object.getOwnPropertyDescriptor(window, 'desktop')
+      Object.defineProperty(window, 'desktop', { configurable: true, value: { recordRendererDiagnostic: record } })
+      try {
+        let view!: ReturnType<typeof render>
+        await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+        await advance(3100)
+        expect(preview).not.toHaveBeenCalled()
+        expect(view.getByText('部分纸面可见')).toBeTruthy()
+        await advance(1400)
+        expect(preview).toHaveBeenCalledOnce()
+        expect(view.getByLabelText('本机待核对预览').textContent).toContain(warmPreview.text)
+        const event = record.mock.calls.map(([item]) => item).find(item => item.event === 'document.preview.region_ready')
+        expect(event.details).toEqual({ count: 4, latency_ms: expect.any(Number) })
+        expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+        expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+        expect(voiceCaptureReference('session', 'child').question_reference).toBeNull()
+        expect(intervention).not.toHaveBeenCalled()
+      } finally {
+        if (previous) Object.defineProperty(window, 'desktop', previous)
+        else Reflect.deleteProperty(window, 'desktop')
+      }
+    })
+
+    it('reads fine print under a dim lamp and notices a single added vertical stroke without re-reading shadows', async () => {
+      const preview = prepareWarmPreview()
+      const pixels = worksheet(30, 18, undefined, false)
+      const mark = (x: number, y: number) => pixels.data.set([11, 11, 11, 255], (y * 320 + x) * 4)
+      for (let y = 30; y < 60; y++) for (let x = 40; x < 200; x++) {
+        // Four cells of warm paper below the formal paper gate. Thin 1px
+        // digits on the even rows/columns missed by a stride-two sampler.
+        pixels.data.set([45, 36, 24, 255], (y * 320 + x) * 4)
+        if ((x % 40 === 6 || x % 40 === 32) && y >= 36 && y <= 52) mark(x, y)
+        if (x % 40 >= 14 && x % 40 <= 24 && y === 44) mark(x, y)
+      }
+      readPixels(() => pixels)
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(22_000)
+      expect(preview).toHaveBeenCalledOnce()
+      for (let y = 38; y <= 50; y++) mark(60, y) // minus becomes plus
+      await advance(2000)
+      expect(preview).toHaveBeenCalledOnce()
+      await advance(2500)
+      expect(preview).toHaveBeenCalledTimes(2)
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+    })
+
+    it('retries an empty partial read when the lamp brightens the same writing, then suppresses duplicates', async () => {
+      const preview = prepareWarmPreview().mockImplementationOnce(async (...args) => ({
+        ...warmPreview, text: '', question_count: 0, client_action_id: args[3]
+      }))
+      let pixels = worksheet(30, 8)
+      readPixels(() => pixels)
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(25_000)
+      expect(preview).toHaveBeenCalledOnce()
+      expect(view.getByLabelText('本机待核对预览').textContent).toContain('这次未读出可核对的文字')
+      expect(view.getByText(/光线改善后会自动重读/)).toBeTruthy()
+      pixels = worksheet(30, 8)
+      for (let i = 0; i < pixels.data.length; i++) if (pixels.data[i] === 75) pixels.data[i] = 104
+      await advance(2400)
+      expect(preview).toHaveBeenCalledOnce()
+      await advance(24_000)
+      expect(preview).toHaveBeenCalledTimes(2)
+      expect(view.getByLabelText('本机待核对预览').textContent).toContain(warmPreview.text)
+      expect(view.queryByText(/光线改善后会自动重读/)).toBeNull()
+      expect(view.getByText(/最近一次本机预览找到 2 道可能的题/)).toBeTruthy()
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+    })
+
+    it('reads through moving occlusion once and waits for newly visible stable ink before reading again', async () => {
+      const preview = prepareWarmPreview()
+      let frames = [worksheet(30, 207, 161), worksheet(30, 207, 242)]
+      readPixels(() => frames[Math.floor(performance.now() / 500) % 2])
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(27_000)
+      expect(preview).toHaveBeenCalledOnce()
+      frames = [worksheet(0, 207, 161), worksheet(0, 207, 242)]
+      await advance(2600)
+      expect(preview).toHaveBeenCalledOnce()
+      await advance(2000)
+      expect(preview).toHaveBeenCalledTimes(2)
+      expect(preview.mock.calls[0][3]).not.toEqual(preview.mock.calls[1][3])
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+    })
+
+    it('does not pool observations across a page change or accept a different frozen page', async () => {
+      const preview = prepareWarmPreview()
+      const first = worksheet(30), second = worksheet(90)
+      let visible = first
+      let lastTick = -1
+      readPixels(() => {
+        const tick = performance.now()
+        if (lastTick === tick) return first // replace only the frozen JPEG's pixels
+        lastTick = tick
+        return visible
+      })
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(2500)
+      visible = second
+      await advance(2100)
+      expect(HTMLCanvasElement.prototype.toDataURL).not.toHaveBeenCalled()
+      await advance(2800)
+      expect(preview).not.toHaveBeenCalled()
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+    })
+
+    it('discards partial samples across a blank shadow, black frames and privacy pause', async () => {
+      const preview = prepareWarmPreview()
+      let pixels = worksheet(30)
+      readPixels(() => pixels)
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(2400)
+      pixels = worksheet(30, 6, undefined, false)
+      await advance(4100)
+      pixels = worksheet(30)
+      await advance(2300)
+      pixels = worksheet(300, 0)
+      await advance(2200)
+      pixels = worksheet(30)
+      await advance(2300)
+      await act(async () => { window.dispatchEvent(new Event('hsc-privacy-pause')) })
+      await advance(4200)
+      expect(preview).not.toHaveBeenCalled()
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+    })
+
     it('renders complementary saved page reads without granting a formal page', async () => {
       const preview = prepareWarmPreview().mockImplementationOnce(async (...args) => ({ ...warmPreview,
         page_draft: { page_token: args[9]!, anchor_preview_id: 'first', merged: true, frame_count: 2, reason: 'matched',

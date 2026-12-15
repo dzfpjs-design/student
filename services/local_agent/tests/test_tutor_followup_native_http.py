@@ -2,12 +2,13 @@
 import json
 from datetime import datetime, timezone
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from home_study_agent.app import create_app
 from home_study_agent.config import Settings
-from home_study_agent.model_gateway import ModelResult
+from home_study_agent.model_gateway import ModelGateway, ModelResult, TUTOR_INDEPENDENT_REPLY
 from test_realtime_native_curriculum import CHILD, KEY, TOKEN, native_voice, propose, signed_post, teach
 
 
@@ -20,6 +21,142 @@ class Gateway:
     async def complete(self, request):
         self.requests.append(request)
         return ModelResult(content='先看具体的关系。', provider='test', model='synthetic', latency_ms=1)
+
+
+@pytest.mark.parametrize('scenario', ['correct', 'assisted', 'revoked', 'math'])
+def test_voice_practice_uses_only_real_assessment_and_retains_review_after_restart(tmp_path, scenario):
+    from home_study_agent.learner_state import project_learner_state
+    from home_study_agent.ordinary_learning_text_projection import TUTOR_KEY, TextProjectionBlocked
+    from home_study_agent.tutor_followup_source import snapshot
+
+    child = 'child-primary-4'
+    if scenario == 'math':
+        subject, question = '数学', '我想自己试一道求速度的题目。'
+        task = {'given': '走一千米用了五分钟。', 'task': '求每分钟走多少米，只列式。'}
+        words, output = '1000÷5。', '一个算式'
+    else:
+        subject, question = '英语', '我想自己试一道英语过去式的题目。'
+        task = {'given': 'I ___ to school yesterday.', 'task': '请填入 go 的过去式。'}
+        words, output = '答案是 went。' + ('这是妈妈教我的。' if scenario == 'assisted' else ''), '一个词'
+    settings = Settings(data_dir=tmp_path, database_path=tmp_path / 'practice.db', session_token=TOKEN,
+                        native_launch_attestation_key=KEY, maintenance_enabled=False, agent_runtime_enabled=True,
+                        model_provider='deepseek', model_base_url='https://school.example/v1',
+                        model_api_key='synthetic-household-token', model_name='deepseek-v4.1-flash', unified_deepseek=True)
+    requests = []
+
+    async def respond(req):
+        messages = json.loads(req.content)['messages']
+        requests.append(messages)
+        if '你核对一次未揭晓答案的独立练习' in messages[0]['content']:
+            assert set(json.loads(messages[1]['content'])) == {'题目', '本次回答'}
+            result = {'verdict': 'correct', 'confidence': 'high', 'task': '1', 'answer': '1'}
+            if scenario == 'revoked':
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app),
+                                             base_url='http://testserver') as parent_client:
+                    changed = await parent_client.put('/v1/parent/privacy', headers={**auth, 'X-HSC-Session': TOKEN},
+                                                      json={'cloud_model_text_allowed': False})
+                    assert changed.status_code == 200, changed.text
+        elif '数学核验器' in messages[0]['content']:
+            result = {'kind': 'guidance', 'source': '1'}
+        elif '独立练习审题员' in messages[0]['content']:
+            result = {'task_check': {'outputs': [output], 'given': '', 'matches_skill': True,
+                                     'self_contained': True, 'grade_appropriate': True, 'ref': 'N1'}}
+        elif '教学呈现核查员' in messages[0]['content']:
+            result = {'turn_fit': {'status': 'aligned'}, 'applicability': 'not_needed', 'reason': 'unsuitable'}
+        elif len(requests) == 1:
+            result = {'teaching_move': 'independent_attempt', 'independent_check': task}
+        else:
+            assert scenario == 'assisted'
+            result = {'blackboard': {'title': '先看时间', 'segments': [{'narration': '先看时间。哪个词表示昨天？',
+                       'blocks': [{'kind': 'question', 'text': '哪个词表示昨天？'}]}]}}
+        return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(result, ensure_ascii=False)},
+                                                      'finish_reason': 'stop'}]})
+
+    def launch():
+        gateway = ModelGateway(settings, transport=httpx.MockTransport(respond))
+        return TestClient(create_app(settings, model_gateway=gateway), client=('127.0.0.1', 50000),
+                          headers={'X-HSC-Session': TOKEN})
+
+    with launch() as client:
+        parent = client.post('/v1/parent/setup', json={'pin': '8264'}).json()
+        auth = {'X-HSC-Parent': parent['parent_token']}
+        assert client.put('/v1/parent/privacy', headers=auth,
+                          json={'cloud_model_text_allowed': True, 'cloud_audio_allowed': True}).status_code == 200
+        session = client.post('/v1/sessions', json={'child_id': child, 'client_action_id': 'practice-session'}).json()
+        sid = session['session_id']
+        root = '/v1/sessions/' + sid
+        lesson = client.post(root + '/tutor', json={'subject': subject, 'question': question,
+                             'hint_level': 4, 'client_action_id': 'practice-task'})
+        assert lesson.status_code == 200, lesson.text
+        assert lesson.json()['output_envelope']['teaching_move'] == 'independent_attempt'
+        identity = native_voice(client, root, 'practice', words, child=child)
+        dispatch = propose(client, root, identity, 'learning.explain', {
+            'subject': subject, 'question_source': 'spoken_request', 'question_relation': 'followup',
+            'support_level': 6})['client_dispatch']
+        assert signed_post(client, root, 'client', {**identity, 'phase': 'claim',
+                           'dispatch_id': dispatch['dispatch_id']})['status'] == 'claimed'
+        payload = {'source_turn_id': lesson.json()['turn_id'], 'question': words,
+                   'client_action_id': dispatch['turn']['action']['tutor_request_action_id']}
+        before = len(requests)
+        response = client.post(root + '/tutor-followup', json=payload)
+        if scenario == 'revoked':
+            assert response.status_code == 409 and len(requests) == before + 1, response.text
+            with client.app.state.repository.database.connect() as c:
+                assert not c.execute('SELECT 1 FROM tutor_turn WHERE client_action_id=?', (payload['client_action_id'],)).fetchone()
+                row = c.execute('SELECT status,error_code FROM model_call WHERE purpose=?', (TUTOR_INDEPENDENT_REPLY,)).fetchone()
+                assert tuple(row) == ('failed', 'TUTOR_SOURCE_AUTHORIZATION_CHANGED')
+            return
+        assert response.status_code == 200, response.text
+        turn = response.json()
+        envelope = turn['output_envelope']
+        assessment = envelope['independent_practice_result']
+        if scenario == 'assisted':
+            assert len(requests) > before + 1 and '哪个词表示昨天' in turn['answer']
+            assert assessment['status'] == 'assisted' and 'next_review_at' not in assessment
+            assert 'presentation_origin' not in envelope
+            return
+        assert len(requests) == before + 1 and '这道题答对了' in turn['answer']
+        assert envelope['presentation_origin'] == 'checked_practice_feedback'
+        assert assessment['status'] == 'correct' and assessment['next_review_at']
+        assert assessment['mastery_update_allowed'] is False
+        receipt = {'capability': 'learning.explain', 'execution_location': 'local_model', 'action_type': 'ask_tutor',
+                   'status': 'completed', 'completed_at': datetime.now(timezone.utc).isoformat(),
+                   'output': {'tutor_turn_id': turn['turn_id'], 'blackboard_present': True}}
+        saved = signed_post(client, root, 'client', {**identity, 'phase': 'complete', 'dispatch_id': dispatch['dispatch_id'],
+            'final_response': turn['answer'], 'tool_status': 'completed', 'result': {'execution_receipt': receipt}})
+        assert saved['execution']['status'] == 'completed'
+    with launch() as client:
+        replay = client.post(root + '/tutor-followup', json=payload)
+        assert replay.status_code == 200 and replay.json()['turn_id'] == turn['turn_id'], replay.text
+        assert len(requests) == before + 1
+        with client.app.state.repository.database.connect() as c:
+            calls = c.execute('SELECT * FROM model_call WHERE session_id=?', (sid,)).fetchall()
+            assert not any(row['purpose'] == 'tutor_hint_level_6' for row in calls)
+            model, = [row for row in calls if row['purpose'] == TUTOR_INDEPENDENT_REPLY]
+            assert model['call_id'] == envelope['request_id'] and model['status'] == 'completed'
+            assert json.loads(model['context_manifest_json'])[TUTOR_KEY]['tutor_turn_id'] == turn['turn_id']
+            source = snapshot(c, session_id=sid, child_id=child, turn_id=turn['turn_id'])
+            assert source['origin_question'] == question and source['answer'] == turn['answer']
+            skills = project_learner_state(c, child_id=child, session_id=sid, subject=subject)['skills']
+            assert len(skills) == 1 and skills[0]['evidence_scope'] == 'single_independent_task'
+            c.execute('SAVEPOINT original_task')
+            c.execute("UPDATE tutor_turn SET question='换了题目。' WHERE turn_id=?", (payload['source_turn_id'],))
+            with pytest.raises(TextProjectionBlocked):
+                snapshot(c, session_id=sid, child_id=child, turn_id=turn['turn_id'])
+            c.execute('ROLLBACK TO original_task')
+            c.execute('RELEASE original_task')
+            c.execute('SAVEPOINT saved_feedback')
+            c.execute('UPDATE tutor_turn SET output_envelope_json=? WHERE turn_id=?',
+                      (json.dumps({**envelope, 'result': '损坏的板书'}), turn['turn_id']))
+            with pytest.raises(TextProjectionBlocked):
+                snapshot(c, session_id=sid, child_id=child, turn_id=turn['turn_id'])
+            c.execute('ROLLBACK TO saved_feedback')
+            c.execute('RELEASE saved_feedback')
+            c.execute("UPDATE model_call SET status='failed' WHERE call_id=?", (model['call_id'],))
+            with pytest.raises(TextProjectionBlocked):
+                snapshot(c, session_id=sid, child_id=child, turn_id=turn['turn_id'])
+            changed = project_learner_state(c, child_id=child, session_id=sid, subject=subject)['skills']
+            assert all(skill['evidence_scope'] != 'single_independent_task' for skill in changed)
 
 
 @pytest.mark.parametrize('source_level', [3, 6])

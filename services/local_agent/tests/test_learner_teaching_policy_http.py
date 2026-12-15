@@ -9,25 +9,53 @@ from home_study_agent.app import create_app
 from home_study_agent.config import Settings
 from home_study_agent.model_gateway import ModelGateway
 from test_tutor_teaching_notes_http import ask, switch
+from test_realtime_native_curriculum import KEY
 
 
-@pytest.mark.parametrize("invalid_first_demo", [False, True])
-def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_path, invalid_first_demo):
+def follow(client,sid,previous,words,key):
+    from test_realtime_native_curriculum import native_voice,propose,signed_post
+    root='/v1/sessions/'+sid
+    identity=native_voice(client,root,key,words,child='child-primary-4')
+    dispatch=propose(client,root,identity,'learning.explain',{
+        'subject':'数学','question_source':'spoken_request','question_relation':'followup','support_level':6})['client_dispatch']
+    assert signed_post(client,root,'client',{**identity,'phase':'claim','dispatch_id':dispatch['dispatch_id']})['status']=='claimed'
+    payload={'source_turn_id':previous['turn_id'],'question':words,'client_action_id':dispatch['turn']['action']['tutor_request_action_id']}
+    return client.post(root+'/tutor-followup',json=payload)
+
+
+@pytest.mark.parametrize("case", ['normal', 'retry_demo', 'reject_task', 'uncertain'])
+def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_path, case):
+    invalid_first_demo, rejected_task = case == 'retry_demo', case == 'reject_task'
     generators = []
     guided_attempts = []
     words = '这道题是妈妈教了我才写的。'
     note = dict(topic='路程如何平均分', observed=words, move='先看一份是哪段路',
-                uncertainty='还要核对独立列式', next_check='请孩子自己指出一个时间单位走了多远')
+                uncertainty='还要核对独立列式', next_check='请孩子独立列式，并解释为什么选择这个除数')
     settings = Settings(data_dir=tmp_path, database_path=tmp_path/'state.db', session_token='synthetic',
         model_provider='deepseek', model_base_url='https://school.example/v1', model_api_key='synthetic-household-token',
-        model_name='deepseek-v4.1-flash', unified_deepseek=True, maintenance_enabled=False)
+        model_name='deepseek-v4.1-flash', unified_deepseek=True, maintenance_enabled=False,
+        native_launch_attestation_key=KEY, agent_runtime_enabled=True)
 
     def respond(req):
         messages = json.loads(req.content)['messages']
-        if '数学核验器' in messages[0]['content']:
+        if '你核对的是示范' in messages[0]['content'] or '你核对一次未揭晓' in messages[0]['content']:
+            result = {'verdict':'correct','confidence':'medium' if case == 'uncertain' else 'high',
+                      'task':'1','answer':'1'}
+        elif '独立练习审题员' in messages[0]['content']:
+            assert '路程如何平均分' in json.loads(messages[1]['content'])['本次独立检查的目标']
+            result = {'task_check': {'outputs':['一个算式'], 'given':'', 'matches_skill':not rejected_task,
+                                     'self_contained':True, 'grade_appropriate':True, 'ref':'N1'}}
+        elif '撤掉提示' in messages[0]['content']:
+            result = {'teaching_move':'independent_attempt','independent_check':{
+                'given':'小月走了800米，用了4分钟。','task':'求每分钟走多少米，只列式。'}}
+        elif '数学核验器' in messages[0]['content']:
             result = {'kind':'guidance', 'source':'1'}
         elif '教学呈现核查员' in messages[0]['content']:
             result = {'turn_fit':{'status':'aligned'}, 'applicability':'not_needed', 'reason':'unsuitable'}
+        elif '只追问一个有助澄清意思的问题' in messages[0]['content']:
+            result = {'teaching_move':'probe', 'teaching_note':dict(note, topic='三格与总路程',
+                      observed='三格加起来才是全部路程。'), 'blackboard': {'title':'再看一下',
+                      'segments':[{'narration':'你指哪三格？','blocks':[{'kind':'question','text':'你指哪三格？'}]}]}}
         elif 'guided_step' in messages[0]['content']:
             generators.append(messages)
             guided_attempts.append(True)
@@ -50,7 +78,8 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
 
     with launch() as client:
         parent = client.post('/v1/parent/setup', json={'pin':'3297'}).json()['parent_token']
-        client.put('/v1/parent/privacy', headers={'X-HSC-Parent':parent}, json={'cloud_model_text_allowed':True}).raise_for_status()
+        client.put('/v1/parent/privacy', headers={'X-HSC-Parent':parent}, json={'cloud_model_text_allowed':True,
+                   'cloud_audio_allowed':True}).raise_for_status()
         sid = client.post('/v1/sessions', json={'child_id':'child-primary-4','client_action_id':'start-pacing'}).json()['session_id']
         first = ask(client, sid, '数学', '路程怎么平均分？'+words, 'state-policy-first')
         assert 'learner_teaching_policy' not in first['output_envelope']
@@ -66,3 +95,52 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
         assert len(guided_attempts) == (2 if invalid_first_demo else 1)
         assert applied['basis'] not in json.dumps(generators[-1])
         assert ask(client,current,'数学','开始上数学课','state-policy-reopened')['turn_id'] == resumed['turn_id']
+        assert resumed['output_envelope']['teaching_move'] == 'guided_attempt'
+        assert '先用一个图示' in generators[-1][0]['content']
+        practice = follow(client, current, resumed, '三格加起来才是全部路程。', 'guided-correct')
+        assert practice.status_code == 200, practice.text
+        practice = practice.json()
+        env = practice['output_envelope']
+        assert 'independent_practice_result' not in env
+        if case == 'uncertain':
+            assert env['guided_practice_result']['status'] == 'uncertain'
+            assert 'practice_target_note' not in env
+            with client.app.state.repository.database.connect() as c:
+                pending = list(c.execute("""SELECT note_id FROM lesson_teaching_note
+                    WHERE child_id=? AND is_pending=1 AND superseded_by IS NULL""", ('child-primary-4',)))
+                assert [r[0] for r in pending] == [resumed['output_envelope']['guided_target_note']]
+            return
+        assert env['guided_practice_result']['status'] == 'correct'
+        assert 'next_review_at' not in env['guided_practice_result']
+        if rejected_task:
+            assert '800' not in practice['answer'] and '跟着示范' in practice['answer']
+            assert env['presentation_origin'] == 'checked_guided_feedback'
+            assert 'teaching_move' not in env and 'practice_target_note' not in env
+        else:
+            assert '800' in practice['answer'] and env['teaching_move'] == 'independent_attempt'
+            assert env['practice_target_note'] == resumed['output_envelope']['guided_target_note']
+    with launch() as client:
+        from home_study_agent.learner_state import project_learner_state
+        def skill():
+            with client.app.state.repository.database.connect() as c:
+                return project_learner_state(c, child_id='child-primary-4', subject='数学')['skills'][0]
+        assert skill()['counts']['independent_correct'] == 0
+        if rejected_task:
+            from home_study_agent.tutor_followup_source import snapshot
+            with client.app.state.repository.database.connect() as c:
+                source = snapshot(c, session_id=current, child_id='child-primary-4', turn_id=practice['turn_id'])
+                assert 'independent_task' not in source and 'guided_task' not in source
+                assert source['answer'] == practice['answer']
+            return
+        reply = follow(client, current, practice, '800÷4。', 'guided-independent')
+        assert reply.status_code == 200, reply.text
+        assert reply.json()['output_envelope']['independent_practice_result']['next_review_at']
+        assert skill()['counts']['independent_correct'] == 1
+    with launch() as client:
+        from home_study_agent.teaching_notes import check_goal
+        with client.app.state.repository.database.connect() as c:
+            saved, = c.execute("""SELECT content_json FROM lesson_teaching_note
+                                  WHERE child_id=? AND is_pending=1 AND superseded_by IS NULL""",
+                               ('child-primary-4',)).fetchall()
+        goal = check_goal(json.loads(saved[0]))
+        assert '只列式' in goal and '解释为什么选择这个除数' in goal and '尚未核对' in goal

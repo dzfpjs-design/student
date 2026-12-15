@@ -311,6 +311,16 @@ def _current_lesson_minutes(c, row):
     return row['minutes_per_lesson']
 
 
+def _recorded_results(day):
+    results = json.loads(day['results_json'] or '[]')
+    for result in results:
+        # Sheets completed before a child could explicitly declare independence
+        # stored true for every unchecked box. Preserve the original record.
+        if result['independent'] is True and not result.get('independence_confirmed'):
+            result['independent'] = None
+    return results
+
+
 def _view(c,row):
     from .course_learning_state import choices, family_view
     plan={key:row[key] for key in ('plan_id','child_id','title','grade','subject','semester','edition','start_date',
@@ -319,11 +329,12 @@ def _view(c,row):
     days=[]
     for day in c.execute('SELECT * FROM proactive_plan_day WHERE plan_id=? ORDER BY day_number',(row['plan_id'],)).fetchall():
         state='completed' if day['completed_at'] else ('current' if day['day_number']==row['current_day'] else 'upcoming')
-        results=json.loads(day['results_json'] or '[]')
-        outcomes={'correct_independent':0,'correct_assisted':0,'incorrect':0,'partial':0}
+        results=_recorded_results(day)
+        outcomes={'correct_independent':0,'correct_assisted':0,'correct_unconfirmed':0,'incorrect':0,'partial':0}
         for answer in results:
             label=answer['judgement']
-            if label=='correct': label='correct_independent' if answer['independent'] else 'correct_assisted'
+            if label=='correct':
+                label={True:'correct_independent', False:'correct_assisted', None:'correct_unconfirmed'}[answer['independent']]
             outcomes[label]+=1
         minutes = day['completed_minutes_planned'] or (current_minutes if state=='current' else row['minutes_per_lesson'])
         days.append({'lesson_minutes': minutes, 'completed_minutes_planned':day['completed_minutes_planned'],'outcome_counts':outcomes,
@@ -539,7 +550,8 @@ def _apply_results(weak, by_id, results):
         checks=[r for r in results if r['node_id']==key]
         if not checks:
             continue
-        attempted_levels = {r.get('level') for r in checks}
+        attempted_levels = {r.get('level') for r in checks
+                            if r['independent'] is not None or r['judgement'] != 'correct'}
         findings = [finding for finding in weak.get(key,{}).get('weak_at',[])
                     if finding['level'] not in attempted_levels]
         if not findings and all(r['independent'] and r['judgement']=='correct' for r in checks):
@@ -550,7 +562,9 @@ def _apply_results(weak, by_id, results):
                 continue
             level=check.get('level')
             if level in ('基础题','变式题','提高题'):
-                kind=check['judgement'] if check['judgement']!='correct' else 'needed_help'
+                kind=check['judgement']
+                if kind == 'correct':
+                    kind = 'unconfirmed' if check['independent'] is None else 'needed_help'
                 observation={'level':level,'kind':kind}
                 if observation not in findings:
                     findings.append(observation)
@@ -566,13 +580,17 @@ def record_day_result(c,*,child_id,session_id,plan_id,day_number,results):
                         include_learning_state=False)
     by_id={goal['node_id']:goal for goal in context['goals']+context['review_goals']}
     _need(isinstance(results,list) and bool(results) and all(isinstance(r,dict) and r.get('node_id') in by_id
-          and r.get('judgement') in ('correct','incorrect','partial') and type(r.get('independent')) is bool for r in results)
+          and r.get('judgement') in ('correct','incorrect','partial') and 'independent' in r
+          and (r['independent'] is None or type(r['independent']) is bool) for r in results)
           and {r['node_id'] for r in results}==set(by_id),'PLAN_PRACTICE_REQUIRED','请先核对本节所有目标的作答。')
     row=_owned(c,child_id,plan_id)
     weak={goal['node_id']:goal for goal in json.loads(row['weak_json'])}
     _need(all(r.get('level') is None or r['level'] in ('基础题','变式题','提高题') for r in results),
           'PLAN_PRACTICE_REQUIRED','练习类型无效，请重新核对。')
     results=[{key:r[key] for key in ('node_id','judgement','independent','level') if key in r} for r in results]
+    for result in results:
+        if result['independent'] is True:
+            result['independence_confirmed'] = True
     _apply_results(weak,by_id,results)
     c.execute('UPDATE proactive_plan_day SET results_json=?,completed_at=?,completed_minutes_planned=? WHERE plan_id=? AND day_number=?',
               (_json(results),_now(),context['minutes_per_lesson'],plan_id,day_number))
@@ -599,9 +617,13 @@ def export_course_data(c, child):
     rows = list(c.execute('SELECT * FROM proactive_plan WHERE child_id=? ORDER BY rowid',(child,)))
     data={'courses':[_view(c,row) for row in rows]}
     if _table(c,'proactive_practice_item'):
-        data['practice_items']=[{k:row[k] for k in ('item_id','plan_id','day_number','position','level','node_id',
-            'question','answer','judgement','feedback','independent','artifact_ref')} for row in
-            c.execute('SELECT * FROM proactive_practice_item WHERE child_id=? ORDER BY plan_id,day_number,position',(child,))]
+        from .proactive_practice import answer_independence
+        data['practice_items']=[]
+        for row in c.execute('SELECT * FROM proactive_practice_item WHERE child_id=? ORDER BY plan_id,day_number,position',(child,)):
+            entry={k:row[k] for k in ('item_id','plan_id','day_number','position','level','node_id',
+                                      'question','answer','judgement','feedback','artifact_ref')}
+            entry['independent']=answer_independence(row)
+            data['practice_items'].append(entry)
         data['practice_batches']=[dict(row) for row in c.execute('SELECT plan_id,day_number,state FROM proactive_practice_batch WHERE child_id=?',(child,))]
         data['paper_captures']=[dict(row) for row in c.execute('SELECT artifact_id,item_id,session_id,revision FROM proactive_practice_capture WHERE child_id=?',(child,))]
     return data
@@ -627,7 +649,7 @@ def purge_course_data(c, child, scope, artifact_id=None):
         for day in c.execute('SELECT * FROM proactive_plan_day WHERE plan_id=? ORDER BY day_number',(key,)):
             by_id.update({g['node_id']:g for g in json.loads(day['goals_json'])})
             if day['day_number']>=first: continue
-            results=json.loads(day['results_json'] or '[]')
+            results=_recorded_results(day)
             _apply_results(weak,by_id,results)
         c.execute('DELETE FROM proactive_practice_batch WHERE plan_id=? AND day_number>=?',(key,first))
         c.execute("""UPDATE proactive_plan_day SET results_json=NULL,completed_at=NULL,completed_minutes_planned=NULL,
@@ -638,6 +660,7 @@ def purge_course_data(c, child, scope, artifact_id=None):
     columns={row[1] for row in c.execute('PRAGMA table_info(proactive_practice_item)')}
     if 'pending_artifact_ref' in columns:
         c.execute("""UPDATE proactive_practice_item SET pending_artifact_ref=NULL,pending_answer=NULL,pending_assisted=NULL,
+                     validation_json=json_remove(validation_json,'$.pending_independent'),
                      pending_session=NULL,answer_claim=NULL,answer_lease=NULL
                      WHERE child_id=? AND pending_artifact_ref IS NOT NULL AND (? IS NULL OR pending_artifact_ref=?)""",
                   (child,artifact_id,artifact_id))

@@ -307,6 +307,40 @@ def _tutor_version(tutor):
         'status','hint_level','parent_turn_id','ocr_confirmation_id','output_envelope_json','client_action_id','created_at')})
 
 
+def _tutor_call_matches(c, tutor, model, envelope):
+    """Only a positive, task-bound assessment can stand in for a teaching generation."""
+    from .model_gateway import TUTOR_INDEPENDENT_REPLY
+    if model['purpose'] == 'tutor_hint_level_' + str(tutor['hint_level']):
+        return 'presentation_origin' not in envelope
+    guided = envelope.get('presentation_origin') == 'checked_guided_feedback'
+    if guided and 'independent_practice_result' in envelope:
+        return False
+    receipt = envelope.get('guided_practice_result' if guided else 'independent_practice_result')
+    source = envelope.get('ordinary_followup_source')
+    versions = ('guided_reply_v1',) if guided else ('independent_reply_v2', 'independent_reply_v3')
+    valid = (model['purpose'] == TUTOR_INDEPENDENT_REPLY and model['prompt_version'] in versions
+            and model['verification_status'] == tutor['verification_status'] == 'formative_task_answer_checked'
+            and model['safety_status'] == tutor['safety_status'] == 'passed'
+            and (guided or envelope.get('presentation_origin') == 'checked_practice_feedback')
+            and not envelope.get('teaching_move') and not envelope.get('needs_lesson_subject')
+            and isinstance(receipt, dict) and receipt.get('status') == 'correct'
+            and receipt.get('confidence') == 'high' and receipt.get('mastery_update_allowed') is False
+            and isinstance(source, dict) and isinstance(source.get('turn_id'), str)
+            and bool(source['turn_id']) and source['turn_id'] == receipt.get('source_turn_id'))
+    result = envelope.get('result')
+    if (not valid or not isinstance(result, dict) or not isinstance(result.get('blackboard'), dict)
+            or _questions(tutor) is not None):
+        return False
+    # A checked answer never authorizes another question of its own. A withdrawn
+    # or changed task also invalidates the feedback derived from it.
+    prior = c.execute("""SELECT * FROM tutor_turn WHERE turn_id=? AND child_id=? AND session_id=? AND subject=?
+                         AND status='completed' AND safety_status='passed' AND ocr_confirmation_id IS NULL""",
+                      (source['turn_id'], tutor['child_id'], tutor['session_id'], tutor['subject'])).fetchone()
+    return bool(prior and source.get('source_sha256') == _tutor_version(prior)
+                and _decode(prior['output_envelope_json']).get('teaching_move') == (
+                    'guided_attempt' if guided else 'independent_attempt'))
+
+
 def record_tutor_source(c, tutor_turn_id, request, question_target, privacy_snapshot):
     """Actual ModelRequest/accepted Tutor hook; it never mutates that request."""
     tutor = c.execute('SELECT * FROM tutor_turn WHERE turn_id=?', (tutor_turn_id,)).fetchone()
@@ -317,8 +351,9 @@ def record_tutor_source(c, tutor_turn_id, request, question_target, privacy_snap
     proof = None
     try:
         _require(_privacy(c) == privacy_snapshot and _time(privacy_snapshot['updated_at']) <= _time(model['created_at']), 'tutor_consent_changed')
+        envelope = _decode(tutor['output_envelope_json'])
         _require(model['status'] == 'completed' and model['purpose'] == request.request_type
-                 and request.request_type == 'tutor_hint_level_' + str(tutor['hint_level'])
+                 and _tutor_call_matches(c, tutor, model, envelope)
                  and request.child_id == tutor['child_id'] == model['child_id']
                  and request.session_id == tutor['session_id'] == model['session_id'], 'actual_tutor_request_required')
         _require((request.context_manifest.get('privacy_transform') or {}).get('transmitted') is True
@@ -329,7 +364,6 @@ def record_tutor_source(c, tutor_turn_id, request, question_target, privacy_snap
                  and question_target.get('reason_code') == 'no_explicit_question_reference'
                  and question_target.get('question_content_cloud_blocked') is False
                  and not question_target.get('binding'), 'private_or_typed_tutor_source')
-        envelope = _decode(tutor['output_envelope_json'])
         _require(envelope.get('request_id') == request.request_id and not _material({k:v for k,v in envelope.items() if k != 'local_teaching_control'}), 'tutor_result_local_or_changed')
         names = _known_family_names(c)
         _plain(tutor['question'], names); q = _questions(tutor)
@@ -385,7 +419,7 @@ def _source(c, reference, cache=None):
         _require(type(proof) is dict and set(proof) == expected and type(proof['version']) is int and proof['version'] == 1
                  and proof['policy'] == 'actual_tutor_text_source_v1' and proof['call_id'] == model['call_id']
                  and proof['tutor_turn_id'] == tid and proof['source_sha256'] == _tutor_version(tutor)
-                 and model['purpose'] == 'tutor_hint_level_' + str(tutor['hint_level'])
+                 and _tutor_call_matches(c, tutor, model, envelope)
                  and proof['model_identity'] == {k:model[k] for k in ('purpose','prompt_version','policy_version','knowledge_version')}
                  and proof['admitted_privacy_sha256'] == _hash(_decode(model['context_manifest_json']).get('privacy_transform'))
                  and proof['privacy'] == _privacy(c) and proof['privacy'] == policy['privacy']

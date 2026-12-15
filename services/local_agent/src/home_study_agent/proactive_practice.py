@@ -18,6 +18,7 @@ from .ordinary_learning_text_projection import _known_family_names, _plain, _pri
 from .privacy_operation_receipt import generation
 from .proactive_plan import PlanError, day_context, record_day_result, _now
 from .course_learning_state import MOVES
+from .tutor_independent_reply import _current_help_disclosure, _passages
 
 SCOPE = 'proactive_course_practice_v2'
 SCHEMA = """
@@ -54,6 +55,31 @@ def _json(value):
 
 def _hash(value):
     return hashlib.sha256(_json(value).encode()).hexdigest()
+
+
+def _answer_hash(fields, reported_assisted, independent):
+    # Keep the original request distinct from evidence established during grading.
+    return _hash([*fields, {'reported_assisted': reported_assisted, 'independent': independent}])
+
+
+def saved_answer_hash(row, validation):
+    fields = [row['child_id'], row['submit_session'], row['plan_id'], row['day_number'],
+              row['item_id'], row['answer'], row['artifact_ref']]
+    if 'reported_assisted' in validation:
+        return _answer_hash(fields, validation['reported_assisted'], row['independent'])
+    return _hash([*fields, not bool(row['independent'])])
+
+
+def answer_independence(row):
+    if not row['judgement']:
+        return None
+    if row['independent'] == 0 or _current_help_disclosure(_passages(row['answer'] or '')):
+        return False
+    check = json.loads(row['validation_json']).get('answer_check', {})
+    # A historical 1 came from both unmarked and explicitly independent answers.
+    if row['independent'] == 1 and check.get('reported_assisted') is False:
+        return True
+    return None
 
 
 def _day(c, scope):
@@ -238,19 +264,21 @@ class ProactivePractice:
             items = []
             for row in rows:
                 entry = {k:row[k] for k in ('item_id','position','level','node_id','question','judgement','feedback')}
-                layout = json.loads(row['validation_json']).get('workload')
+                validation = json.loads(row['validation_json'])
+                layout = validation.get('workload')
                 if layout:
                     time_budget = layout['time_budget']
                     entry.update(estimated_minutes=layout['estimated_minutes'], answer_lines=layout['answer_lines'])
                 if row['judgement']:
                     entry['reviewed_answer'] = row['answer']
-                    entry['independent'] = bool(row['independent'])
+                    entry['independent'] = answer_independence(row)
                     entry['answer_source'] = 'paper' if row['artifact_ref'] else 'typed'
                 elif row['pending_answer'] and row['pending_session'] == session_id:
                     # A photographic transcript follows the media authorization of its bound artifact.
                     if not row['pending_artifact_ref'] or self._read_capture(c,scope,row['item_id'],row['pending_artifact_ref'],required=False):
                         entry['pending_answer'] = row['pending_answer']
-                        entry['pending_assisted'] = bool(row['pending_assisted'])
+                        entry['pending_assisted'] = (True if row['pending_assisted'] else
+                            False if validation.get('pending_independent') is True else None)
                 entry['worksheet_ref'] = _sheet_ref(row['item_id'])
                 entry['status'] = 'answered' if row['judgement'] else 'ready'
                 capture = c.execute("""SELECT artifact_id FROM proactive_practice_capture WHERE item_id=? AND session_id=?
@@ -312,7 +340,7 @@ class ProactivePractice:
                 request_id = 'course-worksheet:'+claim+':'+str(start)
                 material = {'grade':day['grade'],'subject':day['subject'],'lesson_number':day_number,
                             'targets':[{'stage':stage,'知识点':g['title'],'层次':level, 'task_index':start+i+1,
-                                         '预计分钟':slots[start+i]['estimated_minutes'], '书写行数':slots[start+i]['answer_lines'], '复测': [w['kind'] for w in g.get('weak_at',[]) if w.get('level')==level and w.get('kind') in ('incorrect','partial','needed_help')]}
+                                         '预计分钟':slots[start+i]['estimated_minutes'], '书写行数':slots[start+i]['answer_lines'], '复测': [w['kind'] for w in g.get('weak_at',[]) if w.get('level')==level and w.get('kind') in ('incorrect','partial','needed_help','unconfirmed')]}
                                        for i,(stage,(g,level)) in enumerate(zip(stages,part))]}
                 for i, target in enumerate(material['targets'], start):
                     if i in focus_at:
@@ -460,9 +488,9 @@ class ProactivePractice:
             return out
 
     async def answer(self, *, child_id, session_id, plan_id, day_number, item_id, answer, client_action_id,
-                     artifact_id=None, assisted=False):
+                     artifact_id=None, assisted=None):
         _key(client_action_id)
-        if type(assisted) != bool or not isinstance(answer,str) or not 1 <= len(answer.strip()) <= 4000:
+        if (assisted is not None and type(assisted) is not bool) or not isinstance(answer,str) or not 1 <= len(answer.strip()) <= 4000:
             raise ProactivePracticeError('PRACTICE_ANSWER_INVALID',422)
         answer = answer.strip()
         scope = dict(child_id=child_id,session_id=session_id,plan_id=plan_id,day_number=day_number)
@@ -488,13 +516,20 @@ class ProactivePractice:
 
     async def _evaluate(self,scope,item_id,answer,client_action_id,artifact_id,assisted,claim):
         child_id,session_id,plan_id,day_number = (scope[k] for k in ('child_id','session_id','plan_id','day_number'))
-        digest = _hash([child_id,session_id,plan_id,day_number,item_id,answer,artifact_id,assisted])
+        fields = [child_id,session_id,plan_id,day_number,item_id,answer,artifact_id]
         def replay(c):
             row = c.execute('SELECT * FROM proactive_practice_item WHERE child_id=? AND submit_key=?',
                             (child_id,client_action_id)).fetchone()
             if not row:
                 return None
-            if row['submit_hash'] != digest:
+            saved = json.loads(row['validation_json']).get('answer_check', {})
+            reported = saved.get('reported_assisted', not bool(row['independent']))
+            # Replaying an earlier request with an omitted default is read-only.
+            # It can never turn an unverified answer into an independent one.
+            if (fields != [row['child_id'],row['submit_session'],row['plan_id'],row['day_number'],
+                           row['item_id'],row['answer'],row['artifact_ref']]
+                    or (assisted is not reported and not (assisted is None and reported is False))
+                    or row['submit_hash'] != saved_answer_hash(row, saved)):
                 raise ProactivePracticeError('PRACTICE_ACTION_CONFLICT')
             return self._answer_view(c,scope,row)
         def source(c):
@@ -524,11 +559,20 @@ class ProactivePractice:
             # differing text/paragraph may be an equivalent solution; send to the review path.
             exact = reference.get('exact_answers')
             local = _compare(answer,exact,question,'paper' if artifact_id else 'typed') if exact else None
-            c.execute('UPDATE proactive_practice_item SET pending_answer=?,pending_artifact_ref=?,pending_assisted=?,pending_session=? WHERE item_id=?',
-                      (answer,artifact_id,int(assisted),session_id,item_id))
+            # Retrying with only the final number must not erase an earlier
+            # disclosure of help on this same worksheet item.
+            helped = bool(row['pending_assisted'] or assisted or _current_help_disclosure(_passages(answer)))
+            independent = 0 if helped else 1 if assisted is False else None
+            digest = _answer_hash(fields, assisted, independent)
+            validation = json.loads(row['validation_json'])
+            validation['pending_independent'] = independent == 1
+            pending_validation = _json(validation)
+            c.execute('''UPDATE proactive_practice_item SET pending_answer=?,pending_artifact_ref=?,
+                      pending_assisted=?,pending_session=?,validation_json=? WHERE item_id=?''',
+                      (answer,artifact_id,True if helped else assisted,session_id,pending_validation,item_id))
             c.commit()
             receipt = _receipt(c,scope,day_context(c, **scope, include_learning_state=False)) if local is None else None
-            material_hash = _hash([row['question'],row['reference_json'],row['validation_json']])
+            material_hash = _hash([row['question'],row['reference_json'],pending_validation])
         def fresh(c):
             self._guard(scope,receipt)(c)
             row = source(c)
@@ -561,7 +605,8 @@ class ProactivePractice:
                     judgement = 'partial'
             except UncertainReview:
                 # No conclusion and no schedule change. Leave the saved questions and OCR available.
-                return dict(item_id=item_id,judgement='needs_review',feedback='这次还不能可靠判读，请核对作答或补充解题步骤。',day_completed=False)
+                return dict(item_id=item_id,judgement='needs_review',pending_assisted=True if helped else assisted,
+                            feedback='这次还不能可靠判读，请核对作答或补充解题步骤。',day_completed=False)
         else:
             judgement = 'correct' if local else 'incorrect'
             feedback = '这道题的结果正确。' if local else '这次结果和题目要求不一致。请核对列式与最后一步计算。'
@@ -572,18 +617,18 @@ class ProactivePractice:
             if previous:
                 return previous
             fresh(c)
-            validation = json.loads(row['validation_json'])
+            validation.pop('pending_independent')
             validation['answer_check'] = {'method':'two_assessments' if local is None else 'local_exact','checks':checks,
-                                          'calls':model_calls,'submitted_at':_now()}
+                                          'calls':model_calls,'submitted_at':_now(), 'reported_assisted':assisted}
             c.execute("""UPDATE proactive_practice_item SET answer=?,judgement=?,feedback=?,independent=?,
                       submit_session=?,submit_key=?,submit_hash=?,artifact_ref=?,validation_json=?,
                       pending_answer=NULL,pending_artifact_ref=NULL,pending_assisted=NULL,pending_session=NULL WHERE item_id=?""",
-                      (answer,judgement,feedback,int(not assisted),session_id,client_action_id,digest,artifact_id,_json(validation),item_id))
-            rows = list(c.execute("""SELECT node_id,judgement,independent,position,level FROM proactive_practice_item
+                      (answer,judgement,feedback,independent,session_id,client_action_id,digest,artifact_id,_json(validation),item_id))
+            rows = list(c.execute("""SELECT node_id,judgement,independent,position,level,answer,validation_json FROM proactive_practice_item
                       WHERE plan_id=? AND day_number=? AND child_id=? ORDER BY position""",(plan_id,day_number,child_id)))
             if all(r['judgement'] for r in rows):
                 record_day_result(c,**scope,results=[dict(node_id=r['node_id'],judgement=r['judgement'],
-                    independent=bool(r['independent']),level=r['level'],position=r['position']) for r in rows])
+                    independent=answer_independence(r),level=r['level'],position=r['position']) for r in rows])
                 c.execute("UPDATE proactive_practice_batch SET state='done' WHERE plan_id=? AND day_number=? AND child_id=?",
                           (plan_id,day_number,child_id))
             out = self._answer_view(c,scope,_item(c,scope,item_id))
@@ -593,4 +638,5 @@ class ProactivePractice:
     @staticmethod
     def _answer_view(c, scope, row):
         return dict(item_id=row['item_id'],judgement=row['judgement'],feedback=row['feedback'],
+                    independent=answer_independence(row),
                     day_completed=_batch(c,scope)['state']=='done')

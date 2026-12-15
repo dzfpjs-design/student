@@ -9,7 +9,7 @@ import json
 
 from .ordinary_learning_text_projection import (
     TUTOR_KEY, TextProjectionBlocked, _decode, _hash, _known_family_names,
-    _material, _plain, _privacy, _tutor_version,
+    _material, _plain, _privacy, _tutor_call_matches, _tutor_version,
 )
 from .teaching_presentation_scope import replaced_by_question
 
@@ -47,7 +47,7 @@ def snapshot(connection, *, session_id: str, child_id: str, turn_id: str, replay
                  and proof.get('call_id') == model['call_id'] and proof.get('tutor_turn_id') == turn_id
                  and proof.get('child_id') == child_id and proof.get('session_id') == session_id
                  and proof.get('subject') == row['subject']
-                 and model['purpose'] == f"tutor_hint_level_{row['hint_level']}"
+                 and _tutor_call_matches(connection, row, model, envelope)
                  and proof.get('model_identity') == {k: model[k] for k in ('purpose','prompt_version','policy_version','knowledge_version')}
                  and proof.get('source_sha256') == _tutor_version(row)
                  and proof.get('privacy') == _privacy(connection)
@@ -77,4 +77,6 @@ def snapshot(connection, *, session_id: str, child_id: str, turn_id: str, replay
             **({'review_course_lesson': envelope['review_course_lesson']} if 'review_course_lesson' in envelope else {}),
             **({'independent_task': answer, 'practice_target_note': envelope.get('practice_target_note')}
                if envelope.get('teaching_move') == 'independent_attempt' else {}),
+            **({'guided_task': answer, 'guided_target_note': envelope.get('guided_target_note')}
+               if envelope.get('teaching_move') == 'guided_attempt' else {}),
             'privacy_sha256': _hash(proof['privacy'])}

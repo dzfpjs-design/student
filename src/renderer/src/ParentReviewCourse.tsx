@@ -87,7 +87,9 @@ function History({plans}:{plans:ReviewCourse[]}){
   return <section><h3>完成记录</h3>{rows.length?<ul className="course-log">{rows.map(({plan,day})=><li key={plan.plan_id+'/'+day.day_number}>
     <strong>{dateValue(day.completed_at!)} · {plan.title} · 第 {day.day_number} 课</strong><p>{title(day)}</p>
     <small>原排 {day.original_date}{day.completed_minutes_planned?' · 当时安排 '+day.completed_minutes_planned+' 分钟':''}</small>
-    {day.outcome_counts&&<small>独立答对 {day.outcome_counts.correct_independent} 题 · 提示后答对 {day.outcome_counts.correct_assisted} 题 · 需巩固 {day.outcome_counts.incorrect+(day.outcome_counts.partial??0)} 题</small>}
+    {day.outcome_counts&&<small>独立答对 {day.outcome_counts.correct_independent} 题 · 提示后答对 {day.outcome_counts.correct_assisted} 题
+      {!!day.outcome_counts.correct_unconfirmed&&<> · 答对但独立性待核对 {day.outcome_counts.correct_unconfirmed} 题</>}
+      {' · '}需巩固 {day.outcome_counts.incorrect+(day.outcome_counts.partial??0)} 题</small>}
   </li>)}</ul>:<p>上完课并提交练习后，可以在这里看到实际完成日期。</p>}</section>
 }
 
@@ -149,7 +151,7 @@ export function ParentReviewCourse({childId}:{childId:string}){
       {plan.status!=='completed'&&<><button onClick={()=>setForm('edit')}>编辑课程</button>
         <button disabled={!!pending} onClick={()=>change(plan,{operation:plan.status==='paused'?'resume':'pause'})}>{plan.status==='paused'?'恢复课程':'暂停课程'}</button></>}</div>
       <h3>{plan.title}</h3><p>{plan.edition} · {plan.subject}{plan.semester} · {labels[status(plan,today)]} · 已完成 {plan.completed_days}/{plan.total_days} 课</p>
-      {plan.weak_goals?.length>0&&<p>下次加强 · {plan.weak_goals.map(g=>g.title).join('、')}</p>}
+      {plan.weak_goals?.length>0&&<p>下次再试 · {plan.weak_goals.map(g=>g.title).join('、')}</p>}
       <p>截至今天应上 {plan.days.filter(d=>d.scheduled_date<=today).length} 课 · 实际上完 {plan.completed_days} 课。</p>
       {!!plan.coverage?.unmatched_chapters.length && <p>以下单元已排入课表，讲解与练习的知识点仍待匹配：{plan.coverage.unmatched_chapters.join('、')}。</p>}
       <ol className="course-log">{plan.days.map(d=><li key={d.day_number}><b>{d.scheduled_date} · 第 {d.day_number} 课 · {title(d)}</b>

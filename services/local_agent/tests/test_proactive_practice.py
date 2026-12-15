@@ -171,6 +171,70 @@ def test_rejected_or_revoked_generation_leaves_no_questions(classroom):
     assert svc.list_items(**scope)['items']==[]
 
 
+def test_independence_unknown_by_default_and_disclosure_survives_correction(classroom):
+    from home_study_agent.learner_state import project_learner_state
+    db,plans,cloud,svc,(scope,_) = classroom
+    first,second,last = run(svc.generate(**scope,client_action_id='g'))['items']
+    mark = dict(item_id=first['item_id'],answer='3',client_action_id='unknown')
+    correct = run(svc.answer(**scope, **mark))
+    assert correct['independent'] is None and correct['judgement']=='correct'
+    assert run(svc.answer(**scope, **mark)) == correct
+    with pytest.raises(ProactivePracticeError,match='PRACTICE_ACTION_CONFLICT'):
+        run(svc.answer(**scope,**mark,assisted=False))
+    explanation = '妈妈把算式写在纸上，我跟着填的。'
+    result = run(svc.answer(**scope,item_id=second['item_id'],answer=explanation,assisted=False,client_action_id='explain'))
+    assert result['judgement']=='needs_review' and result['pending_assisted'] is True
+    reopened = ProactivePractice(db,cloud)
+    assert reopened.list_items(**scope)['items'][1]['pending_assisted'] is True
+    corrected = dict(item_id=second['item_id'],answer='6',assisted=False,client_action_id='corrected')
+    saved = run(reopened.answer(**scope,**corrected))
+    assert saved['judgement']=='correct' and saved['independent'] is False
+    assert run(reopened.answer(**scope,**corrected))==saved
+    run(reopened.answer(**scope,item_id=last['item_id'],answer='17',client_action_id='last'))
+    plan = plans.get(child_id=scope['child_id'],plan_id=scope['plan_id'])
+    counts = plan['days'][0]['outcome_counts']
+    assert counts == dict(correct_independent=0, correct_unconfirmed=1, correct_assisted=1, incorrect=1, partial=0)
+    assert {'level':'基础题','kind':'unconfirmed'} in plan['days'][1]['review_goals'][0]['weak_at']
+    with db.connect() as c:
+        skill, = project_learner_state(c, child_id='student')['skills']
+        assert skill['counts']['correct_unconfirmed']==skill['counts']['assisted_correct']==1
+        assert skill['counts']['independent_correct']==0 and skill['counts']['graded_correct']==2
+
+
+def test_old_unchecked_box_is_unconfirmed_on_every_read_without_rewriting_history(classroom):
+    from home_study_agent.learner_state import project_learner_state
+    from home_study_agent.proactive_plan import export_course_data
+    from home_study_agent.proactive_practice import _hash
+    db,plans,cloud,svc,(scope,_) = classroom
+    items = run(svc.generate(**scope,client_action_id='g'))['items']
+    for i,(item,answer) in enumerate(zip(items,['3','6','17'])):
+        run(svc.answer(**scope,item_id=item['item_id'],answer=answer,assisted=i==1,client_action_id=f'old-{i}'))
+    with db.connect() as c:
+        for row in c.execute('SELECT * FROM proactive_practice_item').fetchall():
+            validation = json.loads(row['validation_json'])
+            reported = validation['answer_check'].pop('reported_assisted')
+            digest = _hash(['student','a',scope['plan_id'],1,row['item_id'],row['answer'],None,reported])
+            c.execute('UPDATE proactive_practice_item SET validation_json=?,submit_hash=? WHERE item_id=?',
+                      (json.dumps(validation),digest,row['item_id']))
+        records = json.loads(c.execute('SELECT results_json FROM proactive_plan_day WHERE results_json IS NOT NULL').fetchone()[0])
+        for record in records:
+            record.pop('independence_confirmed',None)
+        c.execute('UPDATE proactive_plan_day SET results_json=? WHERE results_json IS NOT NULL',(json.dumps(records),))
+        c.commit()
+    reopened = ProactivePractice(db,cloud)
+    assert [i['independent'] for i in reopened.list_items(**scope)['items']] == [None,False,None]
+    assert run(reopened.answer(**scope,item_id=items[0]['item_id'],answer='3',client_action_id='old-0'))['independent'] is None
+    with db.connect() as c:
+        exported = export_course_data(c,'student')
+        assert [r['independent'] for r in exported['practice_items']] == [None,False,None]
+        counts = exported['courses'][0]['days'][0]['outcome_counts']
+        assert counts['correct_unconfirmed']==counts['correct_assisted']==1 and counts['correct_independent']==0
+        skill, = project_learner_state(c,child_id='student')['skills']
+        assert skill['counts']['correct_unconfirmed']==skill['counts']['assisted_correct']==1
+        assert skill['counts']['independent_correct']==0
+        assert c.execute('SELECT independent FROM proactive_practice_item WHERE position=1').fetchone()[0] == 1
+
+
 def test_paper_scope_manual_confirmation_restart_and_uncertainty(classroom):
     db,_,cloud,svc,(scope,_) = classroom
     first,second,last=run(svc.generate(**scope,client_action_id='g'))['items']
@@ -207,6 +271,16 @@ def test_paper_scope_manual_confirmation_restart_and_uncertainty(classroom):
     assert r['judgement']=='needs_review' and not r['day_completed']
     saved = ProactivePractice(db,cloud).list_items(**scope)['items'][-1]
     assert saved['status']=='ready' and saved['pending_answer']=='我准备先从图上看看'
+    from home_study_agent.proactive_plan import purge_course_data
+    pending = run(capture(last,'photo2',last['worksheet_ref']+' 17'))
+    r = run(reopen.answer(**scope,item_id=last['item_id'],answer='我准备先从图上看看',
+                          artifact_id=pending['artifact_id'],assisted=False,client_action_id='ambiguous-photo'))
+    assert r['judgement']=='needs_review' and r['pending_assisted'] is False
+    with db.connect() as c:
+        purge_course_data(c,'student','media',pending['artifact_id'])
+        c.commit()
+        row = c.execute('SELECT * FROM proactive_practice_item WHERE item_id=?',(last['item_id'],)).fetchone()
+        assert row['pending_assisted'] is None and 'pending_independent' not in json.loads(row['validation_json'])
 
 
 def test_real_local_ocr_on_printed_paper_keeps_response_bound_after_restart(classroom,tmp_path):

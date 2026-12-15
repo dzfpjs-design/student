@@ -135,8 +135,8 @@ def test_same_paper_answer_yesterday_changes_actual_course_and_printable_work_to
     yesterday = now - timedelta(days=1)
     child = 'child-primary-4'
     outcomes = {}
-    for assisted in (True, False):
-        store = tmp_path / ('guided' if assisted else 'independent')
+    for assisted in (True, False, None):
+        store = tmp_path / {True:'guided', False:'independent', None:'untouched'}[assisted]
         store.mkdir()
         gateway = CourseGateway()
         with monkeypatch.context() as clock, client_for(store,model_gateway=gateway) as client:
@@ -161,13 +161,22 @@ def test_same_paper_answer_yesterday_changes_actual_course_and_printable_work_to
             initial = ok(client.post(day1+'/practice',json={'client_action_id':'make-first-sheet'}))
             assert [q['level'] for q in initial['items']] == ['基础题']
             item = initial['items'][0]
-            result = ok(client.post(day1+'/practice/'+item['item_id']+'/answer',json={
-                'answer':'3', 'assisted':assisted, 'client_action_id':'submit-first-sheet'}))
+            # The original client always sent assisted=false for an untouched checkbox.
+            body = {'answer':'3', 'assisted':bool(assisted), 'client_action_id':'submit-first-sheet'}
+            if assisted is False:
+                body['independent_confirmed'] = True
+            result = ok(client.post(day1+'/practice/'+item['item_id']+'/answer',json=body))
             assert result['day_completed'] and result['judgement']=='correct'
+            assert result['independent'] is (None if assisted is None else not assisted)
         with client_for(store,model_gateway=gateway) as client:
             day2 = f'{api}/{first_id}/days/2'
             overview = ok(client.get(api))['plan']
             assert overview['completed_days']==1
+            counts = overview['days'][0]['outcome_counts']
+            assert counts['correct_independent'] == int(assisted is False)
+            assert counts['correct_assisted'] == int(assisted is True)
+            assert counts['correct_unconfirmed'] == int(assisted is None)
+            assert ok(client.post(day1+'/practice/'+item['item_id']+'/answer',json=body))==result
             day = overview['days'][1]
             assert len(day['teaching_focus']) == 1
             saved = ok(client.post(day2+'/start',json={'client_action_id':'play-second-lesson'}))
@@ -186,4 +195,5 @@ def test_same_paper_answer_yesterday_changes_actual_course_and_printable_work_to
             assert len(gateway.calls) == count
     assert outcomes[True][1]=='基础题'
     assert outcomes[False][1]=='变式题'
+    assert outcomes[None][0] not in (outcomes[True][0],outcomes[False][0])
     assert outcomes[True][0]!=outcomes[False][0] and outcomes[True][2]!=outcomes[False][2]

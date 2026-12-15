@@ -1,9 +1,9 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { ApiError, localApi } from './api'
 import type { DocumentInspectionOutput } from './cameraDeviceRuntime'
-import { contentChanged, extractDocumentFrameFeatures, type DocumentFrameFeatures } from './documentFrameMonitor'
+import { contentChanged, extractDocumentFrameFeatures, type DocumentFrameFeatures, type DocumentInkRegions } from './documentFrameMonitor'
 import type { DocumentOcrPreview, DocumentOcrPreviewPhase } from './types'
-import { DocumentPreviewPageEpoch, type DocumentPreviewPageBoundary, type DocumentPreviewSceneChange } from './documentPreviewPageEpoch'
+import { broadSpatialChange, DocumentPreviewPageEpoch, type DocumentPreviewPageBoundary, type DocumentPreviewSceneChange } from './documentPreviewPageEpoch'
 
 const sampleCount = 4
 const minimumSpan = 1_500
@@ -13,7 +13,7 @@ const minimumAttemptInterval = 20_000
 const refreshAttemptInterval = 5 * 60_000
 const receiptPollInterval = 4_000
 const previewPixelChange = 12
-type PreviewDiagnostic = 'started' | 'saved' | 'unconfirmed' | 'resolve_saved' | 'resolve_retired' | 'resolve_source_blocked' | 'refresh_due'
+type PreviewDiagnostic = 'started' | 'saved' | 'unconfirmed' | 'resolve_saved' | 'resolve_retired' | 'resolve_source_blocked' | 'refresh_due' | 'region_ready'
 const previewErrorCodes = new Set(['DOCUMENT_PREVIEW_SOURCE_CHANGED', 'DOCUMENT_PREVIEW_ACTION_CONFLICT',
   'DOCUMENT_PREVIEW_RETIRED', 'DOCUMENT_PREVIEW_OCR_FAILED', 'DOCUMENT_PREVIEW_RESOLUTION_MISMATCH', 'DOCUMENT_OCR_BUSY'])
 
@@ -67,6 +67,7 @@ type PreviewSample = {
   current: () => boolean
   available: boolean
   allowClear?: boolean
+  allowRegions?: boolean
   pageChanged?: boolean
   inspection?: {
     turnId: string
@@ -74,7 +75,7 @@ type PreviewSample = {
     unavailable: () => void
   }
 }
-type Warmth = 'clear' | 'warm' | 'high'
+type Warmth = 'clear' | 'warm' | 'high' | 'regional'
 type PreviewAttempt = {
   scope: string
   actionId?: string
@@ -153,6 +154,53 @@ function previewContentChanged(previous: DocumentFrameFeatures, current: Documen
     || contentChanged(previous.contentFingerprint, current.contentFingerprint, previewPixelChange)
 }
 
+type InkSample = { token: number; at: number; regions: DocumentInkRegions; fingerprint: Uint8Array }
+
+function sameInk(a: Uint8Array, b?: Uint8Array): boolean {
+  if (!b) return false
+  let left = 0, right = 0, overlap = 0
+  for (let i = 0; i < a.length; i++) {
+    left += a[i]
+    right += b[i]
+    overlap += Math.min(a[i], b[i])
+  }
+  return overlap >= .75 * Math.max(left, right)
+}
+
+// Stability permits a little motion. Deduplication must be stricter: adding
+// one stroke to a minus sign still leaves almost all the old ink in place.
+type RegionalCapture = {
+  stable: DocumentInkRegions
+  changed: Set<number>
+  prior?: DocumentFrameFeatures
+  retryInBetterLight: boolean
+}
+function changedInk(capture: RegionalCapture, cell: number, bins: Uint8Array, light: number): boolean {
+  const prior = capture.prior?.inkRegions?.get(cell)
+  if (!prior || !sameInk(bins, prior)) return true
+  if (capture.retryInBetterLight && capture.prior && light >= capture.prior.fingerprint[cell] + 10) return true
+  let delta = 0
+  for (let i = 0; i < bins.length; i++) delta += Math.abs(bins[i] - prior[i])
+  return delta >= 5
+}
+
+// A moving hand can prevent global stability for an entire exercise. Keep
+// only the ink that persisted at the same locations through fresh frames.
+// Never stitch pixels here: page registration stays with the OCR service.
+function settledInk(window: InkSample[], sample: InkSample): DocumentInkRegions | undefined {
+  const previous = window.at(-1)
+  if (previous && (sample.token <= previous.token || sample.at <= previous.at || sample.at - previous.at > maximumGap
+      || broadSpatialChange(sample.fingerprint, previous.fingerprint)?.changed)) window.length = 0
+  window.push(sample)
+  while (window.length > 7 && sample.at - window[1].at >= 3_000) window.shift()
+  if (window.length < 7 || sample.at - window[0].at < 3_000) return
+  const regions = new Map<number, Uint8Array>()
+  for (const [cell, bins] of sample.regions) {
+    if (window.every(frame => sameInk(bins, frame.regions.get(cell)))) regions.set(cell, bins)
+  }
+  if (regions.size >= 3) return regions
+}
+
 async function frameSignature(image: string): Promise<string | undefined> {
   if (!crypto.subtle) return
   // Only exact encoded bytes can suppress a new read after restart. A coarse
@@ -166,7 +214,7 @@ async function frameSignature(image: string): Promise<string | undefined> {
   }
 }
 
-function frozenPreviewImage(video: HTMLVideoElement, observed: DocumentFrameFeatures, warmth: Warmth) {
+function frozenPreviewImage(video: HTMLVideoElement, observed: DocumentFrameFeatures, warmth: Warmth, regional?: RegionalCapture) {
   // Inspect the exact frozen frame sent to the local reader, not another live
   // preview sample. Keep full framing and bound the OCR pixel count.
   const snapshot = document.createElement('canvas')
@@ -184,7 +232,17 @@ function frozenPreviewImage(video: HTMLVideoElement, observed: DocumentFrameFeat
   if (!sampler) return
   sampler.drawImage(snapshot, 0, 0, sampled.width, sampled.height)
   const features = extractDocumentFrameFeatures(sampler.getImageData(0, 0, sampled.width, sampled.height))
-  if (previewWarmth(features, coarseDistance(features.fingerprint, observed.fingerprint), warmth === 'clear') !== warmth) return
+  if (warmth === 'regional') {
+    if (!regional || !features.inkRegions || broadSpatialChange(features.fingerprint, observed.fingerprint)?.changed) return
+    const visible = new Map<number, Uint8Array>()
+    for (const [cell, bins] of features.inkRegions) {
+      if (sameInk(bins, regional.stable.get(cell))) visible.set(cell, bins)
+    }
+    if (visible.size < 3 || ![...visible].some(([cell, bins]) => regional.changed.has(cell)
+        && changedInk(regional, cell, bins, features.fingerprint[cell]))) return
+    // A cell seen only during the shutter tick still needs a stable read.
+    features.inkRegions = visible
+  } else if (previewWarmth(features, coarseDistance(features.fingerprint, observed.fingerprint), warmth === 'clear') !== warmth) return
   const image = snapshot.toDataURL('image/jpeg', .82).split(',', 2)[1]
   return image ? { image, features } : undefined
 }
@@ -193,6 +251,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
   const scope = enabled && childId && phase ? JSON.stringify([sessionId, childId, phase]) : null
   const ownerRef = useRef<{ scope: string } | null>(null)
   const windowRef = useRef<SampleWindow | null>(null)
+  const inkWindow = useRef<InkSample[]>([])
   const activeRead = useRef<AbortController | null>(null)
   const pending = useRef<PendingPreview | null>(null)
   const reviewing = useRef<{ capture: PendingPreview; previewId: string } | null>(null)
@@ -210,6 +269,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
 
   const cancelFramePreview = useCallback(() => {
     windowRef.current = null
+    inkWindow.current.length = 0
     const current = pending.current
     if (current && !current.controller.signal.aborted) {
       current.receiptRead?.abort()
@@ -392,7 +452,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
     .finally(() => { if (capture.receiptRead === read) capture.receiptRead = undefined })
   }, [sessionId])
 
-  const sample = useCallback(({ video, features, motion, token, generation, leaseId, cameraKey, current, available, inspection, allowClear, pageChanged }: PreviewSample) => {
+  const sample = useCallback(({ video, features, motion, token, generation, leaseId, cameraKey, current, available, inspection, allowClear, allowRegions, pageChanged }: PreviewSample) => {
     const owner = ownerRef.current
     if (!owner || owner.scope !== scope || !current()) {
       cancelFramePreview()
@@ -412,10 +472,15 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
       // only resets sampling for the next image. Source and privacy boundaries
       // still invalidate the request, and a named inspection needs live pixels.
       windowRef.current = null
+      inkWindow.current.length = 0
       checkLocalReceipt(inProgress)
       return
     }
-    const warmth = previewWarmth(features, motion, Boolean(inspection) || allowClear)
+    const now = Date.now()
+    const regions = allowRegions && !inspection && !pageChanged ? features.inkRegions : undefined
+    if (!regions) inkWindow.current.length = 0
+    const stableRegions = regions ? settledInk(inkWindow.current, { token, at: now, regions, fingerprint: features.fingerprint }) : undefined
+    const warmth = previewWarmth(features, motion, Boolean(inspection) || allowClear) ?? (regions ? 'regional' : null)
     if (!warmth) {
       cancelFramePreview()
       return
@@ -423,7 +488,6 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
     if (inProgress && (inProgress.cameraKey !== cameraKey || inProgress.inspectionTurnId !== inspectionTurnId
         || inProgress.warmth !== warmth || coarseDistance(features.fingerprint, inProgress.frame.fingerprint) > maximumMotion
         || (inspection && previewContentChanged(inProgress.frame, features)))) cancelFramePreview()
-    const now = Date.now()
     if (unresolved.current) {
       resolveAttempt()
       return
@@ -444,19 +508,38 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
       count: canExtend ? previous.count + 1 : 1, anchor: canExtend ? previous.anchor : features.fingerprint.slice() }
     windowRef.current = observed
     const highWarmth = warmth === 'high'
-    if (!available || pending.current || observed.count < (highWarmth ? 7 : sampleCount)
-        || now - observed.firstAt < (highWarmth ? 3_000 : minimumSpan)
+    const wholeReady = warmth !== 'regional' && observed.count >= (highWarmth ? 7 : sampleCount)
+      && now - observed.firstAt >= (highWarmth ? 3_000 : minimumSpan)
+    const captureMode = wholeReady ? warmth : 'regional'
+    if (!available || pending.current || (!wholeReady && !stableRegions)
         || (inspection ? last?.inspectionTurnId === inspectionTurnId
-          : !history.loaded || history.scope !== scope || !!(last && now - last.at < minimumAttemptInterval) || !changedSinceAttempt)) return
+          : !history.loaded || history.scope !== scope || !!(last && now - last.at < minimumAttemptInterval)
+            || (!changedSinceAttempt && captureMode !== 'regional'))) return
+    let regional: RegionalCapture | undefined
+    if (captureMode === 'regional' && stableRegions) {
+      // Global exposure normalisation can hide a corrected symbol or a lamp
+      // switched on over just one question. Compare the stable cells instead.
+      const saved = last?.actionId && history.items.find(item => item.client_action_id === last.actionId)
+      const capture: RegionalCapture = { stable: stableRegions, changed: new Set(),
+        prior: !refreshDue ? last?.frame : undefined, retryInBetterLight: !!saved && !saved.text.trim() }
+      for (const cell of stableRegions.keys()) {
+        if (inkWindow.current.every(item => {
+          const bins = item.regions.get(cell)
+          return bins && changedInk(capture, cell, bins, item.fingerprint[cell])
+        })) capture.changed.add(cell)
+      }
+      if (!capture.changed.size) return
+      regional = capture
+    }
     let frozen: ReturnType<typeof frozenPreviewImage>
-    try { frozen = frozenPreviewImage(video, features, warmth) } catch { /* Camera frame is no longer usable. */ }
+    try { frozen = frozenPreviewImage(video, features, captureMode, regional) } catch { /* Camera frame is no longer usable. */ }
     if (!frozen || !current()) {
       cancelFramePreview()
       return
     }
-    if (!inspection && last && !refreshDue && !previewContentChanged(last.frame, frozen.features)) return
+    if (!inspection && !regional && last && !refreshDue && !previewContentChanged(last.frame, frozen.features)) return
     const controller = new AbortController()
-    const capture: PendingPreview = { controller, cameraKey, inspectionTurnId, warmth, frame: frozen.features }
+    const capture: PendingPreview = { controller, cameraKey, inspectionTurnId, warmth: captureMode, frame: frozen.features }
     const inScope = () => ownerRef.current === owner && pending.current === capture && pageTokenRef.current === pageToken && current()
     pending.current = capture
     void (async () => {
@@ -480,6 +563,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
         capture.signature = signature
         setCaptureStatus('reading')
         if (refreshDue && !inspection) previewDiagnostic('refresh_due', now)
+        if (captureMode === 'regional') previewDiagnostic('region_ready', now, stableRegions?.size)
         previewDiagnostic('started', now)
         const result = await localApi.createDocumentMonitorPreview(sessionId, frozen.image, generation, actionId, controller.signal, leaseId, signature, inspectionTurnId, phase, pageToken)
         if (reviewing.current?.capture === capture) {

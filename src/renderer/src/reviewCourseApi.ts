@@ -4,7 +4,7 @@ import type { TutorTurn } from './types'
 export type ReviewGoal = { node_id: string; title: string }
 export type ReviewDay = {
   teaching_focus?: { title: string; instruction: string; basis: string }[]
-  original_date:string; scheduled_date:string; completed_at:string|null; completed_minutes_planned?:number|null;outcome_counts?:{correct_independent:number;correct_assisted:number;incorrect:number;partial?:number}; day_number: number; status: 'upcoming' | 'current' | 'completed'; goals: ReviewGoal[]; review_goals: ReviewGoal[]
+  original_date:string; scheduled_date:string; completed_at:string|null; completed_minutes_planned?:number|null;outcome_counts?:{correct_independent:number;correct_assisted:number;correct_unconfirmed?:number;incorrect:number;partial?:number}; day_number: number; status: 'upcoming' | 'current' | 'completed'; goals: ReviewGoal[]; review_goals: ReviewGoal[]
 }
 export type ReviewCourse = {
   plan_id: string; grade: string; subject: string; semester: string; edition: string; title: string
@@ -15,7 +15,7 @@ export type PaperRecognition = { artifact_id: string; recognized_text: string; q
 export type CoursePractice = {
   estimated_minutes?:number;answer_lines?:number;worksheet_ref:string;level:'基础题'|'变式题'|'提高题';position:number;item_id: string; node_id: string; question: string; status: 'ready' | 'answered'
   judgement: 'correct' | 'incorrect' | 'partial' | 'needs_review' | null; feedback?: string | null
-  pending_capture?: PaperRecognition | null;pending_answer?:string;pending_assisted?:boolean;reviewed_answer?:string;independent?:boolean;answer_source?:'paper'|'typed'
+  pending_capture?: PaperRecognition | null;pending_answer?:string;pending_assisted?:boolean|null;reviewed_answer?:string;independent?:boolean|null;answer_source?:'paper'|'typed'
 }
 export type PaperCapture = <T extends {artifact_id:string}>(read:(lease:string, image:string)=>Promise<T>, signal:AbortSignal)=>Promise<T>
 
@@ -51,7 +51,8 @@ export const reviewCourseApi = {
   capture: (session:string,plan:string,n:number,item:string,lease:string,image:string,key:string,signal:AbortSignal) =>
     request<PaperRecognition>(day(session,plan,n)+'/practice/'+e(item)+'/capture',
       post({lease_id:lease,image_base64:image,client_action_id:key},signal),false,true),
-  answer: (session:string,plan:string,n:number,item:string,answer:string,artifact:string|undefined,assisted:boolean,key:string,signal:AbortSignal) =>
-    request<{item_id:string;judgement:'correct'|'incorrect'|'partial'|'needs_review';feedback:string;day_completed:boolean}>(
-      day(session,plan,n)+'/practice/'+e(item)+'/answer',post({answer,artifact_id:artifact,assisted,client_action_id:key},signal),false,true)
+  answer: (session:string,plan:string,n:number,item:string,answer:string,artifact:string|undefined,assisted:boolean|null,key:string,signal:AbortSignal) =>
+    request<{item_id:string;judgement:'correct'|'incorrect'|'partial'|'needs_review';feedback:string;day_completed:boolean;independent?:boolean|null;pending_assisted?:boolean|null}>(
+      day(session,plan,n)+'/practice/'+e(item)+'/answer',post({answer,artifact_id:artifact,assisted,
+        independent_confirmed:assisted===false,client_action_id:key},signal),false,true)
 }

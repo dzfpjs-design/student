@@ -24,7 +24,7 @@ def parse_intent(content, question):
 
 
 async def resolve(*, repository, gateway, session_id, child_id, subject, question, provider, model,
-                  pre_dispatch, post_result):
+                  pre_dispatch, post_result, on_decision=None):
     messages = (
         {'role': 'system', 'content': (
             '判断孩子现在要学什么，不回答题目。JSON只含intent和focus。'
@@ -60,10 +60,15 @@ async def resolve(*, repository, gateway, session_id, child_id, subject, questio
             getattr(error, 'prompt_tokens', None), getattr(error, 'completion_tokens', None),
             error_code=getattr(error, 'code', 'LESSON_INTENT_UNAVAILABLE'), verification_status='unverified',
             safety_status='degraded')
+        if on_decision:
+            on_decision(request, None)
         return 'unavailable', ''
     intent, focus = parse_intent(result.content, question)
     repository.finish_model_call(call_id, 'completed' if intent != 'unavailable' else 'failed',
         result.latency_ms, len(result.content), result.prompt_tokens, result.completion_tokens,
         provider=result.provider, model=result.model, error_code='LESSON_INTENT_INVALID' if intent == 'unavailable' else None,
-        verification_status='unverified', safety_status='passed' if intent != 'unavailable' else 'degraded')
+        verification_status='unverified', safety_status='passed' if intent != 'unavailable' else 'degraded',
+        fallback_used=result.fallback_used)
+    if on_decision:
+        on_decision(request, result if intent != 'unavailable' else None)
     return intent, focus

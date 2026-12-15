@@ -18,8 +18,18 @@ it.each(['print', 'blank', 'shadow-edge', 'black', 'noisy'] as const)('handles a
   monitor.observeFreshFrame(page, 0, 8)
   const result = monitor.observeFreshFrame(page, 500, 9)
   expect(page.dimPaperWithInk).toBe(kind === 'print')
+  expect(Boolean(page.inkRegions)).toBe(kind === 'print')
   expect(result?.captureRecommended).toBe(kind === 'print')
   expect(result?.state).toBe(kind === 'print' ? 'stable' : 'no_page')
+})
+
+it.each(['ruled', 'grid'])('does not mistake a dim %s desktop for new local writing', kind => {
+  const width = 320, height = 240, data = new Uint8ClampedArray(width * height * 4)
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const level = y % 13 === 3 || (kind === 'grid' && x % 13 === 3) ? 10 : 38
+    data.set([level, level, level, 255], 4 * (y * width + x))
+  }
+  expect(extractDocumentFrameFeatures({ width, height, data }).inkRegions).toBeUndefined()
 })
 
 function frame(overrides: Partial<DocumentFrameFeatures> = {}): DocumentFrameFeatures {

@@ -149,7 +149,7 @@ describe('voice media observation metadata', () => {
   it('persists closed preview recovery stages while removing raw IDs, images and errors', async () => {
     const root = await mkdtemp(join(tmpdir(), 'hsc-preview-diagnostics-')); roots.push(root)
     const recorder = new DiagnosticRecorder(root)
-    const events = ['started', 'saved', 'unconfirmed', 'resolve_saved', 'resolve_retired', 'resolve_source_blocked', 'refresh_due']
+    const events = ['started', 'saved', 'unconfirmed', 'resolve_saved', 'resolve_retired', 'resolve_source_blocked', 'refresh_due', 'region_ready']
       .map(stage => `document.preview.${stage}`)
     for (const event of events) await recorder.record({ source: 'renderer', event, details: {
       latency_ms: 17, count: 2, error_code: 'DOCUMENT_PREVIEW_SOURCE_CHANGED', text: 'PRIVATE_PAPER', image_base64: 'PRIVATE_IMAGE',

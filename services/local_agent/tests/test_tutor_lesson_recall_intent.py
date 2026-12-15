@@ -1,4 +1,5 @@
 """Colloquial lesson resumption must traverse the same Tutor endpoint and durable note store."""
+import asyncio
 import json
 
 import pytest
@@ -46,6 +47,43 @@ class RecallGateway:
             elif self.note_override:
                 content['teaching_note'] = self.note_override
         return ModelResult(content=json.dumps(content, ensure_ascii=False), provider='test', model='test', latency_ms=1)
+
+
+def test_named_topic_finds_same_step_from_observation_after_restart(tmp_path):
+    gateway = RecallGateway()
+    gateway.seed = False
+    words = '求速度的话，1000米除什么？'
+    gateway.note_override = {
+        'topic': '单位量中的等分关系', 'observed': words, 'move': '请孩子补充用时',
+        'uncertainty': '能否解释每分钟表示什么', 'next_check': '请孩子独立判断平均分的是哪个量',
+    }
+    with client_for(tmp_path, model_gateway=gateway) as client:
+        parent = client.post('/v1/parent/setup', json={'pin': '2468'}).json()['parent_token']
+        client.put('/v1/parent/privacy', headers={'X-HSC-Parent': parent},
+                   json={'cloud_model_text_allowed': True}).raise_for_status()
+        sid = client.post('/v1/sessions', json={'child_id': 'child-primary-4',
+                          'client_action_id': 'rate-first-lesson'}).json()['session_id']
+        ask(client, sid, '数学', words, 'rate-quantity')
+        other = switch(client, sid, 'child-junior-3', 'rate-away')
+        sid = switch(client, other, 'child-primary-4', 'rate-next')
+    gateway.note_override = None
+    with client_for(tmp_path, model_gateway=gateway) as client:
+        for ix, (focus, related) in enumerate([
+            ('求速度的话，1000米除什么', True),
+            ('求速度，1000米到底除什么', True),
+            ('每分钟走多少米', True),
+            ('速度是每分钟200米，5分钟一共走多少米', False),
+            ('1000米等于多少千米', False),
+            ('三角形面积', False),
+        ]):
+            gateway.requests.clear()
+            gateway.decision = {'intent':'topic', 'focus':focus}
+            reply = ask(client, sid, '数学', '想再看看' + focus, f'rate-resume-{ix}')
+            classifier, tutor = gateway.requests
+            assert '平均分的是哪个量' not in str(classifier.messages)
+            assert ('平均分的是哪个量' in str(tutor.messages)) == related, focus
+            assert bool(reply['output_envelope'].get('consulted_teaching_notes')) == related
+            assert 'resumed_teaching_note' not in reply['output_envelope']
 
 
 def seed_session(tmp_path, gateway):
@@ -140,7 +178,8 @@ def test_invalid_or_invented_decisions_have_no_authority(decision):
     assert parse_intent(json.dumps(decision, ensure_ascii=False), '这节课从昨天接着来') == ('unavailable', '')
 
 
-def test_signed_voice_route_cannot_force_an_unrelated_lesson_or_forge_its_claim(tmp_path, monkeypatch):
+@pytest.mark.parametrize('clarification_timeout', [False, True])
+def test_signed_voice_route_cannot_force_an_unrelated_lesson_or_forge_its_claim(tmp_path, monkeypatch, clarification_timeout):
     from fastapi.testclient import TestClient
     from home_study_agent.app import create_app
     from home_study_agent.config import Settings
@@ -178,11 +217,24 @@ def test_signed_voice_route_cannot_force_an_unrelated_lesson_or_forge_its_claim(
             assert denied.status_code == 409 and len(gateway.requests) == before
             assert signed_post(client, root, 'client', {**identity, 'phase': 'claim',
                                'dispatch_id': dispatch['dispatch_id']})['status'] == 'claimed'
+            def timeout():
+                raise asyncio.TimeoutError()
+
+            gateway.after_classification = timeout if key == 'clarify' and clarification_timeout else None
             result = teach(client, root, identity, dispatch)
             expected = key in ('return', 'subject')
             assert result['output_envelope'].get('resumed_teaching_note') == (note_id if expected else None)
             assert (note_id in result['output_envelope'].get('consulted_teaching_notes', [])) == expected
             if key == 'clarify':
                 assert result['answer'] == '你想接着上哪一科？' and result['output_envelope']['needs_lesson_subject']
+                assert [r.request_type for r in gateway.requests[before:]] == [TUTOR_LESSON_INTENT]
+                assert result['output_envelope']['request_id'] == gateway.requests[-1].request_id
+                assert result['output_envelope']['presentation_origin'] == 'local_subject_clarification'
+                assert result['output_envelope']['fallback_used'] is clarification_timeout
+                with client.app.state.repository.database.connect() as c:
+                    row = c.execute('SELECT purpose,status FROM model_call WHERE call_id=?',
+                                    (gateway.requests[-1].request_id,)).fetchone()
+                    assert row['purpose'] == TUTOR_LESSON_INTENT
+                    assert row['status'] == ('failed' if clarification_timeout else 'completed')
             if key == 'subject':
                 assert not any(r.request_type == TUTOR_LESSON_INTENT for r in gateway.requests[before:])

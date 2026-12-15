@@ -189,7 +189,7 @@ for(const reason of ['quiet_not_verified','source_or_close_unknown'])REASON_CODE
 ENUMS.reason.add('transient_occlusion')
 for (const event of ['document.capture.frame_state', 'document.capture.ocr_pending']) EVENTS.add(event)
 for (const event of ['frame_state','frame_stalled','ocr_started','ocr_pending','ocr_result','ocr_discarded','ocr_retry_considered','revision_saved','revision_inflight_interrupted','revision_historical','ocr_failed','ocr_unconfirmed','revision_failed','revision_unconfirmed','post_revision_failed']) EVENTS.add(`document.monitor.${event}`)
-for (const event of ['started', 'saved', 'unconfirmed', 'resolve_saved', 'resolve_retired', 'resolve_source_blocked', 'refresh_due']) EVENTS.add(`document.preview.${event}`)
+for (const event of ['started', 'saved', 'unconfirmed', 'resolve_saved', 'resolve_retired', 'resolve_source_blocked', 'refresh_due', 'region_ready']) EVENTS.add(`document.preview.${event}`)
 EVENTS.add('document.preview.page_boundary')
 EVENTS.add('document.preview.scene_change')
 ENUMS.preview_scene_reason = new Set(['broad_spatial_change', 'page_changed_signal', 'blackout_or_page_missing', 'reference_returned', 'registered'])

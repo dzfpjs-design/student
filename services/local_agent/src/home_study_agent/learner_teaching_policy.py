@@ -11,6 +11,28 @@ INSTRUCTIONS = {
 }
 
 
+def _strategy(skill):
+    # Compare a specific teaching move with the next recorded attempt only.
+    # There is no basis to call the previous method the cause of a result.
+    if skill['next_action'] not in {'probe', 'scaffold'}:
+        return None
+    if skill['prerequisite_probes']:
+        return 'check_prerequisite'
+    if skill['state'] == 'mixed':
+        return 'contrast_steps'
+    history = skill['method_observations']
+    if history and history[-1]['subsequent_result'] in {'assisted', 'incorrect', 'partial'}:
+        return 'switch_representation'
+    return None
+
+
+ADAPTATIONS = {
+    'switch_representation': '上次引导后仍需帮助或只完成了一部分。不要照搬上次讲法，换一种表示，只处理那一个卡点。',
+    'contrast_steps': '同一能力曾有不同表现。让孩子比较两种情境里第一步的不同，不要重讲她已能完成的部分。',
+    'check_prerequisite': '先把本题用到的一项前置关系单独拿出来核对，依据当前题和可用资料选取。不要预设孩子不会。',
+}
+
+
 def for_notes(c, child_id, subject, notes):
     from .learner_state import project_learner_state
 
@@ -25,8 +47,17 @@ def for_notes(c, child_id, subject, notes):
     action = skill['next_action']
     if action not in INSTRUCTIONS or skill['state'] == 'observed_only':
         return None
-    return {'action': action, 'basis': skill['source_version']}
+    choice = _strategy(skill)
+    return {'action': action, 'basis': skill['source_version'], **({'strategy': choice} if choice else {})}
 
 
-def direction(policy):
-    return (INSTRUCTIONS[policy['action']] + '如果孩子这次明确要求自己试或已经在回答，就接住她的选择。')
+def direction(policy, *, notebook=False):
+    move = INSTRUCTIONS[policy['action']]
+    if notebook:
+        # The selected problem is authoritative. Do not replace it with a
+        # different exercise, or spoil it before the child's first attempt.
+        move = ('从本题原答中找到需要帮助的那一步，先用一个具体表示问一个短问题，先不代做。'
+                if policy['action'] == 'scaffold' else
+                '保留当前原题，给孩子独立说出第一步的机会。' if policy['action'] != 'probe' else move)
+    return (move + ADAPTATIONS.get(policy.get('strategy'), '')
+            + '如果孩子这次明确要求自己试或已经在回答，就接住她的选择。')

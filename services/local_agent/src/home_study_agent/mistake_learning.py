@@ -21,7 +21,7 @@ from .mistake_graph_study import (cloud_targets, independent_practice_proof, ind
 from .mistake_graph_semantic import SEMANTIC_INSTRUCTION, parse_semantic_assessments
 from .model_gateway import ModelRequest
 from .privacy_operation_receipt import generation
-from . import teaching_notes
+from . import learner_teaching_policy, teaching_notes
 
 VERSION = 1
 _ACTIVE_ACTIONS = set()
@@ -1312,11 +1312,19 @@ class MistakeLearningService:
             coaching_step = 'follow_up' if previous_phase else 'opening'
             names = [r[0] for r in c.execute('SELECT nickname FROM child_profile')]
             grade_row = c.execute('SELECT grade FROM child_profile WHERE child_id=?', (child_id,)).fetchone() if operation == 'coach' else None
+            targets = self._authorized_cloud_targets(targets)
+            revoked_graph = tracked_coach and coach_graph_sha and not self._graph_cloud_allowed(graph)
+            primary_titles = tuple(t['title'] for t in targets if t['kind'] == 'primary') if (
+                tracked_coach and coach_graph_sha and not revoked_graph) else ()
             prior_notes = (teaching_notes.relevant_notes(c, child_id=child_id, session_id=session_id,
-                           subject=source['subject'], question=source['question'])[:1]
+                           subject=source['subject'], question=source['question'], graph_titles=primary_titles)
                            if tracked_coach and session_id else [])
-        targets = self._authorized_cloud_targets(targets)
-        if tracked_coach and coach_graph_sha and not self._graph_cloud_allowed(graph):
+            policy = (learner_teaching_policy.for_notes(c, child_id, source['subject'], prior_notes)
+                      if prior_notes and (coaching_step == 'opening' or revoked_graph) else None)
+            if policy:
+                snapshot['learner_policy'] = policy
+                snapshot['learner_subject'] = source['subject']
+        if revoked_graph:
             # Prior graph-grounded turns may quote labels whose right was later
             # revoked. Start a fresh source-only thread instead of resending them.
             targets=[];history=[];previous_phase=None;coaching_step='opening';coach_graph_sha=None
@@ -1436,11 +1444,16 @@ class MistakeLearningService:
                     request_id=client_action_id, child_id=child_id, session_id=session_id or 'mistake-learning',
                     request_type='mistake_learning_'+operation, risk_level='medium', context_manifest={'scope': 'selected_mistake_formative_v1', 'source_sha256': source_revision, 'raw_media': False, 'formal_mastery': False},
                     provider_preference='primary', policy_version='selected_mistake_formative_v1',
-                    prompt_version='mistake_learning_coach_socratic_v4' if operation=='coach' else 'mistake_learning_v1',
+                    prompt_version='mistake_learning_coach_socratic_v5' if operation=='coach' else 'mistake_learning_v1',
                     knowledge_version=None, output_type='diagnosis' if operation != 'coach' else 'tutoring', evidence_refs=(),
-                    messages=({'role': 'system', 'content': self._instruction(operation) + (SEMANTIC_INSTRUCTION if semantic_options else '')}, {'role': 'user', 'content': clean}), pre_dispatch=pre_dispatch)), timeout=max(.001,deadline-monotonic()))
+                    messages=({'role': 'system', 'content': self._instruction(operation)
+                               + (learner_teaching_policy.direction(policy, notebook=True) if policy else '')
+                               + (SEMANTIC_INSTRUCTION if semantic_options else '')},
+                              {'role': 'user', 'content': clean}), pre_dispatch=pre_dispatch)), timeout=max(.001,deadline-monotonic()))
                 _diagnostic('mistake.learning.model_result', 'mistake_learning_'+operation, 'completed', result=result)
                 metadata = {k: getattr(result, k, None) for k in ('provider', 'model', 'latency_ms', 'prompt_tokens', 'completion_tokens')}
+                if policy:
+                    metadata['learner_teaching_policy'] = policy
                 if coach_check_trace is not None:metadata['coach_fact_check']=coach_check_trace
                 def extra_dispatch():
                     sent = False
@@ -1816,6 +1829,9 @@ class MistakeLearningService:
                 session_id=session_id, notes=snapshot['teaching_notes'])
                 or any(not teaching_notes.source_current(c, child_id=child_id, note_id=note_id)
                        for note_id in snapshot.get('history_note_ids', ()))):
+            _fail('MISTAKE_LEARNING_SOURCE_CHANGED')
+        if snapshot.get('learner_policy') and learner_teaching_policy.for_notes(
+                c, child_id, snapshot['learner_subject'], snapshot['teaching_notes']) != snapshot['learner_policy']:
             _fail('MISTAKE_LEARNING_SOURCE_CHANGED')
         if generation(c) != snapshot['generation'] or _source(c, child_id, mid)[1] != snapshot['source_revision']:
             _fail('MISTAKE_LEARNING_SOURCE_CHANGED')

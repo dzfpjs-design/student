@@ -221,7 +221,8 @@ async def evaluate(*, gateway, repository, session_id: str, child_id: str, quest
         prompt += '本轮只看回答是否准确且贴合当前一步，例题项填not_needed，reason填unsuitable。'
     if requires_demonstration:
         prompt += ('本轮已选择先示范再让孩子尝试。检查讲述与板书是否实际给出一项说明概念或数量关系的具体表示。'
-                   '仅问孩子、宣布要画图、复述已知条件或直接给出本次要孩子回答的答案，均报turn_fit的mismatch并给ref。')
+                   '仅问孩子、宣布要画图、复述已知条件、展示与讲述冲突、让孩子指认未展示的图形、'
+                   '直接给出要回答的答案或要求多个动作，均报turn_fit的mismatch并给ref。')
     science = subject in SCIENCE_SUBJECTS
     if science:
         prompt += ('本轮还必须单独报science。独立核算讲述和板书的事实、计算、单位、数量级、'
@@ -253,7 +254,8 @@ async def evaluate(*, gateway, repository, session_id: str, child_id: str, quest
                       '让孩子念回复述题内答案仍算一个产物。先自己求出预期作答，再阅读所有片段，'
                       '若题内已经说出了要孩子交的结论/式子（哪怕随后又问同一件事），given填提前给答案的实际片段编号；'
                       '确实没给才填空字符串。分别用短语写goal_skill（原目标）与tested_skill（只根据实际索要的作答推断），'
-                      '比较这两个动作后给matches_skill真/假。题面提到同一个物体不代表考同一能力。'
+                      '比较这两个动作后给matches_skill真/假。以原卡点为准，后面的检查方法只是建议，可能偏题。'
+                      '例如会解释结果不代表会选择运算中的量。只问相邻能力必须填false。'
                       '历史目标包含多个动作时本轮只检验其中一个即可。self_contained真/假：凭现在所给材料能否开始；'
                       '仅让孩子重发原题、缺必要条件或给出相互矛盾条件应为假。grade_appropriate真/假：'
                       '若必须使用超出该年级的术语或额外公式，而该步骤本可用已学知识判断，应为假。'
@@ -274,7 +276,7 @@ async def evaluate(*, gateway, repository, session_id: str, child_id: str, quest
                 'privacy_transform': {'transmitted': True, 'raw_audio_or_video': False}}
     if subject and pending_check:
         manifest['object_types'].append('relevant_teaching_next_check')
-    version = 'tutor_formative_quality_v4' if subject else 'tutor_example_quality_v1'
+    version = 'tutor_formative_quality_v5' if subject else 'tutor_example_quality_v1'
     call_id = repository.start_model_call(session_id, child_id, 'tutor_example_quality', provider, model,
         sum(len(m['content']) for m in messages), version, manifest, 'medium', provider,
         'tutor_safety_v2', 'not_applicable')
@@ -322,7 +324,7 @@ async def retry(*, gateway, repository, original, model: str, pre_dispatch, post
     from .tutor_dispatch_authorization import TutorDispatchRevokedError
 
     instructions = {
-        'guided_step': '请用guided_step的demonstration实际展示一小步，task只留一个待答任务，不要重复上次的问题。',
+        'guided_step': '请用guided_step的demonstration实际展示一小步。task只能留给孩子一个动作，删去“并说明、再列式”等追加要求。',
         'practice_task': ('请只出一道条件完整、能直接回答的新题，考查本轮指定的那个步骤。'
                           '输出teaching_move=independent_attempt、independent_check={given,task}。'
                           '孩子应能听到全部条件和要做的事，已知条件中不要提前给解题依据和答案。'
@@ -346,7 +348,9 @@ async def retry(*, gateway, repository, original, model: str, pre_dispatch, post
             'structure': '上次给题的格式有问题。given中只保留陈述句，删除原题中的附带问句。task只写这轮的一个任务。',
             'independent_task': '上次任务的动作、数量或解题提示没有通过核查。抓住待核步骤里的动词，只交一个产物。旧计划涉及多个对象时只抽一个。',
         }.get(repair_reason, '')
-        messages = ({'role': 'system', 'content': independent_task_instruction()},
+        system = original.messages[0]['content']
+        task_prompt = independent_task_instruction()
+        messages = ({'role': 'system', 'content': system if system.startswith(task_prompt) else task_prompt},
                     *original.messages[1:], {'role': 'user', 'content': instructions[repair] + correction})
     else:
         messages = (*original.messages, {'role': 'user', 'content': instructions[repair]})

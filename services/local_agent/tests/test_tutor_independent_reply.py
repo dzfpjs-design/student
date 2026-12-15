@@ -96,6 +96,8 @@ def test_unique_verbatim_sentence_carries_the_same_witness_as_its_id():
     '老师告诉我该用哪个数去除。',
     '这题是妈妈教了以后我才写的。',
     '我是在提示下才写好这道题的。',
+    '妈妈把算式写在纸上，我跟着填的。',
+    '老师先把步骤列在黑板上，我照着写的。',
     '是妈妈教我的，如果再换一道我还不会。',
 ])
 def test_correct_excerpt_cannot_discard_a_separate_disclosure_of_help(qualifier):
@@ -113,6 +115,8 @@ def test_correct_excerpt_cannot_discard_a_separate_disclosure_of_help(qualifier)
     '同学以为我是照着抄的，但这一次是我自己写的。',
     '妈妈没有给我提示，只帮我拿了草稿纸。',
     '妈妈在旁边看我写作业。',
+    '昨天老师把步骤列在黑板上，我照着写的。这次自己推出来了。',
+    '妈妈把算式写在纸上和我对答案，我自己早就做好了。',
     '如果妈妈帮我算，就不是自己做的了。',  # speech about a hypothetical
 ])
 def test_past_denied_or_incidental_help_does_not_cancel_current_independence(qualifier):
