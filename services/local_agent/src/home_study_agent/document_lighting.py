@@ -131,6 +131,88 @@ def possible_hand_region_ratio(image: np.ndarray) -> float:
         largest_candidate = max(largest_candidate, area_ratio)
     return largest_candidate
 
+
+def _exterior_ink_centers(gray: np.ndarray, outside: np.ndarray) -> np.ndarray:
+    """Possible isolated strokes outside the proposed page, in sample coordinates."""
+    if not outside.any():
+        return np.empty((0, 2), np.float64)
+    smooth = cv2.medianBlur(gray, 3)
+    noise = np.median(cv2.absdiff(gray, smooth)[outside])
+    field = cv2.morphologyEx(smooth, cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8))
+    marks = outside & (cv2.subtract(field, smooth) >= max(6, 4 * noise + 2))
+    _, _, parts, centers = cv2.connectedComponentsWithStats(marks.astype(np.uint8), 8)
+    keep = ((parts[1:, cv2.CC_STAT_AREA] >= 8) & (parts[1:, cv2.CC_STAT_WIDTH] >= 3)
+            & (parts[1:, cv2.CC_STAT_HEIGHT] >= 3))
+    return centers[1:][keep]
+
+
+def _fine_ink_centers(gray: np.ndarray, outside: np.ndarray, factors: np.ndarray) -> np.ndarray:
+    # Looking at the average alone hides strokes thinner than the sampling cell.
+    # Use a dark envelope to locate candidates, then verify ink at sensor scale.
+    k = min(31, round(3 / min(factors)) | 1)
+    pooled = cv2.erode(cv2.GaussianBlur(gray, (3, 3), 0), np.ones((k, k), np.uint8))
+    sample = cv2.resize(pooled, outside.shape[::-1], interpolation=cv2.INTER_NEAREST)
+    candidates = _exterior_ink_centers(sample, outside)
+    confirmed = []
+    # Keep the native-resolution work bounded on mottled desktops.
+    for x, y in candidates[:32]:
+        px, py = np.rint([x, y] / factors).astype(int)
+        r = max(24, 4 * k)
+        x0, y0 = max(0, px - r), max(0, py - r)
+        patch = gray[y0:py+r+1, x0:px+r+1]
+        smooth = cv2.GaussianBlur(patch, (3, 3), 0)
+        noise = np.median(cv2.absdiff(patch, smooth))
+        field = cv2.morphologyEx(smooth, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+        dark = cv2.subtract(field, smooth) >= max(7, 4 * noise + 2)
+        # Nearby text inside the paper must never corroborate an exterior spot.
+        xs = ((x0 + np.arange(patch.shape[1])) * factors[0]).astype(int)
+        ys = ((y0 + np.arange(patch.shape[0])) * factors[1]).astype(int)
+        dark &= outside[np.ix_(ys, xs)]
+        _, _, stats, centers = cv2.connectedComponentsWithStats(dark.astype(np.uint8), 8)
+        for (_, _, width, height, area), (cx, cy) in zip(stats[1:], centers[1:]):
+            if max(width, height) >= 12 and area >= 15:
+                confirmed.append(((x0 + cx) * factors[0], (y0 + cy) * factors[1]))
+                break
+    return np.array(confirmed)
+
+
+def exterior_ink_lighting(gray: np.ndarray, corners: np.ndarray) -> PageLighting | None:
+    """Check the actual crop independently of any global shadow threshold.
+
+    A single minus sign or digit cannot establish a text row, but losing it
+    can change the answer. Preserve the full frame when it is ambiguous.
+    """
+    scale = min(1.0, 960 / max(gray.shape))
+    sample = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else gray
+    factors = np.array(sample.shape[::-1]) / gray.shape[::-1]
+    points = np.rint(corners.reshape(-1, 2) * factors).astype(np.int32)
+    quad = cv2.fillConvexPoly(np.zeros_like(sample), points, 1)
+    # Exclude the paper edge and its compression halo, as in the quality check.
+    outside = cv2.dilate(quad, np.ones((7, 7), np.uint8)) == 0
+    centers = _exterior_ink_centers(sample, outside)
+    if not len(centers) and scale < 1 and outside.any():
+        centers = _fine_ink_centers(gray, outside, factors)
+    if not len(centers):
+        return None
+    field = cv2.morphologyEx(sample, cv2.MORPH_CLOSE, np.ones((17, 17), np.uint8))
+    field = cv2.GaussianBlur(field, (0, 0), 3)
+    if len(centers) <= 2:
+        # A short isolated stroke can disappear at the ordinary 48-level
+        # gain floor. Boost only its neighbourhood when substantial contrast
+        # survives median filtering. Never amplify a clipped black exterior.
+        contrast = cv2.subtract(field, cv2.medianBlur(sample, 3))
+        floor = np.full_like(sample, 48)
+        for x, y in np.rint(centers).astype(int):
+            roi = np.s_[max(0, y-12):y+13, max(0, x-12):x+13]
+            if (20 <= field[y, x] < 48
+                    and np.count_nonzero(outside[roi] & (contrast[roi] >= 14)) >= 12):
+                cv2.circle(floor, (x, y), 34, 30, -1)
+        if (floor < 48).any():
+            floor = cv2.GaussianBlur(floor, (0, 0), 5)
+            return PageLighting(np.maximum(field, floor), centers / factors, 30)
+    return PageLighting(field, centers / factors)
+
+
 def dark_surround_evidence(gray: np.ndarray, page, background: np.ndarray, ink: np.ndarray,
                            stroke_groups, scale: float) -> dict:
     """Prove a dark surround on the uncorrected, bounded quality-analysis image.
@@ -180,13 +262,7 @@ def dark_surround_evidence(gray: np.ndarray, page, background: np.ndarray, ink: 
                 return evidence
     # The row detectors need several aligned glyphs. Even a short number
     # visible outside a bright quadrilateral can be work on a shadowed page.
-    smooth = cv2.medianBlur(gray,3)
-    noise = np.median(cv2.absdiff(gray, smooth)[outside])
-    field = cv2.morphologyEx(smooth,cv2.MORPH_CLOSE,np.ones((13,13),np.uint8))
-    marks = outside & (cv2.subtract(field, smooth) >= max(6, 4*noise+2))
-    _, _, parts, _ = cv2.connectedComponentsWithStats(marks.astype(np.uint8),8)
-    if np.any((parts[1:,cv2.CC_STAT_AREA] >= 8) & (parts[1:,cv2.CC_STAT_WIDTH] >= 3)
-              & (parts[1:,cv2.CC_STAT_HEIGHT] >= 3)):
+    if len(_exterior_ink_centers(gray, outside)):
         return evidence
     # Letters can be dark. A continuous shadow band, missing corner, occluding
     # object or a dim side of the paper must remain reviewable. Use the

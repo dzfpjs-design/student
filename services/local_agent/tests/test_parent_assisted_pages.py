@@ -195,6 +195,48 @@ def test_published_warning_keeps_full_text_after_restart_without_granting_intake
         assert client.get(listing, params=params, headers=headers).json()['items'] == shown
 
 
+def test_warning_sections_are_local_to_one_frame_and_reconstructed_after_restart(tmp_path):
+    import json
+    from test_visual_capture_producer import configure, capture, revise
+    from test_worksheet_review_sections import synthetic
+    settings = Settings(data_dir=tmp_path, database_path=tmp_path/'app.db',
+                        maintenance_enabled=False, session_token=LOCAL['X-HSC-Session'])
+    listing = BASE+'/assisted-page-previews'
+    with TestClient(create_app(settings), client=('127.0.0.1', 4170)) as client:
+        client.headers.update(LOCAL)
+        configure(client)
+        route, db, _ = start_homework(client)
+        sid = route.split('/')[3]
+        headers = unlock(client, setup=True)
+        artifact, _ = capture(client, sid, key='warning-spread')
+        aid = artifact['artifact_id']
+        with db.connect() as c:
+            receipt = json.loads(c.execute('SELECT details_json FROM capture_artifact WHERE artifact_id=?',
+                                           (aid,)).fetchone()[0])
+            sheet, text = synthetic(digest=receipt['monitor_frame_sha256'])
+            receipt.update(sheet)
+            c.execute("""UPDATE capture_artifact SET status='quality_warning',extracted_text=?,
+                         details_json=? WHERE artifact_id=?""", (text, json.dumps(receipt), aid))
+            c.commit()
+        assert revise(client, sid, artifact).is_success
+        params = {'include_published':True, 'session_id':sid}
+        shown, = client.get(listing, params=params, headers=headers).json()['items']
+        assert shown['text'] == text and shown['review_only'] is True
+        assert [s['figure'] for s in shown['paper_sections']] == ['图3-2', '图3-5']
+        assert [p['number'] for p in shown['paper_sections'][1]['parts']] == [1, 2]
+        data = {'session_id':sid, 'artifact_id':aid, 'expected_count':2, 'helper':'mother',
+                'whole_page_assisted':True, 'client_action_id':'never-register-sections'}
+        assert client.post(BASE+'/assisted-pages', json=data, headers=headers).status_code == 404
+    with TestClient(create_app(settings), client=('127.0.0.1', 4170)) as client:
+        headers = unlock(client, setup=False)
+        assert client.get(listing, params=params, headers=headers).json()['items'] == [shown]
+        with db.connect() as c:
+            c.execute("UPDATE capture_artifact SET extracted_text=? WHERE artifact_id=?", (text+'。', aid))
+            c.commit()
+        changed, = client.get(listing, params=params, headers=headers).json()['items']
+        assert changed['text'] == text+'。' and 'paper_sections' not in changed
+
+
 def test_formal_artifact_reads_its_own_completed_job_and_requires_same_image_for_preview_join(tmp_path, monkeypatch):
     from test_visual_capture_producer import configure, capture, revise
     settings = Settings(data_dir=tmp_path, database_path=tmp_path/'app.db',

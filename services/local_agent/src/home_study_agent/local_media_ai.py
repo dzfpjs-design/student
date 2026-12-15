@@ -900,7 +900,9 @@ class LocalMediaAI:
         if (dark_ratio > 0.38 and brightness >= 45
                 and not content_metrics.get('dark_surround_proven')):
             issues.append("heavy_shadow")
-            messages.append("画面阴影较重，请移开遮挡或调整灯光。")
+            messages.append("画面暗区较多，请先让纸张四边入镜，再检查遮挡和照明。"
+                            if content_metrics.get('page_candidate_at_edge')
+                            else "画面暗区较多，请检查纸面是否有阴影或遮挡。")
         if possible_hand_ratio >= 0.035:
             issues.append("possible_hand_occlusion")
             messages.append("页面中可能有手部遮挡，请移开手并检查题目是否完整。")
@@ -928,8 +930,12 @@ class LocalMediaAI:
         merged["messages"] = list(dict.fromkeys(merged.get("messages", [])))
         for issue in pipeline.get("issues", []):
             if issue not in capture_quality.get("issues", []):
-                message = ("阴影影响了页边定位，已保留完整画面识别，请对照原页核对。"
-                           if issue == "page_boundary_uncertain" else f"OCR预处理提示：{issue}。请人工确认页面。")
+                if issue == "page_boundary_uncertain":
+                    message = ("页边笔迹可能未识别或读错，请对照原页核对数字和符号。"
+                               if pipeline.get('metrics', {}).get('unread_boundary_ink')
+                               else "纸面边界外可能还有笔迹，已保留完整画面，请对照原页核对。")
+                else:
+                    message = f"OCR预处理提示：{issue}。请人工确认页面。"
                 merged["messages"].append(message)
         merged["passed"] = not merged["issues"]
         merged["pipeline_metrics"] = pipeline.get("metrics", {})

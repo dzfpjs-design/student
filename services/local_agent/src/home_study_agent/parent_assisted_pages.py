@@ -5,6 +5,7 @@ from uuid import uuid4
 from .document_text_continuity import attach_text_continuity, stored_observation
 from .mistake_learning_intake import _digest, _now, insert_intake_card
 from .parent_paper_vision import add_paper_vision_readings, add_page_geometry
+from .worksheet_review_sections import flag_numeric_differences, review_sections
 from .parent_handwriting_reviews import SCHEMA as HANDWRITING_REVIEW_SCHEMA, add_handwriting_reviews, write_handwriting_review
 
 
@@ -35,6 +36,27 @@ _FORMAL_PAGES = """WITH formal AS (
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def _add_review_sections(c, child, session, items):
+    # Fetch geometry only for the displayed warnings in this read transaction.
+    # Avoid copying all the session's OCR receipts into the pagination sort.
+    wanted = {r['artifact_id']: r for r in items if r.get('review_only') and '图' in r['text']}
+    if not wanted:
+        return
+    rows = c.execute("""SELECT a.artifact_id,a.details_json
+        FROM json_each(?) k JOIN capture_artifact a ON a.artifact_id=k.value
+        WHERE a.child_id=? AND a.session_id=? AND a.artifact_type='document_ocr'
+          AND a.status='quality_warning'""", (_json(list(wanted)), child, session))
+    readings = []
+    for row in rows:
+        item = wanted[row['artifact_id']]
+        details = json.loads(row['details_json'])
+        sections = review_sections(details, item['text'])
+        if sections:
+            item['paper_sections'] = sections
+            readings.append((item, details))
+    flag_numeric_differences(readings)
 
 
 def _anchor(row):
@@ -152,6 +174,7 @@ class ParentAssistedPages:
                 else:
                     item.update(preview_id=row['preview_id'], anchor_id=_anchor(row))
                 items.append(item)
+            _add_review_sections(c, child, session, items)
             _suggest_complementary_previews(c, child, session, items)
             add_page_geometry(c, child, session, rows[:20], items, vision)
             return {'items': items, 'has_more': len(rows) > 20}

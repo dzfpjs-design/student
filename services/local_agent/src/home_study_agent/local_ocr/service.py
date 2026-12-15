@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from ..document_lighting import (compensate_lighting, dark_surround_evidence, estimate_page_lighting,
-                                 possible_hand_region_ratio)
+                                 exterior_ink_lighting, possible_hand_region_ratio)
 
 from .resource_budget import CpuResourceQueue
 from .formula_recognition import FormulaRecognitionProvider
@@ -47,7 +47,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 22
+OCR_PIPELINE_VERSION = 23
 
 
 def _incomplete_reread(reading: dict) -> bool:
@@ -491,6 +491,16 @@ class LocalOcrService:
         except (ValueError, TypeError, KeyError, np.linalg.LinAlgError):
             # Preserve OCR for local review, but never fabricate missing geometry.
             text_geometry = None
+        # Compare in the original frame, after any orientation or mirroring.
+        # Missing geometry cannot establish that the edge marks were read.
+        boundary_points = quality['metrics'].pop('boundary_ink_points', ())
+        if boundary_points:
+            boxes = [np.asarray(record['frame_polygon'], np.float32)
+                     for record in (text_geometry or {}).get('lines', [])
+                     if lines[record['line_index']]['confidence'] >= .78]
+            quality['metrics']['unread_boundary_ink'] = any(
+                not any(cv2.pointPolygonTest(box, tuple(point), False) >= 0 for box in boxes)
+                for point in boundary_points)
         review_fragment = None
         if (len(lines) == 1 and len(lines[0]["text"].strip()) == 1 and lines[0]["confidence"] < .78
                 and orientation_ambiguous and {"too_dark", "blurred"} <= set(quality["issues"])
@@ -748,6 +758,10 @@ def _page_content_quality(gray: np.ndarray, *, stroke_groups=None) -> tuple[list
     metrics = {'content_quality_version': 1, 'analysis_pixels': int(gray.size),
                'ink_pixels': int(values.size), 'ink_contrast': round(ink_contrast, 1),
                'internal_bright_gaps': 0, 'aligned_bright_gaps': 0, 'faded_gap_edges': 0}
+    if page is not None and cv2.contourArea(page) >= gray.size * .3:
+        x, y, width, height = cv2.boundingRect(page)
+        metrics['page_candidate_at_edge'] = (
+            x == 0 or y == 0 or x + width == gray.shape[1] or y + height == gray.shape[0])
     if values.size < 12:
         return ['content_unverifiable'], metrics
     if ink_contrast < 40:
@@ -842,9 +856,18 @@ def _prepare_page(image: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray]:
                                 break
                     if outside >= 3:
                         crop_would_drop_ink = True
-                        issues.append("page_boundary_uncertain")
                         break
             if not crop_would_drop_ink:
+                boundary_lighting = exterior_ink_lighting(gray, corners)
+                if boundary_lighting is not None:
+                    crop_would_drop_ink = True
+                    if len(boundary_lighting.ink_centers) <= 2:
+                        content_metrics['boundary_ink_points'] = boundary_lighting.ink_centers.tolist()
+                    if lighting is None:
+                        lighting = boundary_lighting
+            if crop_would_drop_ink:
+                issues.append("page_boundary_uncertain")
+            else:
                 working, frame_to_prepared = _perspective_crop(image, corners.reshape(4, 2).astype("float32"), return_transform=True)
                 perspective_applied = True
     if content_metrics.get('dark_surround_proven') and (

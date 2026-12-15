@@ -242,6 +242,227 @@ it('expands the complete saved OCR locally without selecting, uploading or submi
   expect(calls.some(path => path.includes('/cloud-review'))).toBe(false)
 })
 
+it('reads interleaved printed lines by figure and subpart locally, independently of the selected work', async () => {
+  const first = {figure:'图4-9', lines:['如图4-9，长方形的长是8厘米，','宽是5厘米。'], parts:[
+    {number:1, lines:['（1）长方形的周长是','多少？']},
+    {number:2, lines:['（2）长方形的面积是','多少？']}
+  ]}
+  const second = {figure:'图4-10', lines:['如图4-10，画出对称轴。'], parts:[]}
+  const text = [first.lines[0], ...second.lines, first.lines[1], first.figure, ...first.parts[0].lines,
+    second.figure, ...first.parts[1].lines, '页尾保留在全文'].join('\n')
+  const calls: string[] = []
+  async function request<T>(path:string): Promise<T> {
+    calls.push(path)
+    if (path.endsWith('/assisted-page-previews?include_published=true')) return {sessions:[{session_id:'s',started_at:now}]} as T
+    if (path.includes('&offset=0')) return {items:[
+      {...warning, text, paper_sections:[first, second]}, frame('clean','可选的普通题干')
+    ], has_more:true} as T
+    if (path.includes('&offset=2')) return {items:[{...warning, artifact_id:'older', text:'另一张纸', paper_sections:[first]}]} as T
+    return {items:[]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  const clean = await screen.findByRole('checkbox',{name:/可选的普通题干/})
+  fireEvent.click(clean)
+  const card = within(screen.getByRole('article',{name:/仅供核对的纸页/}))
+  expect(card.getByText(/图号不代表题号/)).toBeVisible()
+  expect(card.queryByRole('checkbox')).toBeNull()
+  const requestCount = calls.length
+  const figure = card.getByRole('button',{name:first.figure})
+  fireEvent.click(figure)
+  expect(figure).toHaveAttribute('aria-expanded','true')
+  const region = card.getByRole('region',{name:/图4-9/})
+  expect(region.textContent).toContain(first.lines.join('\n'))
+  expect(region).not.toHaveTextContent('对称轴')
+  for (const part of first.parts) expect(region.textContent).toContain(part.lines.join('\n'))
+  click('第 2 问')
+  expect(region).toHaveTextContent('面积')
+  expect(region).not.toHaveTextContent('周长')
+  expect(region).toHaveTextContent('宽是5厘米')
+  click('第 1 问')
+  expect(region).toHaveTextContent('周长')
+  expect(region).not.toHaveTextContent('面积')
+  click(second.figure)
+  expect(figure).toHaveAttribute('aria-expanded','false')
+  expect(card.getByText(second.lines[0])).toBeVisible()
+  expect(card.queryByRole('group',{name:'选读小问'})).toBeNull()
+  fireEvent.click(figure)
+  expect(card.getByRole('button',{name:'全部小问'})).toHaveAttribute('aria-pressed','true')
+  const full = card.getByRole('button',{name:/查看识别全文/})
+  fireEvent.click(full)
+  expect(document.getElementById(full.getAttribute('aria-controls')!)?.textContent).toBe(text)
+  expect(figure).toHaveAttribute('aria-expanded','false')
+  fireEvent.click(figure)
+  expect(full).toHaveAttribute('aria-expanded','false')
+  expect(card.queryByText(/页尾保留在全文/)).toBeNull()
+  expect(card.getAllByRole('button').every(button => button.getAttribute('type') === 'button')).toBe(true)
+  expect(clean).toBeChecked()
+  expect(screen.getByRole('button',{name:'清除已选 1 条'})).toBeVisible()
+  expect(calls).toHaveLength(requestCount)
+  click('较早记录')
+  expect(await screen.findByText('另一张纸')).toBeVisible()
+  expect(screen.queryByRole('button',{name:first.figure})).toBeNull()
+  click('较新记录')
+  expect(await screen.findByRole('button',{name:first.figure})).toHaveAttribute('aria-expanded','false')
+  expect(screen.queryByRole('group',{name:'选读小问'})).toBeNull()
+})
+
+it('distinguishes two captures of the same figure by their own timestamp and OCR', async () => {
+  async function request<T>(path:string): Promise<T> {
+    if (path.endsWith('/assisted-page-previews?include_published=true')) return {sessions:[{session_id:'s',started_at:now}]} as T
+    if (path.includes('&offset=0')) return {items:[7,3].map(i => {
+      const text = `如图4-9，边长是${i}厘米。`
+      return {...warning, artifact_id:`snapshot-${i}`, created_at:`2026-11-30T11:00:0${i}Z`, text,
+        paper_sections:[{figure:'图4-9', lines:[text], parts:[]}]}
+    })} as T
+    return {items:[]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  const [latest, older] = await screen.findAllByRole('button',{name:'图4-9'})
+  expect(latest).toHaveAccessibleDescription(/:07 · 已保存整页/)
+  expect(older).toHaveAccessibleDescription(/:03 · 已保存整页/)
+  fireEvent.click(latest)
+  expect(older).toHaveAttribute('aria-expanded','false')
+  fireEvent.click(older)
+  const [first, second] = screen.getAllByRole('region',{name:/图4-9/})
+  expect(first).toHaveTextContent(/:07.*7厘米/)
+  expect(second).toHaveTextContent(/:03.*3厘米/)
+  fireEvent.click(latest)
+  expect(second).toBeVisible()
+})
+
+it('jumps to the latest readable capture in this batch and replaces the index on paging, refresh and session change', async () => {
+  function capture(figure:string, i:number) {
+    const text = `如${figure}，求边长为${i}厘米的正方形的面积。`
+    return {...warning, artifact_id:`snapshot-${i}`, created_at:`2026-11-30T11:00:${i}Z`, text,
+      paper_sections:[{figure, lines:[text], parts:[]}]}
+  }
+  const batch = [...Array.from({length:14}, (_,i) => frame(String(i),'普通预览')),
+    capture('图4-9',11), capture('图4-9',19), capture('图4-10',17), {...capture('图4-9',22), text:'文字有差异'}]
+  const calls: string[] = []
+  let refreshed = false
+  async function request<T>(path:string): Promise<T> {
+    calls.push(path)
+    if (path.endsWith('/assisted-page-previews?include_published=true')) return {sessions:[
+      {session_id:'s',started_at:now}, {session_id:'other',started_at:'2026-11-29T11:00:00Z'}
+    ]} as T
+    if (path.includes('session_id=other')) return {items:[frame('no-figures','没有图号')]} as T
+    if (path.includes('&offset=0')) return {items:refreshed ? [capture('图6',41)] : batch, has_more:true} as T
+    if (path.includes('&offset=18')) return {items:[capture('图5',31)]} as T
+    return {items:[]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  const summary = await screen.findByText('按图号定位 · 本批 2 个图号')
+  const menu = summary.closest('details')!
+  expect(menu.closest('.assisted-page-frames')).toBeNull()
+  const before = calls.length
+  fireEvent.click(summary)
+  expect(menu.open).toBe(true)
+  const shortcuts = within(menu).getAllByRole('button')
+  expect(shortcuts.map(button => button.textContent)).toEqual(['图4-9','图4-10'])
+  expect(shortcuts[0]).toHaveAccessibleName(/定位图4-9.*:19/)
+  fireEvent.click(shortcuts[0])
+  expect(menu.open).toBe(false)
+  const [older, newer] = screen.getAllByRole('button',{name:'图4-9'})
+  expect(newer).toHaveFocus()
+  expect(newer).toHaveAttribute('aria-expanded','true')
+  expect(older).toHaveAttribute('aria-expanded','false')
+  expect(screen.getByRole('region',{name:/图4-9/})).toHaveTextContent('19厘米')
+  fireEvent.click(summary)
+  fireEvent.click(shortcuts[0])
+  expect(newer).toHaveFocus()
+  expect(newer).toHaveAttribute('aria-expanded','true')
+  expect(calls).toHaveLength(before)
+  expect(screen.queryByRole('button',{name:/清除已选/})).toBeNull()
+  click('较早记录')
+  fireEvent.click(await screen.findByText('按图号定位 · 本批 1 个图号'))
+  expect(screen.getByRole('button',{name:/定位图5/})).toBeVisible()
+  expect(screen.queryByRole('button',{name:/定位图4/})).toBeNull()
+  click('较新记录')
+  expect(await screen.findByText('按图号定位 · 本批 2 个图号')).toBeVisible()
+  expect(screen.queryByRole('region',{name:/图4-9/})).toBeNull()
+  refreshed = true
+  click('刷新纸面记录')
+  fireEvent.click(await screen.findByText('按图号定位 · 本批 1 个图号'))
+  expect(screen.getByRole('button',{name:/定位图6/})).toBeVisible()
+  expect(screen.queryByRole('button',{name:/定位图4/})).toBeNull()
+  fireEvent.change(screen.getByLabelText('选择作业日期'),{target:{value:'other'}})
+  expect(await screen.findByText('没有图号')).toBeVisible()
+  expect(screen.queryByText(/按图号定位/)).toBeNull()
+})
+
+it('compares only the other validated stem for this figure in this batch and resets when switching figures', async () => {
+  const sections = ['peer', 'missing', 'not-same-figure', 'invalid-lines', 'selectable'].map((id,i) => ({
+    figure:`图${i+1}`, lines:[`如图${i+1}，正方形的边长是8厘米。`], parts:[], numeric_conflict_with:id
+  }))
+  const peerText = '如图1，正方形的边长是3厘米。'
+  const peer = {...warning, artifact_id:'peer', created_at:'2026-11-30T11:00:01Z',
+    text:peerText+'\n（1）计算面积。\n另一张纸的作答', paper_sections:[
+      {figure:'图1', lines:[peerText], parts:[{number:1,lines:['（1）计算面积。']}]}
+    ]}
+  const calls: string[] = []
+  async function request<T>(path:string): Promise<T> {
+    calls.push(path)
+    if (path.endsWith('/assisted-page-previews?include_published=true')) return {sessions:[{session_id:'s',started_at:now}]} as T
+    if (path.includes('&offset=0')) return {items:[
+      {...warning, text:sections.flatMap(s=>s.lines).join('\n'), paper_sections:sections}, peer,
+      {...peer, artifact_id:'not-same-figure'}, {...peer, artifact_id:'invalid-lines', text:'另一条文字',
+        paper_sections:[{figure:'图4', lines:['错误的来源'], parts:[]}]},
+      {artifact_id:'selectable',created_at:now,text:'普通页',paper_sections:[{figure:'图5',lines:['普通页'],parts:[]}]}
+    ]} as T
+    return {items:[]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  const card = within((await screen.findAllByRole('article',{name:/仅供核对的纸页/}))[0])
+  const before = calls.length
+  fireEvent.click(card.getByRole('button',{name:'图1'}))
+  const region = card.getByRole('region',{name:/图1/})
+  expect(region).toHaveTextContent('数字或符号读法不一致')
+  expect(region).not.toHaveTextContent(peerText)
+  const compare = card.getByRole('button',{name:'对照另一条'})
+  expect(compare).toHaveAttribute('type','button')
+  fireEvent.click(compare)
+  expect(region).toHaveTextContent(/本条.*:07.*8厘米.*另一条.*:01.*3厘米/)
+  expect(region).not.toHaveTextContent(/计算面积|另一张纸的作答/)
+  for (const figure of ['图2','图3','图4','图5']) {
+    fireEvent.click(card.getByRole('button',{name:figure}))
+    expect(card.getByText(/相似题干的数字或符号读法不一致/)).toBeVisible()
+    expect(card.queryByRole('button',{name:/对照另一条|收起对照/})).toBeNull()
+    expect(card.queryByText(/3厘米/)).toBeNull()
+  }
+  fireEvent.click(card.getByRole('button',{name:'图1'}))
+  expect(card.getByRole('button',{name:'对照另一条'})).toHaveAttribute('aria-expanded','false')
+  fireEvent.click(card.getByRole('button',{name:/查看识别全文/}))
+  expect(card.queryByText(/3厘米/)).toBeNull()
+  expect(calls).toHaveLength(before)
+})
+
+it('retains original OCR when figure groups are empty, ambiguous or malformed', async () => {
+  const text = '如图3，看图作答。'
+  const section = {figure:'图3', lines:[text], parts:[]}
+  const invalid = [[], {}, [null, {...section, parts:[null]}, {...section, figure:'图4', parts:[{number:1,lines:['不同的纸']}]},
+    {...section, figure:'图5', lines:[]}], [section, section]]
+  async function request<T>(path:string): Promise<T> {
+    if (path.endsWith('/assisted-page-previews?include_published=true')) return {sessions:[{session_id:'s',started_at:now}]} as T
+    if (path.includes('&offset=0')) return {items:invalid.map((paper_sections,i) => ({
+      ...warning, artifact_id:`page-${i}`, text, paper_sections
+    }))} as T
+    return {items:[]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  const buttons = await screen.findAllByRole('button',{name:/查看识别全文/})
+  expect(buttons).toHaveLength(invalid.length)
+  expect(screen.queryByText('按图号选读')).toBeNull()
+  for (const button of buttons) {
+    fireEvent.click(button)
+    expect(document.getElementById(button.getAttribute('aria-controls')!)?.textContent).toBe(text)
+  }
+})
+
 it('clears a stale formal selection when a refreshed page is marked review only', async () => {
   let changed = false
   const mutations: string[] = []

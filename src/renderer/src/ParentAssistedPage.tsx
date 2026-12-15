@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { requestParentLocal } from './api'
 import { GeometryReview } from './GeometryReview'
 import { bookSubjects } from './MistakeBookBrowse'
@@ -10,7 +10,8 @@ type Preview = { preview_id: string; anchor_id: string; created_at: string; text
   printed_pair?: {previous_preview_id: string; question_count: number; recovered_numbers: number[]} }
 type FormalPage = { artifact_id: string; created_at: string; text: string | null }
 type SelectablePaper = (Preview | FormalPage) & { geometry?: unknown; review_only?: false }
-type WarningPage = FormalPage & { question_count: null; review_only: true }
+type PaperSection = { figure: string; lines: string[]; parts: { number: number; lines: string[] }[]; numeric_conflict_with?: string }
+type WarningPage = FormalPage & { question_count: null; review_only: true; paper_sections?: PaperSection[] }
 type PaperRecord = SelectablePaper | WarningPage
 const recordId = (record: PaperRecord) => 'artifact_id' in record ? record.artifact_id : record.preview_id
 const isPreview = (record: PaperRecord): record is Preview =>
@@ -417,26 +418,135 @@ async function actionId(childId: string, payload: object): Promise<string> {
   return [h.slice(0, 8), h.slice(8, 12), h.slice(12, 16), h.slice(16, 20), h.slice(20)].join('-')
 }
 
-function ReadOnlyPaper({ frame }: { frame: WarningPage }) {
+// Only navigate between lines of this saved page. Never infer a question ID from a figure.
+function readableSections(frame: WarningPage): PaperSection[] {
+  const sections = frame.paper_sections
+  if (!frame.text || !Array.isArray(sections) || !sections.length) return []
+  const source = new Set(frame.text.split(/\r?\n/))
+  const counts = new Map<string, number>()
+  for (const section of sections) {
+    if (typeof section?.figure === 'string') counts.set(section.figure, (counts.get(section.figure) ?? 0) + 1)
+  }
+  const present = (lines: string[]) => Array.isArray(lines) && lines.length > 0 &&
+    lines.every(line => typeof line === 'string' && line.trim() && source.has(line))
+  return sections.filter(section =>
+    typeof section?.figure === 'string' && /^图\d{1,3}(?:[-–—−‐]\d{1,3})?$/.test(section.figure) &&
+    counts.get(section.figure) === 1 &&
+    present(section.lines) && Array.isArray(section.parts) &&
+    section.parts.every((part, i) => part?.number === i + 1 && present(part.lines)))
+}
+
+type FigureLocation = { frame: WarningPage; figure: string }
+type Comparison = { stamp: string; lines: string[] }
+
+function indexPaperFigures(items: PaperRecord[]) {
+  const sections = new Map<WarningPage, PaperSection[]>()
+  const latest = new Map<string, WarningPage>()
+  const byId = new Map<string, WarningPage | null>()
+  for (const frame of items) {
+    if (!frame.review_only) continue
+    byId.set(frame.artifact_id, byId.has(frame.artifact_id) ? null : frame)
+    const readable = readableSections(frame)
+    sections.set(frame, readable)
+    for (const { figure } of readable) {
+      const previous = latest.get(figure)
+      if (Number.isFinite(Date.parse(frame.created_at)) &&
+        (!previous || Date.parse(frame.created_at) > Date.parse(previous.created_at))) latest.set(figure, frame)
+    }
+  }
+  const comparisons = new Map<PaperSection, Comparison>()
+  for (const [frame, group] of sections) {
+    for (const section of group) {
+      const other = section.numeric_conflict_with && byId.get(section.numeric_conflict_with)
+      if (!other || other === frame || !Number.isFinite(Date.parse(other.created_at))) continue
+      const match = sections.get(other)?.find(candidate => candidate.figure === section.figure)
+      if (match) comparisons.set(section, {stamp: time(other.created_at), lines: match.lines})
+    }
+  }
+  const figures = [...latest].sort(([a], [b]) => a.localeCompare(b, 'zh-CN', { numeric: true }))
+  return { sections, figures, comparisons }
+}
+
+const readingButton = (active: boolean) => ({
+  minHeight: '2.125rem', paddingInline: '.625rem',
+  ...(active && { background: '#126653', borderColor: '#126653', color: '#fff' })
+})
+
+function PaperSectionText({ section, stamp, comparison }: { section: PaperSection; stamp: string; comparison?: Comparison }) {
+  const [partNumber, setPartNumber] = useState<number | null>(null)
+  const [compare, setCompare] = useState(false)
+  const otherId = useId()
+  return <section aria-label={`${section.figure} 附近的题面文字`}>
+    <strong>{section.figure} · 题干</strong> <small style={{ whiteSpace: 'nowrap' }}>仅供核对 · {stamp}</small>
+    {typeof section.numeric_conflict_with === 'string' && section.numeric_conflict_with && <div>
+      <small style={{ color:'#874610' }}>相似题干的数字或符号读法不一致，请对照原卷。</small>
+      {comparison && <button type="button" className="secondary-button" aria-expanded={compare} aria-controls={otherId}
+        style={readingButton(compare)} onClick={() => setCompare(!compare)}>{compare ? '收起对照' : '对照另一条'}</button>}
+    </div>}
+    <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(100%, 13rem), 1fr))',gap:'.5rem'}}>
+      <div>{compare && comparison && <small className="assisted-page-source">本条 · {stamp}</small>}{section.lines.join('\n')}</div>
+      {comparison && <div id={otherId} hidden={!compare} style={{borderLeft:'3px solid #cc985d',paddingLeft:'.5rem'}}>
+        {compare && <><small className="assisted-page-source">另一条 · {comparison.stamp}</small>{comparison.lines.join('\n')}</>}
+      </div>}
+    </div>
+    {section.parts.length > 1 && <div role="group" aria-label="选读小问" className="assisted-page-actions">
+      {[null, ...section.parts.map(part => part.number)].map(number =>
+        <button key={number ?? 'all'} type="button" className="secondary-button" style={readingButton(number === partNumber)}
+          aria-pressed={number === partNumber} onClick={() => setPartNumber(number)}>
+          {number === null ? '全部小问' : `第 ${number} 问`}
+        </button>)}
+    </div>}
+    {section.parts.map(part => (partNumber === null || partNumber === part.number) &&
+      <div key={part.number} style={{ marginTop: '.5rem' }}>{part.lines.join('\n')}</div>)}
+  </section>
+}
+
+function ReadOnlyPaper({ frame, index, location }: {
+  frame: WarningPage; index: ReturnType<typeof indexPaperFigures>; location?: FigureLocation
+}) {
   const id = useId()
-  const [expanded, setExpanded] = useState(false)
+  const sections = index.sections.get(frame) ?? []
+  const activeButton = useRef<HTMLButtonElement>(null)
+  const [view, setView] = useState<{figure: string}>()
+  const selected = sections.find(section => section.figure === view?.figure)
+  const expanded = view?.figure === 'all'
+  useLayoutEffect(() => {
+    if (location) setView(location)
+  }, [location])
+  useLayoutEffect(() => {
+    // Only explicit jumps from the batch index should move focus or scroll the list.
+    const button = activeButton.current
+    const list = button?.closest('.assisted-page-frames')
+    if (!location || location !== view || !button || !list) return
+    button.focus({preventScroll:true})
+    const card = button.closest('article')
+    const top = card && card.offsetHeight <= list.clientHeight ? card.getBoundingClientRect().top : button.getBoundingClientRect().top - 8
+    list.scrollTop += top - list.getBoundingClientRect().top
+    list.scrollIntoView?.({block:'nearest'})
+  }, [location, view])
   const text = frame.text ?? ''
   const excerpt = text.trim()
   const stamp = time(frame.created_at)
   return <article className="assisted-page-frame" aria-label={`仅供核对的纸页 · ${stamp}`}>
     <div style={{ minWidth: 0, width: '100%' }}>
-      <strong>{stamp} · 已保存整页</strong>
+      <strong id={`${id}-stamp`}>{stamp} · 已保存整页</strong>
       <span className="assisted-page-source" style={{ color: '#874610' }}>画质警告 · 仅供核对</span>
-      <small>识别文字可能有遗漏或误读，不能作为完整题目入本或安排复测。</small>
+      {sections.length > 0 ? <>
+        <small>只含识别文字，分组可能有误，不能入本或安排复测。</small>
+        <div><strong>按图号选读</strong> <small>图号不代表题号。图形请看原卷，答案未经核实。</small></div>
+      </> : <small>识别文字可能有遗漏或误读，不能作为完整题目入本或安排复测。</small>}
       {excerpt ? <>
-        {!expanded && <span className="assisted-page-excerpt">{excerpt.slice(0, 64)}{excerpt.length > 64 && '…'}</span>}
         <div className="assisted-page-actions">
+          {sections.map(section => <button key={section.figure} type="button" className="secondary-button" ref={section === selected ? activeButton : null}
+            aria-expanded={section === selected} aria-controls={id} aria-describedby={`${id}-stamp`} style={readingButton(section === selected)}
+            onClick={() => setView(section === selected ? undefined : {figure:section.figure})}>{section.figure}</button>)}
           <button type="button" className="secondary-button" aria-expanded={expanded} aria-controls={id}
             aria-label={`${expanded ? '收起' : '查看'}识别全文 · ${stamp}`}
-            onClick={() => setExpanded(value => !value)}>{expanded ? '收起识别全文' : '查看识别全文'}</button>
+            onClick={() => setView(expanded ? undefined : {figure:'all'})}>{expanded ? '收起识别全文' : '查看识别全文'}</button>
         </div>
-        <div id={id} hidden={!expanded} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginTop: '.5rem' }}>
-          {expanded && text}
+        {!expanded && !selected && <span className="assisted-page-excerpt">{excerpt.slice(0, 64)}{excerpt.length > 64 && '…'}</span>}
+        <div id={id} hidden={!expanded && !selected} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginTop: '.5rem' }}>
+          {expanded ? text : selected && <PaperSectionText key={selected.figure} section={selected} stamp={stamp} comparison={index.comparisons.get(selected)}/>}
         </div>
       </> : <p>这一页没有可读文字，请对照原卷或重新拍摄。</p>}
     </div>
@@ -450,6 +560,9 @@ function PageForm({ child, session, base, request, onSaved, photoScope }: {
   const [offsets, setOffsets] = useState([0])
   const offset = offsets[offsets.length - 1]
   const frames = useRead<{ items: PaperRecord[]; has_more: boolean }>(request, `${base}/assisted-page-previews?session_id=${encodeURIComponent(session)}&offset=${offset}&include_published=true`, photoScope)
+  const index = useMemo(() => indexPaperFigures(frames.data?.items ?? []), [frames.data])
+  const [location, locate] = useState<FigureLocation>()
+  useLayoutEffect(() => locate(undefined), [frames.data])
   const [selected, setSelected] = useState<SelectablePaper[]>([])
   const [subject, setSubject] = useState('')
   const [helper, setHelper] = useState<Helper>('guardian')
@@ -519,9 +632,22 @@ function PageForm({ child, session, base, request, onSaved, photoScope }: {
   }
   return <form onSubmit={e => { e.preventDefault(); void save() }}>
     <fieldset disabled={saving}><legend>选择同一面的纸面记录</legend>
+      {index.figures.length > 0 && <details style={{marginBottom:'.5rem'}}>
+        <summary style={{cursor:'pointer', paddingBlock:'.375rem', fontWeight:650}}>按图号定位 · 本批 {index.figures.length} 个图号</summary>
+        <small>打开本批最近一条可读记录。相同图号的记录分别保留。</small>
+        <div className="assisted-page-actions">
+          {index.figures.map(([figure, frame]) => <button type="button" key={figure} className="secondary-button"
+            style={readingButton(false)} aria-label={`定位${figure} · ${time(frame.created_at)}`} onClick={event => {
+              const menu = event.currentTarget.closest('details')
+              if (menu) menu.open = false
+              locate({frame, figure})
+            }}>{figure}</button>)}
+        </div>
+      </details>}
       {frames.failed ? <Retry onClick={frames.retry}>该次作业的采集记录读取失败。</Retry> : !frames.data ? <p role="status">正在读取纸面文字…</p> :
         items.length ? <div className="assisted-page-frames">{items.map(frame => {
-          if (frame.review_only) return <ReadOnlyPaper key={frame.artifact_id} frame={frame}/>
+          if (frame.review_only) return <ReadOnlyPaper key={frame.artifact_id} frame={frame}
+            index={index} location={location?.frame === frame ? location : undefined}/>
           if (reviewIds.has(recordId(frame))) return null
           const first = selected[0]
           const checked = selected.some(p => recordId(p) === recordId(frame))
