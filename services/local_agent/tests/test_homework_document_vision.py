@@ -40,6 +40,33 @@ def setup_homework_vision(client, handler):
     return root, db, sid, service
 
 
+def test_failed_local_region_check_keeps_the_page_and_safe_reason_after_restart(tmp_path, monkeypatch):
+    posts = []
+    with client_for(tmp_path) as client:
+        root, db, sid, service = setup_homework_vision(client, lambda req: posts.append(1))
+        def fail_local(*args):
+            raise DocumentVisionError('DOCUMENT_VISION_REGIONS_UNPROVEN', diagnostic_stage='line_readback')
+        monkeypatch.setattr(service, '_prepare_regions', fail_local)
+        action = 'local-ink-retry'
+        request = {'client_action_id': action, 'image_base64': base64.b64encode(synthetic_frame()).decode()}
+        assert client.post(root + '/receipts/ocr/' + action + '/prepare').is_success
+        saved = client.post(root + '/ocr', json=request)
+        assert saved.is_success, saved.text
+        artifact = saved.json()
+        fallback = artifact['details']['cloud_vision_fallback']
+        assert fallback['region_stage'] == 'line_readback'
+        assert fallback['privacy']['transmission_attempted'] is False and not posts
+        assert client.post(root + '/ocr', json=request).json()['artifact_id'] == artifact['artifact_id']
+        assert revise(client, sid, artifact).is_success
+    with client_for(tmp_path):
+        with db.connect() as c:
+            rows = c.execute("""SELECT a.extracted_text, a.details_json FROM capture_artifact a
+                JOIN document_page_revision r ON r.artifact_id=a.artifact_id
+                WHERE a.artifact_id=? AND a.session_id=?""", (artifact['artifact_id'], sid)).fetchall()
+        assert len(rows) == 1 and rows[0][0] == '1. Calculate the perimeter.'
+        assert json.loads(rows[0][1])['cloud_vision_fallback'] == fallback
+
+
 @pytest.mark.parametrize('route', ['dashscope', 'dedicated', 'unified'])
 def test_homework_ocr_saves_transcribed_regions_separately_and_recovers_them(tmp_path, route, monkeypatch):
     compatible = route != 'dashscope'

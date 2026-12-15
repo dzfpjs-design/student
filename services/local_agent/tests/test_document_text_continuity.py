@@ -164,6 +164,72 @@ def test_http_text_reading_preserves_complementary_lines_and_versions_without_vi
                 FROM document_ocr_preview WHERE preview_id=?""", (second['preview_id'],)).fetchone()[0] is None
 
 
+def test_short_partial_read_does_not_break_direct_comparison_or_grant_a_pair(
+        tmp_path, monkeypatch, cpu_observations):
+    from home_study_agent import document_ocr_preview as previews
+    monkeypatch.setattr(previews, 'extract_landmarks', lambda *_args, **_kwargs: None)
+    with client_for(tmp_path) as client:
+        root, _, gen = start_homework(client)
+        route = root + '/previews'
+        first, _ = upload(client, route, gen, cpu_observations, [*ANCHORS, HIDDEN_LEFT, OLD_ANSWER], 161)
+        partial, _ = upload(client, route, gen, cpu_observations, ANCHORS[:2]+ANCHORS[-2:], 162)
+        last, _ = upload(client, route, gen, cpu_observations, [*ANCHORS, HIDDEN_RIGHT, NEW_ANSWER], 163)
+        assert first.status_code == partial.status_code == last.status_code == 200
+        first, partial, last = first.json(), partial.json(), last.json()
+        assert 'text_continuity' not in partial['page_draft']
+        assert not last['page_draft']['merged']
+        view = last['page_draft']['text_continuity']
+        assert view['status'] == 'candidate' and view['frame_count'] == 2 and 'printed_pair' not in view
+        assert {line['preview_id'] for line in view['lines']} == {first['preview_id'],last['preview_id']}
+        by_text = {line['text']: line for line in view['lines']}
+        assert by_text[HIDDEN_LEFT[0]]['status'] == 'historical'
+        assert by_text[OLD_ANSWER[0]]['status'] == 'historical' and by_text[OLD_ANSWER[0]]['conflict']
+        assert by_text[NEW_ANSWER[0]]['status'] == 'current' and by_text[NEW_ANSWER[0]]['conflict']
+    with client_for(tmp_path) as restarted:
+        saved = {p['preview_id']: p for p in restarted.get(route).json()['items']}
+        assert saved[last['preview_id']] == last
+        assert saved[partial['preview_id']] == partial
+
+
+@pytest.mark.parametrize('case', ['same','conflict','old_conflict','different_token','new_lease','old',
+                                  'changed_text','shift','empty','only_three','replay','pair_only','different_last'])
+def test_sparse_middle_must_be_a_stationary_subset_and_never_bypass_page_change(case):
+    from home_study_agent.document_text_continuity import attach_text_continuity
+    db = sqlite3.connect(':memory:')
+    db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE document_ocr_preview(preview_id,child_id,session_id,frame_sha256,geometry_json,
+                 page_draft_json,created_at,phase,monitor_generation,lease_id,page_token)""")
+    first, partial, last = (document(key) for key in ('first','partial','last'))
+    partial['lines'] = partial['lines'][:2] + partial['lines'][-2:]
+    if case == 'changed_text':
+        partial['lines'][0]['text'] += '修改了条件'
+    elif case == 'shift':
+        for corner in partial['lines'][1]['original_polygon']:
+            corner[0] += .03
+    elif case == 'only_three':
+        partial['lines'].pop()
+    elif case == 'replay':
+        last['frame_sha256'] = first['frame_sha256']
+    elif case == 'different_last':
+        for line in last['lines'][2:9]:
+            line['text'] += '另一页'
+    for i,frame in enumerate([first, partial]):
+        draft = dict(reason='insufficient_anchors', merged=False)
+        if (i and case == 'conflict') or (not i and case == 'old_conflict'):
+            draft['registration'] = {'status':'conflicting_page'}
+        db.execute("""INSERT INTO document_ocr_preview VALUES (?,'c','s',?,?,?,?,'homework',1,?,?)""",
+                   (str(i), frame['frame_sha256'], None if i and case == 'empty' else json.dumps(frame),
+                    json.dumps(draft), '2026-11-28 11:58:00' if not i and case == 'old' else '2026-11-28 11:59:30',
+                    'different' if i and case == 'new_lease' else 'lease',
+                    'another' if i and case == 'different_token' else 'page'))
+    latest = dict(reason='insufficient_anchors', merged=False)
+    attach_text_continuity(db, ('s','c','homework','lease',1), 'page', 'latest', last, latest,
+                           '2026-11-28 12:00:00', pair_only=case=='pair_only')
+    db.close()
+    assert ('text_continuity' in latest) is (case == 'same')
+    assert not latest['merged']
+
+
 def test_slanting_lines_with_intersecting_bounding_boxes_remain_independent():
     from home_study_agent.document_text_overlap import compare
     upper = [[.10, .10], [.60, .40], [.59, .42], [.09, .12]]

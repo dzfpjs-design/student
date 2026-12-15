@@ -103,6 +103,45 @@ for (const [code, guidance] of [
  expect(view.queryByRole('button',{name:'已检查设置，重试云语音'})).toBeNull()
 })
 
+it('keeps the original when native transport refuses the legacy recovery queue',async()=>{
+ const handoff=vi.fn().mockResolvedValue(true)
+ const p={...props(),onPendingInputHandoff:handoff}
+ render(<QwenRealtimeVoiceInput {...p}/>);await advance(0)
+ const pending={utterance:'同一道题，为什么除？',capture:{sessionId:'session',reference:{child_id:'child'},
+   source:'accepted_onset',localInputId:'accepted',capturedAt:Date.now(),carryoverConfirmationId:null}}
+ mock.instances[0].takePendingInputsForReconnect=vi.fn().mockReturnValueOnce([pending]).mockReturnValue([])
+ await act(async()=>mock.instances[0].currentOptions.callbacks.onStatus({runtime:'qwen_omni_realtime',phase:'error',speechActive:false,pendingUtterances:0,recoverable:true,detail:'QWEN_REALTIME_CONNECTION_FAILED'}))
+ await advance(1000)
+ expect(handoff).toHaveBeenCalledExactlyOnceWith([pending],expect.any(AbortSignal),false)
+ expect(p.onTurn).not.toHaveBeenCalled()
+ await advance(30_000)
+ expect(mock.instances).toHaveLength(3)
+ expect(p.onTurn).not.toHaveBeenCalled()
+})
+
+it('offers a retry when ordinary connection recovery gets stuck on unconfirmed input',async()=>{
+ const handoff=vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+ const p={...props(),onPendingInputHandoff:handoff}
+ const view=render(<QwenRealtimeVoiceInput {...p}/>);await advance(0)
+ for(const [i,delay] of [1000,3000,8000,0].entries()){
+  const session=mock.instances[i]
+  if(i===3)session.takePendingInputsForReconnect=vi.fn().mockReturnValueOnce([{utterance:'合成原话'}]).mockReturnValue([])
+  await act(async()=>session.currentOptions.callbacks.onStatus({runtime:'qwen_omni_realtime',phase:'error',speechActive:false,pendingUtterances:0,recoverable:true,detail:'QWEN_REALTIME_CONNECTION_FAILED'}))
+  await advance(delay)
+ }
+ await advance(600_000)
+ expect(mock.instances).toHaveLength(4)
+ expect(handoff).toHaveBeenCalledTimes(1)
+ const retry=view.getByRole('button',{name:'核对原话并重连'})
+ fireEvent.click(retry);await advance(0)
+ expect(handoff).toHaveBeenCalledTimes(2)
+ expect(handoff.mock.calls[1][0]).toEqual([{utterance:'合成原话'}])
+ expect(handoff.mock.calls[1][2]).toBe(true)
+ expect(mock.instances).toHaveLength(5)
+ expect(p.onTurn).not.toHaveBeenCalled()
+ expect(view.queryByRole('button',{name:'核对原话并重连'})).toBeNull()
+})
+
 it('does not retry or replay an original whose durable handoff is unconfirmed',async()=>{
  const handoff=vi.fn(async()=>false), p={...props(),onPendingInputHandoff:handoff}
  const view=render(<QwenRealtimeVoiceInput {...p}/>);await advance(0)
@@ -124,6 +163,7 @@ it('explicit retry first confirms retained originals and keeps the actionable fa
  expect(handoff).toHaveBeenCalledTimes(2);expect(handoff.mock.calls[1][2]).toBe(true)
  expect(onPermanentFailure.mock.calls.at(-1)?.[0]).toContain('检查语音设置中的密钥')
  expect(onPermanentFailure.mock.calls.at(-1)?.[0]).toContain('原话已保存')
+ expect(onPermanentFailure.mock.calls.at(-1)?.[1]).toBe('input_saved')
  expect(mock.instances).toHaveLength(2)
 })
 

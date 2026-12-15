@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { localApi } from './api'
+import { ApiError, localApi } from './api'
 import type { TutorBlackboardPresentation, TutorPlaybackCheckpoint } from './types'
 import { clearTutorPlaybackLocalState, TutorPlaybackController } from './tutorPlaybackController'
 
@@ -197,4 +197,74 @@ it('admits the next question teaching after interruption and fences old speech c
   expect(state?.turn_id).toBe('new-question-turn')
   expect(state?.segment_index).toBe(0)
   expect(state?.segment_started).toBe(false)
+})
+
+it('an interrupted lookup releases the next explanation without waiting for the old transport', async () => {
+  let release!: () => void
+  let lookup: AbortSignal | undefined
+  vi.mocked(localApi.tutorPlayback).mockImplementationOnce((_session, signal?: AbortSignal) => {
+    lookup = signal
+    return new Promise(resolve => { release = () => resolve({ playback: null }) })
+  })
+  const first = controller.present('old', board, { localOnly: true })
+  await tick()
+  controller.interrupt()
+  const next = controller.present('next', board, { localOnly: true })
+  await tick()
+  const during = state?.turn_id
+  release()
+  await Promise.all([first, next])
+  expect(during).toBe('next')
+  expect(lookup?.aborted).toBe(true)
+  expect(ports.speak).toHaveBeenCalledTimes(1)
+  expect(ports.error).not.toHaveBeenCalled()
+})
+
+it('does not execute a superseded rewind or re-start the old board after a delayed read', async () => {
+  await controller.present('first', board, { localOnly:true })
+  let release!: () => void
+  vi.mocked(localApi.tutorPlayback).mockImplementationOnce(() =>
+    new Promise(resolve => { release = () => resolve({ playback:state }) }))
+  const previous = controller.command('previous')
+  await tick()
+  controller.interrupt()
+  release()
+  expect(await previous).toBeNull()
+  await tick()
+  expect(vi.mocked(localApi.mutateTutorPlayback).mock.calls.some(call => call[2].command === 'previous')).toBe(false)
+  expect(state?.status).toBe('paused')
+})
+
+it.each(['REVISION_CONFLICT', 'PLAYBACK_FINISHED', 'SEGMENT_ORDER'])(
+  'a definitive %s on an older receipt cannot deadlock every question after reopening', async code => {
+    await controller.present('old', board, { localOnly: true })
+    vi.mocked(localApi.mutateTutorPlayback).mockRejectedValueOnce(new Error('lost callback'))
+    await expect(controller.command('pause')).rejects.toThrow('lost callback')
+    controller.dispose()
+    controller = new TutorPlaybackController('session', 'child', ports)
+    vi.mocked(localApi.mutateTutorPlayback).mockRejectedValueOnce(new ApiError('rejected', 409, code))
+    await controller.present('next', board, { localOnly: true })
+    expect(state?.turn_id).toBe('next')
+    expect(state?.status).toBe('playing')
+    expect(localStorage.length).toBe(0)
+  })
+
+it('keeps a late write serialized but never flashes its old board or starts an interrupted turn', async () => {
+  await controller.present('first', board, { localOnly:true })
+  vi.mocked(ports.display).mockClear()
+  const write = vi.mocked(localApi.mutateTutorPlayback).getMockImplementation()!
+  let release!: () => void
+  vi.mocked(localApi.mutateTutorPlayback).mockImplementationOnce((...args) =>
+    new Promise(resolve => { release = () => resolve(write(...args)) }))
+  const superseded = controller.present('superseded', board, { localOnly:true })
+  await tick()
+  controller.interrupt()
+  const next = controller.present('next', board, { localOnly:true })
+  await tick()
+  expect(state?.turn_id).toBe('first')
+  release()
+  await Promise.all([superseded,next])
+  expect(state?.turn_id).toBe('next')
+  expect(vi.mocked(localApi.mutateTutorPlayback).mock.calls.some(call => call[2].turn_id === 'superseded')).toBe(false)
+  expect(vi.mocked(ports.display).mock.calls.every(([row]) => row.turn_id === 'next')).toBe(true)
 })

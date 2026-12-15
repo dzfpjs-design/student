@@ -8,6 +8,18 @@ type Speech = (text: string, session: string, result: (value: CompanionSpeechRes
   started: () => void, options: CompanionSpeechOptions) => void
 type Pending = { childId: string; sessionId: string; operation: Operation; values: Record<string, unknown> }
 
+// Only a definitive rejection from the local playback service retires a write.
+// Lost responses and timeouts must keep their original idempotency key.
+function rejectedReceipt(error: unknown): boolean {
+  if (!(error instanceof ApiError) || error.retryable === true || !error.code) return false
+  if (error.status === 404) return error.code === 'TUTOR_PLAYBACK_NOT_FOUND'
+  return error.status === 409 && ([
+    'STALE_GENERATION', 'SOURCE_INVALIDATED', 'SOURCE_VERSION_CONFLICT', 'REVISION_CONFLICT',
+    'ACTIVE_PLAYBACK_EXISTS', 'SEGMENT_ORDER', 'NOT_PLAYING', 'TERMINAL_PLAYBACK', 'PLAYBACK_FINISHED',
+    'SOURCE_PRESENTATION_UNAVAILABLE', 'SOURCE_UNAVAILABLE', 'PRESENTATION_PREFIX_CONFLICT',
+  ].includes(error.code) || error.code.startsWith('INVALID_PRESENTATION'))
+}
+
 export function clearTutorPlaybackLocalState(childId: string): void {
   const prefix = `hsc-tutor-playback-pending-v1:${encodeURIComponent(childId)}:`
   for (const key of Object.keys(localStorage)) if (key.startsWith(prefix)) localStorage.removeItem(key)
@@ -18,6 +30,7 @@ export function clearTutorPlaybackLocalState(childId: string): void {
 export class TutorPlaybackController {
   private checkpoint: TutorPlaybackCheckpoint | null = null
   private queue: Promise<unknown> = Promise.resolve()
+  private lookup?: AbortController
   private lease = 0
   private cancelling = false
   private disposed = false
@@ -60,30 +73,58 @@ export class TutorPlaybackController {
       || typeof item.values.client_action_id !== 'string') throw new Error('TUTOR_PLAYBACK_RECOVERY_INVALID')
     return item
   }
+  private async read(lease: number): Promise<TutorPlaybackCheckpoint | null> {
+    if (this.disposed || lease !== this.lease) return null
+    // A read can be abandoned immediately. A write, in contrast, may already
+    // have committed and must remain serialized until its receipt is known.
+    const controller = new AbortController()
+    this.lookup = controller
+    const deadline = setTimeout(() => controller.abort(), 5_000)
+    try {
+      const stopped = new Promise<null>((resolve, reject) => {
+        controller.signal.addEventListener('abort', () => {
+          if (lease !== this.lease || this.disposed) resolve(null)
+          else reject(new Error('TUTOR_PLAYBACK_READ_TIMEOUT'))
+        }, { once: true })
+      })
+      const result = await Promise.race([stopped, localApi.tutorPlayback(this.sessionId, controller.signal)])
+      return result?.playback ?? null
+    } finally {
+      clearTimeout(deadline)
+      if (this.lookup === controller) this.lookup = undefined
+    }
+  }
+  private async send(item: Pending, lease?: number): Promise<TutorPlaybackCheckpoint> {
+    const owned = () => this.pending()?.values.client_action_id === item.values.client_action_id
+    try {
+      const { playback } = await localApi.mutateTutorPlayback(this.sessionId, item.operation, item.values)
+      if (playback.child_id !== this.childId || playback.session_id !== this.sessionId) throw new Error('TUTOR_PLAYBACK_OWNER_MISMATCH')
+      if (owned()) {
+        // Recovery is followed by a fresh read. Never show an old board while
+        // admitting another turn, even when its receipt finally arrives.
+        if (!this.disposed && lease === this.lease) this.publish(playback)
+        localStorage.removeItem(this.key)
+      }
+      return playback
+    } catch (error) {
+      if (rejectedReceipt(error) && owned()) localStorage.removeItem(this.key)
+      throw error
+    }
+  }
   private async write(operation: Operation, values: Record<string, unknown>): Promise<TutorPlaybackCheckpoint> {
-    const pending = this.pending()
-    if (pending) throw new Error('TUTOR_PLAYBACK_RECEIPT_PENDING')
-    localStorage.setItem(this.key, JSON.stringify({ childId: this.childId, sessionId: this.sessionId, operation, values }))
-    const result = await localApi.mutateTutorPlayback(this.sessionId, operation, values)
-    this.publish(result.playback)
-    localStorage.removeItem(this.key)
-    return result.playback
+    if (this.pending()) throw new Error('TUTOR_PLAYBACK_RECEIPT_PENDING')
+    const item = { childId: this.childId, sessionId: this.sessionId, operation, values }
+    localStorage.setItem(this.key, JSON.stringify(item))
+    return this.send(item, this.lease)
   }
   private async recover(): Promise<Pending | null> {
     const pending = this.pending()
     if (pending) {
-      let result
-      try { result = await localApi.mutateTutorPlayback(this.sessionId, pending.operation, pending.values) }
+      try { await this.send(pending) }
       catch (error) {
-        if (error instanceof ApiError && ['STALE_GENERATION', 'SOURCE_INVALIDATED', 'SOURCE_VERSION_CONFLICT', 'TUTOR_PLAYBACK_NOT_FOUND'].includes(error.code ?? '')) {
-          // A definitive fencing response cannot be retried into a newer lease.
-          localStorage.removeItem(this.key)
-          return null
-        }
+        if (rejectedReceipt(error)) return null
         throw error
       }
-      this.publish(result.playback)
-      localStorage.removeItem(this.key)
     }
     return pending
   }
@@ -93,6 +134,7 @@ export class TutorPlaybackController {
   }
   private stopAudio(): void {
     this.lease++
+    this.lookup?.abort()
     if (this.cancelling) return
     this.cancelling = true
     try { this.ports.cancel() } finally { this.cancelling = false; this.setLocalNarration(false) }
@@ -105,7 +147,7 @@ export class TutorPlaybackController {
   async restore(): Promise<void> {
     this.disposed = false
     const lease = this.lease
-    const state = (await localApi.tutorPlayback(this.sessionId)).playback
+    const state = await this.read(lease)
     if (!this.disposed && lease === this.lease && state) this.publish(state)
     // A reload never starts speech or retries a write automatically.
   }
@@ -116,12 +158,14 @@ export class TutorPlaybackController {
     const lease = this.lease
     this.policy = policy
     return this.serial(async () => {
+      if (!this.valid(lease)) return
       await this.recover()
       if (!this.valid(lease)) return
-      let state = (await localApi.tutorPlayback(this.sessionId)).playback
+      let state = await this.read(lease)
       if (!this.valid(lease)) return
       if (state && state.turn_id !== turnId && ['paused', 'playing'].includes(state.status)) {
         await this.write('control', { ...this.binding(state), command: 'cancel' })
+        if (!this.valid(lease)) return
         state = null
       }
       if (!state || state.turn_id !== turnId || ['cancelled', 'invalidated'].includes(state.status)) {
@@ -147,15 +191,18 @@ export class TutorPlaybackController {
     const lease = this.lease
     this.policy = { localOnly: true }
     return this.serial(async () => {
+      if (!this.valid(lease)) return null
       const recovered = await this.recover()
       if (!this.valid(lease)) return null
-      let state = (await localApi.tutorPlayback(this.sessionId)).playback
-      if (!state) return null
+      let state = await this.read(lease)
+      if (!state || !this.valid(lease)) return null
       if (binding && (state.playback_id !== binding.playbackId || state.source_version !== binding.sourceVersion)) {
         throw new Error('TUTOR_PLAYBACK_BINDING_CHANGED')
       }
-      if (!(recovered?.operation === 'control' && recovered.values.command === command)) {
+      if (!(recovered?.operation === 'control' && recovered.values.command === command
+        && recovered.values.playback_id === state.playback_id && recovered.values.source_version === state.source_version)) {
         state = await this.write('control', { ...this.binding(state), command })
+        if (!this.valid(lease)) return null
       } else this.publish(state)
       if (command === 'resume' && this.valid(lease) && state.status === 'playing') this.play(state, lease)
       return state
@@ -173,8 +220,8 @@ export class TutorPlaybackController {
     const lease = this.lease
     void this.serial(async () => {
       // An unconfirmed callback is recovered only by an explicit child action.
-      if (this.disposed || this.pending()) return
-      const state = (await localApi.tutorPlayback(this.sessionId)).playback
+      if (this.disposed || lease !== this.lease || this.pending()) return
+      const state = await this.read(lease)
       if (this.disposed || lease !== this.lease) return
       if (state?.status === 'playing') await this.write('control', { ...this.binding(state), command: 'pause' })
     }).catch(() => {
@@ -187,18 +234,19 @@ export class TutorPlaybackController {
 
   private pauseUndelivered(state: TutorPlaybackCheckpoint, lease: number): void {
     if (!this.valid(lease)) return
-    this.lease++
+    const pauseLease = ++this.lease
     this.setLocalNarration(false)
     // The arbiter already owns cancellation. Do not stop another admitted voice.
     void this.serial(async () => {
-      if (this.disposed || this.pending()) return
-      const current = (await localApi.tutorPlayback(this.sessionId)).playback
+      if (this.disposed || pauseLease !== this.lease || this.pending()) return
+      const current = await this.read(pauseLease)
+      if (this.disposed || pauseLease !== this.lease) return
       if (current?.status === 'playing' && current.playback_id === state.playback_id
         && current.source_version === state.source_version && current.generation === state.generation) {
         await this.write('control', { ...this.binding(current), command: 'pause' })
       }
     }).catch(() => {
-      if (!this.disposed) this.ports.error('讲解已停止播放，但暂停记录尚未确认。继续时会先核对原记录。')
+      if (!this.disposed && pauseLease === this.lease) this.ports.error('讲解已停止播放，但暂停记录尚未确认。继续时会先核对原记录。')
     })
   }
 

@@ -1220,7 +1220,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
     // the same conversation. Only the explicit inactivity transition ends it.
     if (status.phase === 'wake_standby') conversationActiveRef.current = false
     if (status.phase === 'listening' || status.phase === 'wake_standby') {
-      setWakeSettingsMessage(current => current?.startsWith('实时语音连接中断；')
+      setWakeSettingsMessage(current => current?.startsWith('实时语音连接中断；') || current?.startsWith('待处理原话已确认保存')
         || current?.startsWith('云语音服务拒绝') || current?.startsWith('云语音账户余额不足') ? null : current)
     }
     continuationDriver.flush()
@@ -4863,7 +4863,8 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
           const ref = turn.action.voice_input_binding?.question_reference
           oralPagePrompt.current = {session: workspace.session.session_id, child: workspace.session.child_id,
             phase: workspace.session.state, revision: ref?.kind === 'document' ? ref.binding.revision_id : undefined,
-            awaitingGoal: turn.action.awaiting_spoken_goal === true, at: Date.now()}
+            awaitingGoal: turn.action.awaiting_spoken_goal === true,
+            awaitingConditions: turn.action.awaiting_spoken_conditions === true, at: Date.now()}
         }
         setReply(response)
         if (shouldSpeak && !speechSuppressedRef.current&&(!native||speechPolicy.localOnly)) speakReply(response, afterSpeech, speechPolicy)
@@ -5616,7 +5617,10 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
           }}
           onAssistantTranscript={(value) => setReply(value)}
           onPublicSpeechInterrupt={cancelLocalSpeech}
-          onPermanentFailure={(message) => {
+          onPermanentFailure={(message, outcome) => {
+            // The handoff already confirmed storage for this exact capture.
+            // Do not overwrite that receipt with the generic disconnection hint.
+            if (outcome === 'input_saved') return
             if (message.startsWith(PLAYBACK_TAIL_RECOVERY_GUIDANCE)) {
               // The voice status already displays the specific recovery next to its action.
               setWakeSettingsMessage('')

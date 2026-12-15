@@ -12,7 +12,10 @@ const locator = new RegExp('^(?:小知)?(?:能不能|可以|能)?(?:请)?(?:帮�
   + '(?:怎么做|怎么解|怎么算|怎么写|怎么讲|怎么想|是什么意思|我不会做|我不会|我没看懂|讲一下|讲讲)?'
   + '(?:吧|吗|呢|可以吗)?$')
 
-export type OralPagePrompt = { session: string; child: string; phase: string; revision?: string; at: number; awaitingGoal?: boolean }
+export type OralPagePrompt = { session: string; child: string; phase: string; revision?: string; at: number; awaitingGoal?: boolean; awaitingConditions?: boolean }
+
+// Keep the admission rule aligned with document_voice_question._EXPLICIT_GOAL.
+const explicitGoal = /^(?:(?:题目|问题|这道题)?(?:要?求出?|是求|问(?:的是|的)?)(?:平均)?(?:速度|路程|时间|周长|面积|体积|长度|角度|总价|单价|数量)|(?:平均)?每(?:小时|分钟|秒|人|份|盒|箱|辆|本)(?:能|要)?(?:走|跑|行驶|装|分到|有|用|花)?多少(?:米|千米|公里|个|本|元|支|克|千克))[。!?]?$/u
 
 function spokenStem(text: string, capture: QwenRealtimeInputCapture, phase?: string, prompt?: OralPagePrompt | null) {
   const ref = capture.reference.question_reference
@@ -21,12 +24,16 @@ function spokenStem(text: string, capture: QwenRealtimeInputCapture, phase?: str
       || (ref?.kind === 'document' ? ref.binding.revision_id : undefined) !== prompt.revision) return false
   const words = text.normalize('NFKC').trim()
   if (words.length < 2 || words.length > 1750 || /换题|换[一了张]*[页题纸卷]|翻页|下一题|上一题|重新拍|取消|打开|关闭|停止|暂停|不讲|换个问题|另一[道个]题|不是第/u.test(words)) return false
-  if (/说错|念错|读错|更正|改成|不是\s*[0-9零〇一二两三四五六七八九十百千万]/u.test(words)) return prompt.awaitingGoal === true
+  if (/说错|念错|读错|更正|改成|不是\s*[0-9零〇一二两三四五六七八九十百千万]/u.test(words)) return prompt.awaitingGoal === true || prompt.awaitingConditions === true
+  if (explicitGoal.test(words)) return true
   const goal = /(?:^|[，,。:：\s]|(?<=[米克升里时钟秒元]))(?:请|试|是|要)?求(?:出|一求)?[^。!?]{1,30}[。!?]?$|多少|几(?:个|分|米|厘米|倍|棵|元)|(?:除以?|乘以?|加|减)(?:什么|几|哪个|谁)|怎么算|怎么做/u.test(words)
   if (prompt.awaitingGoal && (goal || /^(?:平均)?(?:速度|路程|时间|周长|面积|体积|长度|角度|总价|单价|数量)[。!?]?$/u.test(words))) return true
-  if (words.length < 6) return false
   const measured = words.match(/(?:\d+(?:[./]\d+)?|[零〇一二三四五六七八九十百千万两]+)\s*(?:[千厘分毫平立]?方?[米克升]|公里|小时|分钟|秒|元|角钱|棵|辆|箱|袋|本|支|个|人|张|份|倍)/gu)
-  if (measured && measured.length >= 2) return true
+  if (prompt.awaitingConditions && measured?.length === 1 && words.length <= 64
+      && words.replace(/[。.!]$/u, '').endsWith(measured[0])
+      && !/[?？]|吗|呢|怎么|为什么|告诉我|答案|提醒|计时|倒计|休息|打开|阅读|现在是/u.test(words)) return true
+  if (measured && measured.length >= 2 && (prompt.awaitingConditions || words.length >= 6)) return true
+  if (words.length < 6) return false
   const quantitative = (words.match(/[\d零〇一二两三四五六七八九十百千万]+(?:\.\d+)?/gu)?.length ?? 0) >= 2
   return /^(?:题干|题目|题上|题中|题里|这道题|已知|原题)/u.test(words)
     || (goal || /\?$|为什么/u.test(words))

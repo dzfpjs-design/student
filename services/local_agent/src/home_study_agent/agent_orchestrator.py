@@ -1309,15 +1309,25 @@ class AgentOrchestrator:
                           'subject': subject, 'hint_level': self._tutor_hint_level(question)}
             else:
                 page_clarification = True
-                numbered_request = (f"前面的数字我先不用。请把{oral_problem['label']}改好的条件和要求一起读一遍。"
-                                    if oral_problem.get('restart') else
-                                    f"我记下了{oral_problem['label']}的开头。接下来要求什么？")
+                if oral_problem.get('repeated'):
+                    numbered_request = f"我两次听到了相同的数。能把{oral_problem['label']}的条件和要求一起读一遍吗？"
+                elif oral_problem.get('restart'):
+                    numbered_request = f"前面那句我先不用。请把{oral_problem['label']}改好的条件和要求一起读一遍。"
+                elif oral_problem.get('goal_turn'):
+                    numbered_request = f"我记下了{oral_problem['label']}的一个条件。还有哪个已知条件？"
+                elif oral_problem.get('needs_facts'):
+                    numbered_request = f"我记下了{oral_problem['label']}要问什么。能把开头的已知条件读给我听吗？"
+                else:
+                    numbered_request = f"我记下了{oral_problem['label']}的开头。接下来要求什么？"
         if page_clarification:
             cloud_planning_available = cloud_text_allowed = False
             intent, response, action = ('pending_question_clarification', numbered_request, {
                 'type': 'none', 'source': 'numbered_page_clarification', 'local_only': True,
                 'numbered_page_phase': session['state'],
-                **({'numbered_page_prompt': oral_problem['prompt'], 'awaiting_spoken_goal': not oral_problem.get('restart')}
+                **({'spoken_goal_turn': oral_problem['goal_turn']} if oral_problem and oral_problem.get('goal_turn') else {}),
+                **({'numbered_page_prompt': oral_problem['prompt'],
+                    'awaiting_spoken_conditions': bool(oral_problem.get('needs_facts')),
+                    'awaiting_spoken_goal': not (oral_problem.get('restart') or oral_problem.get('needs_facts'))}
                    if oral_problem else {}),
                 'cloud_transmission_allowed': False, 'mastery_update_allowed': False,
                 'independent_evidence': False})

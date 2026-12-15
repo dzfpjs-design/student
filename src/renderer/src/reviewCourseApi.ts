@@ -4,6 +4,8 @@ import type { TutorTurn } from './types'
 export type ReviewGoal = { node_id: string; title: string }
 export type ReviewDay = {
   teaching_focus?: { title: string; instruction: string; basis: string }[]
+  practice_progress?: {total:number; checked:number; awaiting_review:number}
+  assisted_review?: {level:'基础题'|'变式题'|'提高题'|'未分层练习';incorrect:number;partial:number}[]
   original_date:string; scheduled_date:string; completed_at:string|null; completed_minutes_planned?:number|null;outcome_counts?:{correct_independent:number;correct_assisted:number;correct_unconfirmed?:number;incorrect:number;partial?:number}; day_number: number; status: 'upcoming' | 'current' | 'completed'; goals: ReviewGoal[]; review_goals: ReviewGoal[]
 }
 export type ReviewCourse = {

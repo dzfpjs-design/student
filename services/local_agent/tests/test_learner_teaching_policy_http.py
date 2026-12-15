@@ -199,9 +199,9 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
         assert reply.json()['output_envelope']['independent_practice_result']['next_review_at']
         assert skill()['counts']['independent_correct'] == 1
     with launch() as client:
-        from home_study_agent.teaching_notes import check_goal
+        from home_study_agent.teaching_notes import check_goal, source_current
         with client.app.state.repository.database.connect() as c:
-            saved, = c.execute("""SELECT content_json FROM lesson_teaching_note
+            saved, = c.execute("""SELECT content_json,note_id FROM lesson_teaching_note
                                   WHERE child_id=? AND is_pending=1 AND superseded_by IS NULL""",
                                ('child-primary-4',)).fetchall()
         goal = check_goal(json.loads(saved[0]))
@@ -223,15 +223,22 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
                     projected = project_learner_state(c, child_id='child-primary-4', subject='数学')
                     return sum(s['counts']['independent_correct'] for s in projected['skills'])
 
+                def resumable():
+                    return source_current(c, child_id='child-primary-4', note_id=saved[1])
+
                 assert positives() == 1
+                assert resumable()
                 for key in ids:
                     c.execute('SAVEPOINT retract_one')
                     c.execute("UPDATE model_call SET status='failed' WHERE call_id=?", (key,))
                     assert positives() == 0
+                    assert not resumable()
                     c.execute('ROLLBACK TO retract_one')
                     c.execute('RELEASE retract_one')
                 assert positives() == 1
+                assert resumable()
                 c.execute("""UPDATE model_call SET context_manifest_json=json_set(context_manifest_json,
                           '$.candidate_request_id',?) WHERE call_id=?""",
                           (opening['request_id'], env['example_quality']['review_request_id']))
                 assert positives() == 0
+                assert not resumable()

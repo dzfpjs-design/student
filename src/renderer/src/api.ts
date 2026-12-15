@@ -1505,10 +1505,10 @@ export const localApi = {
     request(`/v1/sessions/${sessionId}/voice/activity-focus`, { cache: 'no-store' }),
   tutorVoicePlayback: (sessionId:string,operation:'reserve'|'start'|'natural-end'|'cancel',values:Record<string,unknown>,signal:AbortSignal):Promise<import('./ordinaryResponseGrant').TutorVoicePlaybackReceipt> =>
     request(`/v1/sessions/${sessionId}/tutor-voice-playback/${operation}`,{method:'POST',body:JSON.stringify(values),signal}),
-  tutorPlayback: (sessionId: string): Promise<{ playback: import('./types').TutorPlaybackCheckpoint | null }> =>
-    request(`/v1/sessions/${sessionId}/tutor-playback`),
+  tutorPlayback: (sessionId: string, signal?: AbortSignal): Promise<{ playback: import('./types').TutorPlaybackCheckpoint | null }> =>
+    request(`/v1/sessions/${sessionId}/tutor-playback`, { cache: 'no-store', signal: signal ?? AbortSignal.timeout(5_000) }),
   mutateTutorPlayback: (sessionId: string, operation: 'begin' | 'control' | 'segment', values: Record<string, unknown>): Promise<{ playback: import('./types').TutorPlaybackCheckpoint }> =>
-    request(`/v1/sessions/${sessionId}/tutor-playback/${operation}`, { method: 'POST', body: JSON.stringify(values) }),
+    request(`/v1/sessions/${sessionId}/tutor-playback/${operation}`, { method: 'POST', body: JSON.stringify(values), signal: AbortSignal.timeout(8_000) }),
   prepareDiagnosticPrompt: (sessionId: string, values: { track: string; paper_authorized_turn_id?: string; preferred_item_id?: string; subject?: string; knowledge_node_id?: string; review_task_id?: string; require_unexposed?: boolean; client_action_id: string; numeric_clarification?: import('./types').DiagnosticPromptResult['numeric_clarification'] }): Promise<import('./types').DiagnosticPromptResult> =>
     trackDiagnosticCapture(sessionId, () => request(`/v1/sessions/${sessionId}/diagnostic-prompt/prepare`, { method: 'POST', body: JSON.stringify(values) }), true),
   answerDiagnosticPrompt: (sessionId: string, values: { prompt_id: string; item_version: string; answer: string; client_action_id: string; authorized_turn_id?: string; writing_original_artifact_id?: string; writing_original_revision?: string }): Promise<import('./types').DiagnosticPromptResult> =>

@@ -122,6 +122,22 @@ def test_redaction_suppression_count_survives_zip_without_contents(tmp_path):
     assert b'SYNTHETIC_PRIVATE' not in raw
 
 
+def test_document_exposure_and_retry_diagnostics_survive_daily_zip(tmp_path):
+    measured = dict(exposure_status='metered', paper_light='uneven', paper_low=92, paper_luma=172,
+                    paper_high=239, paper_clipping=32, paper_sharpness=75)
+    failed = dict(exposure_status='restore_failed', exposure_reason='readback', exposure_axis='brightness')
+    values = [('monitor.exposure', measured), ('capture.exposure', failed),
+              ('monitor.waiting_for_preview', {}), ('monitor.capture_recheck_changed', {})]
+    logs(tmp_path, [event(event='document.'+key, details={**details, 'camera_label':'SYNTHETIC_PRIVATE'})
+                    for key, details in values] + [event(event='document.monitor.exposure',
+                    details=dict(exposure_axis='SYNTHETIC_PRIVATE', paper_light='SYNTHETIC_PRIVATE',
+                                 paper_low=-1, paper_clipping=101, paper_luma=256, paper_sharpness=True))])
+    _, rows, raw = unpack(build(tmp_path))
+    assert [(r['event'],r['details']) for r in rows] == [
+        ('document.' + key, details) for key, details in values] + [('document.monitor.exposure', {})]
+    assert b'SYNTHETIC_PRIVATE' not in raw
+
+
 def test_legacy_and_current_document_motion_export_as_the_same_sensor_signal(tmp_path):
     path = logs(tmp_path, [
         event(event="document.monitor.frame_state", details={"frame_state": state})

@@ -185,41 +185,8 @@ def _proof_valid(c, row, env, grant, *, observation=False):
             and not _material({k:v for k,v in env.items() if k != 'local_teaching_control'}))
 
 
-def _teaching(c, child_id, subject, tables, session_id):
-    try:
-        grant = _privacy(c)
-    except ValueError:
-        return
-    # A truthful "helped" reply may produce no new note. The delivered task
-    # and its child-scoped signed receipt still identify its target.
-    replies = list(c.execute("""SELECT t.* FROM tutor_turn t JOIN daily_session s
-        ON s.session_id=t.session_id AND s.child_id=t.child_id
-        WHERE t.child_id=? AND (? IS NULL OR t.subject=?) AND (? IS NULL OR t.session_id=?)
-        AND t.status='completed' AND t.safety_status='passed' AND t.ocr_confirmation_id IS NULL
-        AND (t.output_envelope_json LIKE '%independent_practice_result%'
-             OR t.output_envelope_json LIKE '%guided_practice_result%')""",
-        (child_id,subject,subject,session_id,session_id)))
-    def consulted(envelope):
-        ids = envelope.get('consulted_teaching_notes', [])
-        return ids if isinstance(ids,list) and len(ids)<=2 and all(isinstance(i,str) for i in ids) else [None]
-
-    target_ids = set()
-    if session_id:
-        for reply in replies:
-            env = _obj(reply['output_envelope_json'])
-            target_ids.update(consulted(env))
-            previous = _mapping(env.get('ordinary_followup_source')).get('turn_id')
-            if not isinstance(previous, str):
-                continue
-            parent = c.execute("SELECT output_envelope_json FROM tutor_turn WHERE turn_id=? AND child_id=? AND session_id=?",
-                               (previous,child_id,session_id)).fetchone()
-            if parent:
-                opening = _obj(parent[0])
-                target_ids.update(consulted(opening))
-                for key in ('practice_target_note','guided_target_note'):
-                    if isinstance(opening.get(key),str):
-                        target_ids.add(opening[key])
-    valid, invalid = set(), set()
+def _turn_verifier(c, child_id, grant):
+    """Verify Tutor sources for both memory recall and grading, within one read snapshot."""
     # Classroom context is allowed for a local teaching observation, but
     # cannot establish that a subsequent answer was independent. Never share
     # that more permissive decision with the proof cache for graded replies.
@@ -255,6 +222,73 @@ def _teaching(c, child_id, subject, tables, session_id):
         trusted_turns.update(path)
         return True
 
+    return authorized
+
+
+def verified_delayed_task(c, earlier, task, at, *, authorized=None):
+    """The same standard governs both retention reports and extending a review interval."""
+    if not earlier or not at or not isinstance(task, str) or not task.strip():
+        return False
+    env = _obj(earlier['output_envelope_json'])
+    result = _mapping(env.get('independent_practice_result'))
+    binding = _mapping(env.get('ordinary_followup_source'))
+    due = _moment(result.get('next_review_at'), stored=True)
+    prior_at = _moment(earlier['created_at'], stored=True)
+    if (not due or due > at or result.get('status') != 'correct' or result.get('confidence') != 'high'
+            or not prior_at or family_time(prior_at).date() >= family_time(at).date()
+            or not isinstance(result.get('source_turn_id'), str)
+            or result['source_turn_id'] != binding.get('turn_id')
+            or result.get('mastery_update_allowed') is not False
+            or _current_help_disclosure({'1': earlier['question']})):
+        return False
+    prior = c.execute("SELECT * FROM tutor_turn WHERE turn_id=? AND child_id=? AND session_id=? AND subject=?",
+                      (result['source_turn_id'], earlier['child_id'], earlier['session_id'], earlier['subject'])).fetchone()
+    if (not prior or not prior['answer'] or _tutor_version(prior) != binding.get('source_sha256')
+            or _obj(prior['output_envelope_json']).get('teaching_move') != 'independent_attempt'
+            or _tutor_task_identity(prior['answer']) == _tutor_task_identity(task)):
+        return False
+    if authorized is None:
+        authorized = _turn_verifier(c, earlier['child_id'], _privacy(c))
+    return authorized(earlier) and authorized(prior)
+
+
+def _teaching(c, child_id, subject, tables, session_id):
+    try:
+        grant = _privacy(c)
+    except ValueError:
+        return
+    # A truthful "helped" reply may produce no new note. The delivered task
+    # and its child-scoped signed receipt still identify its target.
+    replies = list(c.execute("""SELECT t.* FROM tutor_turn t JOIN daily_session s
+        ON s.session_id=t.session_id AND s.child_id=t.child_id
+        WHERE t.child_id=? AND (? IS NULL OR t.subject=?) AND (? IS NULL OR t.session_id=?)
+        AND t.status='completed' AND t.safety_status='passed' AND t.ocr_confirmation_id IS NULL
+        AND (t.output_envelope_json LIKE '%independent_practice_result%'
+             OR t.output_envelope_json LIKE '%guided_practice_result%')""",
+        (child_id,subject,subject,session_id,session_id)))
+    def consulted(envelope):
+        ids = envelope.get('consulted_teaching_notes', [])
+        return ids if isinstance(ids,list) and len(ids)<=2 and all(isinstance(i,str) for i in ids) else [None]
+
+    target_ids = set()
+    if session_id:
+        for reply in replies:
+            env = _obj(reply['output_envelope_json'])
+            target_ids.update(consulted(env))
+            previous = _mapping(env.get('ordinary_followup_source')).get('turn_id')
+            if not isinstance(previous, str):
+                continue
+            parent = c.execute("SELECT output_envelope_json FROM tutor_turn WHERE turn_id=? AND child_id=? AND session_id=?",
+                               (previous,child_id,session_id)).fetchone()
+            if parent:
+                opening = _obj(parent[0])
+                target_ids.update(consulted(opening))
+                for key in ('practice_target_note','guided_target_note'):
+                    if isinstance(opening.get(key),str):
+                        target_ids.add(opening[key])
+    valid, invalid = set(), set()
+    authorized = _turn_verifier(c, child_id, grant)
+
     def current(row):
         # The verifier grows its visited set before checking the entire chain.
         # Only publish a fully validated chain to this SQLite snapshot's cache.
@@ -271,23 +305,10 @@ def _teaching(c, child_id, subject, tables, session_id):
             # Most records follow their parents in insertion order. Seed only
             # direct verified parents instead of copying the entire history.
             checked = {p for p in parents if p in valid}
-            if not teaching_notes._current(c, child_id, note_id, grant['consent_sha256'], checked):
+            if not teaching_notes._current(c, child_id, note_id, grant['consent_sha256'], checked,
+                                           authorized=authorized):
                 invalid.add(note_id)
                 return False
-            for key in checked - valid:
-                source_note = row if key == note_id else teaching_notes._record(c, child_id, key)
-                if source_note['source_kind'] != 'tutor':
-                    continue
-                source = c.execute('SELECT * FROM tutor_turn WHERE turn_id=? AND child_id=?',
-                                   (source_note['source_id'], child_id)).fetchone()
-                if not source:
-                    return False
-                env = _obj(source['output_envelope_json'])
-                # Legacy note-only records have no linked request. They can
-                # still supply an observation, never a signed attempt.
-                if 'request_id' in env and not authorized(source, observation=True):
-                    invalid.update((key, note_id))
-                    return False
         except (ValueError, TypeError, KeyError):
             invalid.add(note_id)
             return False
@@ -382,26 +403,11 @@ def _teaching(c, child_id, subject, tables, session_id):
         else:
             result = 'uncertain'
         delayed = False
-        previous_due = None
         if not guided and target and target[0]['tutor_turn_id']:
             earlier = c.execute("SELECT * FROM tutor_turn WHERE turn_id=? AND child_id=? AND subject=?",
                                 (target[0]['tutor_turn_id'],child_id,row['subject'])).fetchone()
-            earlier_env = _obj(earlier['output_envelope_json']) if earlier else {}
-            earlier_result = _mapping(earlier_env.get('independent_practice_result'))
-            previous_due = _moment(earlier_result.get('next_review_at'),stored=True)
-            if (earlier_result.get('status') == 'correct' and earlier_result.get('confidence') == 'high'
-                    and isinstance(earlier_result.get('source_turn_id'),str) and previous_due
-                    and not _current_help_disclosure({'1': earlier['question']})
-                    and earlier_result.get('mastery_update_allowed') is False
-                    and earlier_result['source_turn_id'] == _mapping(earlier_env.get('ordinary_followup_source')).get('turn_id')
-                    and authorized(earlier)):
-                old_task = c.execute("SELECT * FROM tutor_turn WHERE turn_id=? AND child_id=? AND session_id=? AND subject=?",
-                    (earlier_result.get('source_turn_id'),child_id,earlier['session_id'],row['subject'])).fetchone()
-                actual_at = _moment(row['created_at'],stored=True)
-                delayed = bool(actual_at and previous_due <= actual_at and old_task and old_task['answer'] and
-                    _obj(old_task['output_envelope_json']).get('teaching_move') == 'independent_attempt' and authorized(old_task) and
-                    _tutor_version(old_task) == _mapping(earlier_env.get('ordinary_followup_source')).get('source_sha256')
-                    and _tutor_task_identity(old_task['answer']) != _tutor_task_identity(prior['answer']))
+            delayed = verified_delayed_task(c, earlier, prior['answer'], _moment(row['created_at'], stored=True),
+                                            authorized=authorized)
         # Tie the outcome to the task actually shown, never an old note's
         # description of a different move. Expose no learner text here.
         method = ''

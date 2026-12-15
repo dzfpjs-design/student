@@ -315,20 +315,29 @@ it.each(['讲第七题', '小知，帮我讲一下第七题。', '第七题第�
     expect(f.failed).not.toHaveBeenCalled()
   })
 
-it('claims a short goal or correction only after spoken conditions, leaving unrelated dialogue alone', async () => {
+it('accepts explicit goals first but leaves bare topics and unrelated dialogue alone', async () => {
   const { numberedPageVoiceRequest } = await import('./numberedPageVoice')
   const capture: QwenRealtimeInputCapture = {source: 'accepted_onset',sessionId: 'oral-session',
     reference: {child_id:'child'},carryoverConfirmationId:null,localInputId:'oral-input',capturedAt:1000}
   const prompt = {session:'oral-session',child:'child',phase:'study',at:900}
   const route = (text:string, awaitingGoal:boolean) =>
     numberedPageVoiceRequest(text, capture, 'study', {...prompt, awaitingGoal})
-  for (const text of ['速度。','要求速度','是求速度','我说错了，是1200米，求速度。']) {
+  for (const text of ['速度。','我说错了，是1200米，求速度。']) {
     expect(route(text, true)).toBe(true)
     expect(route(text, false)).toBe(false)
+  }
+  for (const text of ['求速度。','要求速度','是求速度','题目问的是周长。','平均每分钟走多少米？']) {
+    expect(route(text, false)).toBe(true)
+    expect(numberedPageVoiceRequest(text, capture, 'study', null)).toBe(false)
   }
   expect(route('小明走了1000米用了5分钟求速度', false)).toBe(true)
   expect(route('今天几时睡觉？', true)).toBe(false)
   expect(route('换页，求速度。', true)).toBe(false)
+  for (const text of ['小明走了1000米。','用了5分钟。','5分钟','读错了。']) {
+    expect(numberedPageVoiceRequest(text, capture, 'study', {...prompt, awaitingConditions:true})).toBe(true)
+    expect(route(text, false)).toBe(false)
+  }
+  expect(numberedPageVoiceRequest('现在是5分钟吗？', capture, 'study', {...prompt, awaitingConditions:true})).toBe(false)
 })
 
 it('leaves the diagnostic answer with its existing native owner even when it sounds like a paper locator', async () => {

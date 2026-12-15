@@ -103,6 +103,14 @@ def test_parent_course_to_current_lesson_and_actual_progress_survives_restart(tm
             assert item['worksheet_ref'].startswith('XZ-')
             result=ok(client.post(lesson+'/practice/'+item['item_id']+'/answer',json={
                 'client_action_id':'course-answer-'+str(i),'answer':answer}))
+            if i == 1:
+                overview = {p['plan_id']:p for p in ok(client.get(base,headers=headers))['plans']}
+                day = overview[plans[0]]['days'][0]
+                assert overview[plans[0]]['completed_days'] == 0
+                assert day['practice_progress'] == {'total':3,'checked':2,'awaiting_review':0}
+                assert day['outcome_counts']['correct_unconfirmed'] == 1
+                assert day['outcome_counts']['incorrect'] == 1
+                assert 'practice_progress' not in overview[plans[1]]['days'][0]
         assert result['day_completed']
     with client_for(tmp_path,model_gateway=gateway) as client:
         snapshot=ok(client.get(url))

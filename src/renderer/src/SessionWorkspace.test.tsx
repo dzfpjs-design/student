@@ -32,10 +32,11 @@ const realtimeHarness = vi.hoisted(() => ({ onTurn: null as null | ((text: strin
   onInputCompleted: null as null | ((text: string, capture?: QwenRealtimeInputCapture) => void),
   props: null as null | { onStatus?: (status: import('./realtimeVoiceRuntime').RealtimeVoiceStatus) => void;
     onPendingInputHandoff?: (inputs: import('./qwenRealtimeVoice').QwenRealtimeQueuedInput[], signal: AbortSignal, retry?: boolean) => Promise<boolean>;
-    onPermanentFailure?: (message: string) => void;
+    onPermanentFailure?: (message: string, outcome?: 'input_saved') => void;
     onRepeatRequired?: (scope: { sessionId: string; childId: string }) => void;
     onConversationActiveChange?: (active: boolean) => void; initialConversationActive?: boolean } }))
-vi.mock('./QwenRealtimeVoiceInput', () => ({ QwenRealtimeVoiceInput: (props: { onTurn: typeof realtimeHarness.onTurn; onInputCompleted: typeof realtimeHarness.onInputCompleted } & NonNullable<typeof realtimeHarness.props>) => {
+vi.mock('./QwenRealtimeVoiceInput', async original => ({ ...await original<typeof import('./QwenRealtimeVoiceInput')>(),
+  QwenRealtimeVoiceInput: (props: { onTurn: typeof realtimeHarness.onTurn; onInputCompleted: typeof realtimeHarness.onInputCompleted } & NonNullable<typeof realtimeHarness.props>) => {
   realtimeHarness.onTurn = props.onTurn
   realtimeHarness.onInputCompleted = props.onInputCompleted
   realtimeHarness.props = props
@@ -270,9 +271,21 @@ describe('child interaction surface', () => {
         { inputId: capture.localInputId, phase: 'stored', voiceInputId: 'canonical-' + capture.localInputId }])
       expect(localApi.admitRealtimeVoice).toHaveBeenCalledExactlyOnceWith(workspace.session.session_id,
         capture.localInputId, '保留这句原话', capture.capturedAt, capture.reference, expect.any(AbortSignal))
-      await act(async () => provider.onStatus?.({ runtime: 'qwen_omni_realtime', phase: 'error', recoverable: false,
+      await act(async () => {
+        provider.onStatus?.({ runtime: 'qwen_omni_realtime', phase: 'error', recoverable: false,
+          speechActive: false, pendingUtterances: 0 })
+        provider.onPermanentFailure?.('待处理原话已保存，未自动重复执行。', 'input_saved')
+      })
+      expect(screen.getByText(/待处理原话已确认保存/)).toBeInTheDocument()
+      expect(screen.queryByText(/未确认的原话会保留/)).not.toBeInTheDocument()
+      // A saved receipt does not authorize a different microphone. The same
+      // native transport can resume without redispatching the saved command.
+      expect(recorder).not.toHaveBeenCalled()
+      await act(async () => provider.onStatus?.({ runtime: 'qwen_omni_realtime', phase: 'listening', recoverable: true,
         speechActive: false, pendingUtterances: 0 }))
-      await waitFor(() => expect(recorder).toHaveBeenCalled())
+      expect(screen.queryByText(/待处理原话已确认保存/)).not.toBeInTheDocument()
+      expect(agent).not.toHaveBeenCalled()
+      expect(recorder).not.toHaveBeenCalled()
     } else {
       expect(recorder).not.toHaveBeenCalled()
       expect(screen.queryByText(/已回退到分段语音/)).not.toBeInTheDocument()

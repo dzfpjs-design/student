@@ -1632,6 +1632,7 @@ export type AgentTurn = {
     voice_input_id?: string
     source_voice_input_id?: string | null
     awaiting_spoken_goal?: boolean
+    awaiting_spoken_conditions?: boolean
     voice_input_binding?: { child_id: string; session_id: string; question_validation: 'valid' | 'stale';
       question_reference?: import('./voiceCaptureContext').VoiceQuestionReference | null }
     pending_evaluation_control?: { version: 'pending_evaluation_control_v1'; evaluation_turn_id: string; mode: 'control_only' }

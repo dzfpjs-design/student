@@ -193,18 +193,36 @@ def _source(c, child, session, subject, kind, ident):
         return None
     row = c.execute("""SELECT * FROM mistake_learning_action WHERE client_action_id=? AND child_id=?
         AND session_id=? AND operation='coach' AND status='completed'""", (ident, child, session)).fetchone()
-    if not row or json.loads(row['provider_json'] or '{}').get('teaching_note_source') != 'selected_original_v1':
+    metadata = json.loads(row['provider_json'] or '{}') if row else {}
+    if not row or metadata.get('teaching_note_source') != 'selected_original_v1':
         return None
-    from .mistake_learning import _source as mistake_source
+    from .mistake_learning import (MistakeLearningService, _coach_origin_proof,
+                                   _hash as graph_hash, _source as mistake_source)
     value, revision = mistake_source(c, child, row['mistake_id'])
     if revision != row['source_revision'] or value['subject'] != subject:
         return None
+    # The action receipt does not include the live learner and coach turn rows.
+    # Do not recall a statement that was later removed or corrected in either.
+    scope = (child, row['mistake_id'], revision, session, ident)
+    actual = _coach_origin_proof(c, *scope)
+    if not actual:
+        return None
+    origin = metadata.get('teaching_turns_proof', metadata.get('coach_origin'))
+    if origin != actual:
+        # Older graph-based lessons only stored a graph-bound proof.
+        if not origin or 'teaching_turns_proof' in metadata:
+            return None
+        state = c.execute("""SELECT graph_json FROM mistake_learning_state
+            WHERE child_id=? AND mistake_id=? AND source_revision=?""", scope[:3]).fetchone()
+        graph = MistakeLearningService._graph(state)
+        if not graph or origin != _coach_origin_proof(c, *scope, graph_hash(graph)):
+            return None
     return _hash(dict(row)), row['mistake_id'], value['question']
 
 def _record(c, child, ident):
     return c.execute("SELECT * FROM lesson_teaching_note WHERE child_id=? AND note_id=?", (child, ident)).fetchone()
 
-def _current(c, child, ident, grant, verified):
+def _current(c, child, ident, grant, verified, *, authorized=None):
     # Iterative: legitimate ongoing teaching chains need no model-dependent depth cutoff.
     pending = [ident]
     checking = set()
@@ -222,6 +240,17 @@ def _current(c, child, ident, grant, verified):
         source = _source(c, child, row['session_id'], row['subject'], row['source_kind'], row['source_id'])
         if source is None or row['source_hash'] != source[0]:
             return False
+        if row['source_kind'] == 'tutor':
+            turn = c.execute('SELECT * FROM tutor_turn WHERE turn_id=? AND child_id=?',
+                             (row['source_id'], child)).fetchone()
+            # Older observations have no request to check. Once a turn was
+            # sealed, removing its receipt must also remove it from recall.
+            if 'request_id' in json.loads(turn['output_envelope_json'] or '{}'):
+                if authorized is None:
+                    from .learner_state import _turn_verifier
+                    authorized = _turn_verifier(c, child, _privacy(c))
+                if not authorized(turn, observation=True):
+                    return False
         checking.add(note_id)
         pending.extend(json.loads(row['consulted_json']))
     # A broken ancestor must not make a partially checked descendant reusable.
@@ -484,19 +513,27 @@ def followup_notes(c, *, child_id, session_id, subject, source):
     return notes if assert_current(c, child_id=child_id, session_id=session_id, notes=notes) else []
 
 
-def independent_review_schedule(c, *, child_id, subject, consulted, now):
+def independent_review_schedule(c, *, child_id, subject, consulted, now, task=None):
     """Advance the existing review intervals only for the same, source-bound pending step."""
     from datetime import timedelta
+    from .learner_state import _moment, verified_delayed_task
     from .mistake_learning import INTERVALS
     index = 0
     if len(consulted) == 1:
-        previous = c.execute("""SELECT t.output_envelope_json FROM lesson_teaching_note n
-            JOIN tutor_turn t ON t.turn_id=n.tutor_turn_id WHERE n.note_id=? AND n.child_id=? AND n.subject=?""",
+        previous = c.execute("""SELECT t.* FROM lesson_teaching_note n
+            JOIN tutor_turn t ON t.turn_id=n.tutor_turn_id AND t.child_id=n.child_id
+              AND t.session_id=n.session_id AND t.subject=n.subject
+            WHERE n.note_id=? AND n.child_id=? AND n.subject=? AND n.is_pending=1 AND n.superseded_by IS NULL""",
             (consulted[0]['note_id'], child_id, subject)).fetchone()
         if previous:
-            old = json.loads(previous[0]).get('independent_practice_result') or {}
+            old = json.loads(previous['output_envelope_json']).get('independent_practice_result') or {}
             prior_index = old.get('interval_index')
-            if old.get('status') == 'correct' and type(prior_index) is int and 0 <= prior_index < len(INTERVALS):
+            if (old.get('status') == 'correct' and type(prior_index) is int and 0 <= prior_index < len(INTERVALS)
+                    and _moment(old.get('next_review_at'), stored=True)):
+                # Same-day practice or a repeated prompt cannot postpone an
+                # already scheduled check, even when the current answer is right.
+                if not verified_delayed_task(c, previous, task, now):
+                    return {'interval_index': prior_index, 'next_review_at': old['next_review_at']}
                 index = min(prior_index + 1, len(INTERVALS) - 1)
     return {'interval_index': index, 'next_review_at': (now + timedelta(days=INTERVALS[index])).isoformat()}
 

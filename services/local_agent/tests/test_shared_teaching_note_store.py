@@ -296,6 +296,6 @@ def test_confirmed_independent_answer_matures_after_its_review_interval(lesson_d
         # A child who explicitly asks to revisit the named topic may do so early.
         requested = get(c, '讲速度中的平均分')
         assert [row['note_id'] for row in requested] == [key]
+        # Merely reopening the topic early does not establish a delayed, different task.
         later = notes.independent_review_schedule(c, child_id='student-a', subject='数学', consulted=requested, now=now)
-        assert later['interval_index'] == 1
-        assert (datetime.fromisoformat(later['next_review_at']) - now).days == 3
+        assert later == schedule

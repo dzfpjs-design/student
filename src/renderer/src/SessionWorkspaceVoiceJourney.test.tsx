@@ -176,7 +176,9 @@ describe('cross-activity voice journey contracts', () => {
         expect.not.objectContaining({observed_question_clarification: expect.anything()})})}))
   })
 
-  it.each([false,true])('reuses native input for numbered help while leaving other answers alone (split %s)', async split => {
+  it.each(['whole','conditions-first','goal-first'])('reuses native input for numbered help while leaving other answers alone (%s)', async order => {
+    const split = order !== 'whole'
+    const goalFirst = order === 'goal-first'
     vi.stubGlobal('desktop', ownedVoiceRuntimePolicyDesktop({ ...window.desktop, getQwenRealtimeSettings: async () => ({
       configured: true, enabled: true, endpoint: 'synthetic-invalid', model: 'qwen3.8-omni-flash-realtime', voice: 'synthetic' }) }))
     vi.stubGlobal('navigator', { mediaDevices: { enumerateDevices: vi.fn().mockResolvedValue([]) } })
@@ -197,10 +199,10 @@ describe('cross-activity voice journey contracts', () => {
     expect(vi.mocked(localApi.agentTurn).mock.calls[0][3]).toBe('original-native-voice')
     const facts = '小明走了1000米，用了5分钟。'
     if (split) {
-      const request = '我记下了第7题第2问的开头。接下来要求什么？'
+      const request = goalFirst ? '我记下了第7题第2问要问什么。能把开头的已知条件读给我听吗？' : '我记下了第7题第2问的开头。接下来要求什么？'
       vi.mocked(localApi.agentTurn).mockResolvedValueOnce(turn({type:'none',source:'numbered_page_clarification',
-        awaiting_spoken_goal:true,local_only:true,cloud_transmission_allowed:false},request))
-      await act(async () => {expect(send(facts, {...capture,capturedAt:Date.now()}, 'given-facts')).toBe(true)})
+        awaiting_spoken_goal:!goalFirst,awaiting_spoken_conditions:goalFirst,local_only:true,cloud_transmission_allowed:false},request))
+      await act(async () => {expect(send(goalFirst ? '求速度。' : facts, {...capture,capturedAt:Date.now()}, 'first-part')).toBe(true)})
       await waitFor(() => expect(spoken()).toContain(request))
       expect(localApi.askTutor).not.toHaveBeenCalled()
     }
@@ -208,7 +210,8 @@ describe('cross-activity voice journey contracts', () => {
     const question = '第7题第2问（口述）\n' + stem
     vi.mocked(localApi.agentTurn).mockResolvedValueOnce(turn({ type: 'ask_tutor',
       source: 'numbered_page_dictation', question, subject: '数学', hint_level: 1 }))
-    await act(async () => { expect(send(split ? '求速度。' : stem, {...capture, capturedAt: Date.now()}, 'spoken-problem')).toBe(true) })
+    const last = goalFirst ? facts : split ? '求速度。' : stem
+    await act(async () => { expect(send(last, {...capture, capturedAt: Date.now()}, 'spoken-problem')).toBe(true) })
     await waitFor(() => expect(localApi.askTutor).toHaveBeenCalledExactlyOnceWith('voice-journey','数学',question,1,undefined,expect.any(String)))
     expect(vi.mocked(localApi.agentTurn).mock.calls[split ? 2 : 1][3]).toBe('spoken-problem')
     expect(spoken()).toContain(tutor().answer)

@@ -50,6 +50,25 @@ def segment(client, sid, state, event, key=None):
         "client_action_id": key or f"http-{event}-{state['segment_index']}"})
 
 
+def test_late_restart_of_an_old_board_cannot_hide_a_paused_owner_after_a_newer_turn(environment):
+    settings, _, sid, turn, _ = environment
+    with TestClient(create_app(settings)) as client:
+        old = view(control(client, sid, begin(client, sid, turn), "resume"))
+        for _ in range(2):
+            old = view(segment(client, sid, view(segment(client, sid, old, "started")), "ended"))
+        assert old["status"] == "playback_finished"
+        newer = view(client.post(base(sid) + "/begin", json={"turn_id": turn["turn_id"], "client_action_id": "newer"}))
+        view(control(client, sid, newer, "cancel"))
+        for command in ("restart", "previous"):
+            late = control(client, sid, old, command, "stale-" + command)
+            assert late.status_code == 409 and late.json()["detail"]["code"] == "STALE_GENERATION"
+    with TestClient(create_app(settings)) as client:
+        assert view(client.get(base(sid)))["playback_id"] == newer["playback_id"]
+        current = view(client.post(base(sid) + "/begin", json={"turn_id": turn["turn_id"], "client_action_id": "after-reload"}))
+        assert current["status"] == "paused"
+        assert view(control(client, sid, current, "resume", "after-reload-resume"))["status"] == "playing"
+
+
 def test_http_local_snapshot_actual_order_replay_and_no_learning_completion(environment):
     settings, db, sid, turn, canonical = environment
     with TestClient(create_app(settings)) as client:

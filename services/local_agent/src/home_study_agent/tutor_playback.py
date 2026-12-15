@@ -380,6 +380,13 @@ class TutorPlaybackService:
                     WHERE session_id=? AND playback_id!=? AND status IN ('paused','playing')""",
                     (session_id, playback_id)).fetchone():
                     raise TutorPlaybackError("ACTIVE_PLAYBACK_EXISTS")
+                # All session readers follow the latest presentation. An old
+                # rewind after its replacement was cancelled would otherwise
+                # create an invisible paused owner and block every new lesson.
+                if value in {"previous", "restart"} and c.execute("""SELECT playback_id
+                    FROM tutor_playback_checkpoint WHERE session_id=? ORDER BY rowid DESC LIMIT 1""",
+                    (session_id,)).fetchone()[0] != playback_id:
+                    raise TutorPlaybackError("STALE_GENERATION")
                 index = row["segment_index"]
                 if value == "previous":
                     index = max(0, index - 1)

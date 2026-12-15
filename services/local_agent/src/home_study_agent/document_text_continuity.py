@@ -320,6 +320,32 @@ def _paired_reading(connection, child, session, sources, current_result):
     return _complementary_prompts(bound)
 
 
+def _stationary_subset(first, partial, last):
+    """A sparse frame can veto a direct comparison, never establish one."""
+    if (not 4 <= len(partial['lines']) < 6 or first['frame_size'] != partial['frame_size']
+            or last['frame_size'] != partial['frame_size']):
+        return False
+    scale = _scale(partial)
+    keys = _distinct_body_centres(_body_readings(partial), scale)
+    if (len(keys) != len(partial['lines']) or not _registration_support(list(keys.values()), scale)
+            or len({re.sub(r'\d+', '#', k.casefold()) for k in keys}) < 4):
+        return False
+    # Even one extra or moved reading can indicate a different page. Compare
+    # every original polygon, including its corners, without fitting a transform.
+    for endpoint in (first, last):
+        unique = _distinct_body_centres(_body_readings(endpoint), scale)
+        if not keys.keys() <= unique.keys():
+            return False
+        for line in partial['lines']:
+            found = [r for r in endpoint['lines'] if r['text'] == line['text']]
+            if len(found) != 1 or line.get('ink_reading') or found[0].get('ink_reading'):
+                return False
+            delta = np.asarray(line['original_polygon']) - np.asarray(found[0]['original_polygon'])
+            if np.max(np.linalg.norm(delta * scale, axis=1)) > .004:
+                return False
+    return True
+
+
 def attach_text_continuity(connection, scope, page_token, preview_id, frame, draft, observed_at, *,
                            before_rowid=None, current_result=None, pair_only=False):
     """Read a bounded contiguous capture window, always inside the same user's page scope."""
@@ -342,6 +368,7 @@ def attach_text_continuity(connection, scope, page_token, preview_id, frame, dra
     sources = [(preview_id, frame)]
     seen_hashes = {frame['frame_sha256']}
     recent = False
+    prior_rows = []
     for row in rows:
         if (row['age_seconds'] is None or not 0 <= row['age_seconds'] <= 300
                 or not row['geometry_json']):
@@ -356,6 +383,7 @@ def attach_text_continuity(connection, scope, page_token, preview_id, frame, dra
         if len(sources) == 1:
             recent = row['age_seconds'] <= 90
         sources.insert(0, (row['preview_id'], prior))
+        prior_rows.append(row)
         seen_hashes.add(row['frame_sha256'])
         # A conflict starts a new reference. It cannot connect to anything earlier.
         if row['visual_status'] in _STOP_STATUSES or row['reason'] == 'conflicting_page':
@@ -373,4 +401,17 @@ def attach_text_continuity(connection, scope, page_token, preview_id, frame, dra
                     view['printed_pair'] = pair
             draft['text_continuity'] = view
             return
+        if len(sources) == 3 and lease and not pair_only:
+            middle, older = prior_rows[:2]
+            if (0 <= middle['age_seconds'] <= older['age_seconds'] <= 90
+                    and all(r['reason'] in {'insufficient_anchors','anchor_started'}
+                            and r['visual_status'] not in _STOP_STATUSES for r in (middle, older))
+                    and _stationary_subset(*(source[1] for source in sources))):
+                # Both endpoints must still pass the full direct fit. The
+                # intervening reading supplies no lines, no registration and
+                # no adjacent-pair privilege for intake or answer binding.
+                direct = _reading_view([sources[0], sources[-1]])
+                if direct:
+                    draft['text_continuity'] = direct
+                    return
         sources.pop(0)

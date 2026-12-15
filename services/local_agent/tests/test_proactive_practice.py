@@ -154,6 +154,81 @@ def test_numbered_worksheet_selective_progress_restart_and_idempotency(classroom
         assert [tuple(r) for r in c.execute('SELECT judgement,independent FROM proactive_practice_item WHERE plan_id=? AND day_number=1 ORDER BY position',(scope['plan_id'],))] == [('correct',1),('correct',0),('incorrect',1)]
 
 
+def test_unfinished_work_is_visible_after_restart_without_advancing_or_mixing_plans(classroom):
+    db, plans, cloud, service, (first, other) = classroom
+    items = run(service.generate(**first, client_action_id='sheet-a'))['items']
+    run(service.generate(**other, client_action_id='sheet-b'))
+    def submit(i, answer, key, assisted=None):
+        return run(service.answer(**first, item_id=items[i]['item_id'], answer=answer,
+                                  assisted=assisted, client_action_id=key))
+    submit(1,'6','helped',True)
+    submit(1,'6','helped',True)
+    submit(0,'3','unknown')
+    assert submit(2,'我准备先从图上看看','retry')['judgement'] == 'needs_review'
+    reopened = ProactivePlan(Database(db.path))
+    summary = {p['plan_id']:p for p in reopened.list(child_id='student')}
+    plan = summary[first['plan_id']]
+    current = plan['days'][0]
+    assert plan['completed_days'] == 0 and plan['current_day'] == 1 and not plan['weak_goals']
+    assert current['practice_progress'] == {'total':3, 'checked':2, 'awaiting_review':1}
+    assert current['outcome_counts'] == dict(correct_unconfirmed=1, correct_assisted=1,
+                                             correct_independent=0, incorrect=0, partial=0)
+    assert summary[other['plan_id']]['days'][0]['practice_progress'] == {'total':3, 'checked':0, 'awaiting_review':0}
+    assert '我准备先从图上看看' not in str(summary)
+    assert submit(2,'17','resolved',False)['day_completed']
+    refreshed = plans.get(child_id='student',plan_id=first['plan_id'])
+    assert refreshed['completed_days'] == 1 and refreshed['days'][0]['outcome_counts']['incorrect'] == 1
+    assert all('practice_progress' not in day for day in refreshed['days'])
+
+
+def test_parent_course_retains_level_of_incorrect_helped_work_across_completion(classroom):
+    db, plans, _, service, (scope, other) = classroom
+    items = run(service.generate(**scope, client_action_id='guided-review'))['items']
+    for i in (2, 0, 1):
+        run(service.answer(**scope, item_id=items[i]['item_id'], answer='17',
+                           assisted=(True if i == 2 else False if i == 0 else None),
+                           client_action_id=f'guided-level-{i}'))
+        plan = ProactivePlan(Database(db.path)).get(child_id='student',plan_id=scope['plan_id'])
+        day = plan['days'][0]
+        assert day['assisted_review'] == [{'level':'提高题','incorrect':1,'partial':0}]
+        assert day['outcome_counts']['incorrect'] == {2:1, 0:2, 1:3}[i]
+        assert not any(item['question'] in str(day) for item in items)
+        assert plan['completed_days'] == int(i == 1)
+    assert 'assisted_review' not in plans.get(child_id='student',plan_id=other['plan_id'])['days'][0]
+
+
+def test_report_keeps_course_level_and_support_together_for_validated_items_only(classroom, monkeypatch):
+    from home_study_agent.daily_learner_progress import report_progress
+    from home_study_agent import proactive_practice
+    import sqlite3
+    db, _, _, service, (scope, other) = classroom
+    monkeypatch.setattr(proactive_practice, '_now', lambda:'2026-11-28T08:00:00Z')
+    items = run(service.generate(**scope, client_action_id='report-sheet'))['items']
+    for i, answer in enumerate(('3','6','17')):
+        run(service.answer(**scope, item_id=items[i]['item_id'], answer=answer,
+                           assisted=i!=0, client_action_id=f'report-{i}'))
+    with db.connect() as c:
+        c.execute("""UPDATE daily_session SET started_at='2026-11-28T07:00:00Z', status='completed',
+                     ended_at='2026-11-28T09:00:00Z' WHERE session_id='a'""")
+        c.commit()
+    with sqlite3.connect(db.path) as c:
+        entry = report_progress(c, 'student', 'a')
+        rendered = ' '.join(r['observation'] for r in entry['items'])
+        assert '基础题独立答对 1 题' in rendered
+        assert '变式题提示后答对 1 题' in rendered
+        assert '提高题提示后仍有误 1 题' in rendered
+        assert '周末班' not in str(entry['items']) and scope['plan_id'] not in str(entry)
+        assert not any(i['question'] in str(entry['items']) for i in items)
+        assert not c.in_transaction
+        c.execute("UPDATE proactive_practice_item SET answer='changed' WHERE item_id=?", (items[1]['item_id'],))
+        after = report_progress(c, 'student', 'a')
+        assert c.in_transaction
+        assert '变式题提示后答对' not in str(after)
+        assert after['source_version'] != entry['source_version']
+        c.rollback()
+        assert report_progress(c, 'student', 'a') == entry
+
+
 def test_rejected_or_revoked_generation_leaves_no_questions(classroom):
     db,_,cloud,svc,(scope,_) = classroom
     cloud.verify=False

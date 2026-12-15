@@ -2,7 +2,7 @@
 No runtime source parsing or arbitrary field-name passthrough.
 """
 
-LOGGER_SOURCE_SHA256 = '57b248b886ef3785072ebe919408bc6c3c4bf9e8afc738c463a114afe7b4a548'
+LOGGER_SOURCE_SHA256 = '49f6e53f81e292a35f24ac31e10b21ae2691ff72d64bf48da02c7cbf4e36f37d'
 ROUTES_SOURCE_SHA256 = 'f8205342306a4fbf62f1a9d54651ef8380e023c1a76f7d61159816747313ab14'
 EVENTS = frozenset(('app_process_started',
  'app_quit_codec_disposed',
@@ -341,8 +341,13 @@ EVENTS = EVENTS.union(('structured_event', 'document.capture.frame_deferred', 'v
 REASON_CODES = REASON_CODES.union(('quiet_not_verified','source_or_close_unknown'))
 ENUMS['reason'] = ENUMS['reason'].union(('transient_occlusion',))
 EVENTS = EVENTS.union(('document.capture.frame_state', 'document.capture.ocr_pending'))
-EVENTS = EVENTS.union(('document.monitor.exposure',))
-ENUMS['exposure_status'] = frozenset(('unsupported', 'adjusted', 'ignored', 'failed', 'restored', 'restore_failed', 'manual_override'))
+EVENTS = EVENTS.union(('document.monitor.exposure', 'document.capture.exposure',
+                       'document.monitor.waiting_for_preview', 'document.monitor.capture_recheck_changed'))
+ENUMS['exposure_status'] = frozenset(('unsupported', 'adjusted', 'ignored', 'failed', 'restored',
+                                      'restore_failed', 'manual_override', 'metered'))
+ENUMS['exposure_axis'] = frozenset(('exposureCompensation', 'brightness'))
+ENUMS['exposure_reason'] = frozenset(('timeout', 'apply', 'readback', 'softened', 'overshoot'))
+ENUMS['paper_light'] = frozenset(('dim', 'balanced', 'clipped', 'uneven'))
 EVENTS = EVENTS.union(('document.monitor.frame_state', 'document.monitor.frame_stalled', 'document.monitor.ocr_started', 'document.monitor.ocr_pending',
     'document.monitor.ocr_result', 'document.monitor.ocr_discarded', 'document.monitor.ocr_retry_considered',
     'document.monitor.revision_saved', 'document.monitor.revision_inflight_interrupted', 'document.monitor.revision_historical',
@@ -398,6 +403,7 @@ ENUMS['preview_boundary_reason'] = frozenset((
     'page_changed_signal', 'broad_spatial_change', 'explicit_invalidation',
 ))
 PREVIEW_BOUNDARY_NUMERIC_LIMITS = {
+    'paper_low': 255, 'paper_luma': 255, 'paper_high': 255, 'paper_clipping': 100, 'paper_sharpness': 100,
     'strong_cells': 48, 'quadrants': 4, 'mean_residual': 255,
     'exposure_offset_abs': 255, 'missing_elapsed_ms': 300_000, 'scene_elapsed_ms': 300_000,
 }

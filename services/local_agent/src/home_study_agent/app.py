@@ -6474,7 +6474,8 @@ def _create_app_without_money_owner(
                             preview['inspection_response_text'] += ' 云端也读到了相同的可见笔迹，请再和纸上核对。'
                 except DocumentVisionError as error:
                     if payload.inspection_turn_id or error.gate_version == 'worksheet_photo_rows_v1':
-                        preview['cloud_vision_fallback'] = {'status':'blocked','error_code':error.code}
+                        preview['cloud_vision_fallback'] = {'status':'blocked','error_code':error.code,
+                                                            **error.local_region_details()}
             return preview
         except OcrWorkflowDeferredError as error:
             raise HTTPException(status_code=409, detail={'code': 'DOCUMENT_OCR_BUSY'}) from error
@@ -6694,7 +6695,7 @@ def _create_app_without_money_owner(
                             ),
                         )
                     except DocumentVisionError as error:
-                        vision = {"status": "blocked", "error_code": error.code,
+                        vision = {"status": "blocked", "error_code": error.code, **error.local_region_details(),
                                   "retry_after_seconds": error.retry_after_seconds,
                                   "privacy": {
                                       "original_frame_uploaded": False,
@@ -9196,7 +9197,7 @@ def _create_app_without_money_owner(
                 with database.connect() as connection:
                     receipt.update(teaching_notes.independent_review_schedule(connection,
                         child_id=context['session']['child_id'], subject=payload.subject, consulted=assessed_notes,
-                        now=datetime.now(timezone.utc)))
+                        now=datetime.now(timezone.utc), task=followup_source.get('independent_task')))
                 topic = (assessed_notes[0]['topic'] if assessed_notes else practice_reply['task_quote'][:60])
                 accepted_note = {'topic': topic, 'observed': practice_reply['answer_quote'][:200],
                     'uncertainty': '仅本次所问的一步答对，其他步骤和隔日换题表现还待核对。',

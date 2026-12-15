@@ -73,6 +73,13 @@ function cloudPageFeedback(value: unknown): CloudPageFeedback | null {
   }
   if (status !== 'blocked') return null
   const reason = result.error_code ?? result.reason
+  if (reason === 'DOCUMENT_VISION_REGIONS_UNPROVEN') {
+    const stage = (value as {region_stage?: unknown}).region_stage
+    const detail = stage === 'page_direction' ? '还看不清纸张方向，请让题目和上下几行同时入镜。'
+      : stage === 'line_readback' ? '局部文字复读不一致，请把题目移到亮处。'
+      : '还看不清完整的题目行。手移开后会继续读取。'
+    return { blocked: true, message: detail + '这次未发送图片。', text: '', pageInkUploaded: false }
+  }
   if (reason === 'DOCUMENT_VISION_WORKSHEET_AREA_UNPROVEN') return {
     blocked: false, message: '题图范围尚不清楚，这次没有上传照片。本机将继续识别纸面。', text: '', pageInkUploaded: false
   }
@@ -1303,7 +1310,9 @@ export function ContinuousDocumentMonitor({
       // an inspection request while the partial frame still owns local OCR.
       if (!pendingInspectRef.current?.partialClaimed &&
           (decision.captureRecommended || (forceCaptureRef.current && decision.state === 'stable'))) {
-        if (previewOwnsReader()) {
+        if (exposureRef.current?.settling(now)) {
+          setMessage('正在调节纸面亮度，等新画面清晰后再识别。')
+        } else if (previewOwnsReader()) {
           if (!waitingForReader.current) monitorDiagnostic('waiting_for_preview')
           waitingForReader.current = true
         } else {

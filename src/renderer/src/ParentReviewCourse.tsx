@@ -81,15 +81,34 @@ function SettingsForm({childId,today,plan,pending,onSave,onCancel}:{childId:stri
   </form>
 }
 
+function PracticeCount({day}:{day?:ReviewDay}){
+  const progress=day?.practice_progress
+  if(!progress)return null
+  return <p>本课练习已判 {progress.checked} / {progress.total} 题
+    {progress.awaiting_review>0&&<> · 待核对 {progress.awaiting_review} 题</>}</p>
+}
+
+function Outcomes({day}:{day:ReviewDay}){
+  const counts=day.outcome_counts
+  if(!counts || (!day.completed_at && !day.practice_progress?.checked))return null
+  const review=(day.assisted_review??[]).flatMap(({level,incorrect,partial})=>[
+    incorrect && level+'提示后仍有误 '+incorrect+' 题',
+    partial && level+'提示后部分答对 '+partial+' 题'
+  ]).filter(Boolean)
+  return <small>独立答对 {counts.correct_independent} 题 · 提示后答对 {counts.correct_assisted} 题
+    {!!counts.correct_unconfirmed&&<> · 答对但独立性待核对 {counts.correct_unconfirmed} 题</>}
+    {' · '}需巩固 {counts.incorrect+(counts.partial??0)} 题
+    {review.length>0&&<><br/>其中{review.join('、')}</>}
+  </small>
+}
+
 function History({plans}:{plans:ReviewCourse[]}){
   const rows=plans.flatMap(plan=>plan.days.filter(d=>!!d.completed_at).map(day=>({plan,day})))
     .sort((a,b)=>(b.day.completed_at??'').localeCompare(a.day.completed_at??''))
   return <section><h3>完成记录</h3>{rows.length?<ul className="course-log">{rows.map(({plan,day})=><li key={plan.plan_id+'/'+day.day_number}>
     <strong>{dateValue(day.completed_at!)} · {plan.title} · 第 {day.day_number} 课</strong><p>{title(day)}</p>
     <small>原排 {day.original_date}{day.completed_minutes_planned?' · 当时安排 '+day.completed_minutes_planned+' 分钟':''}</small>
-    {day.outcome_counts&&<small>独立答对 {day.outcome_counts.correct_independent} 题 · 提示后答对 {day.outcome_counts.correct_assisted} 题
-      {!!day.outcome_counts.correct_unconfirmed&&<> · 答对但独立性待核对 {day.outcome_counts.correct_unconfirmed} 题</>}
-      {' · '}需巩固 {day.outcome_counts.incorrect+(day.outcome_counts.partial??0)} 题</small>}
+    <Outcomes day={day}/>
   </li>)}</ul>:<p>上完课并提交练习后，可以在这里看到实际完成日期。</p>}</section>
 }
 
@@ -128,6 +147,7 @@ export function ParentReviewCourse({childId}:{childId:string}){
         {visible.length?visible.map(c=><article key={c.plan_id} className="course-card"><p>{c.subject} · {labels[status(c,today)]}</p>
           <h3>{c.title}</h3><p>{c.start_date} 至 {c.end_date} · 每课 {c.minutes_per_lesson} 分钟</p>
           <progress value={c.completed_days} max={c.total_days} aria-label="已完成课次"/><p>已完成 {c.completed_days} / {c.total_days} 课{next(c)?' · 下一课 '+title(next(c)!):''}</p>
+          <PracticeCount day={next(c)}/>
           <button onClick={()=>{setDetail(c.plan_id);setMove(null)}}>管理课程</button></article>):<p>当前筛选下没有课程。</p>}</section>
         <Agenda agenda={data.agenda} openCalendar={()=>setTab('calendar')}/></div>}
       {tab==='calendar'&&<><div className="course-controls"><button disabled={!!pending} onClick={()=>void fetchDate(addDay(date,-7))}>上一周</button>
@@ -155,6 +175,8 @@ export function ParentReviewCourse({childId}:{childId:string}){
       <p>截至今天应上 {plan.days.filter(d=>d.scheduled_date<=today).length} 课 · 实际上完 {plan.completed_days} 课。</p>
       {!!plan.coverage?.unmatched_chapters.length && <p>以下单元已排入课表，讲解与练习的知识点仍待匹配：{plan.coverage.unmatched_chapters.join('、')}。</p>}
       <ol className="course-log">{plan.days.map(d=><li key={d.day_number}><b>{d.scheduled_date} · 第 {d.day_number} 课 · {title(d)}</b>
+        <PracticeCount day={d}/>
+        {!d.completed_at&&<Outcomes day={d}/>}
         {d.original_date!==d.scheduled_date&&<small> 原排 {d.original_date}</small>}
         {d.review_goals.length>0&&<p>再巩固 · {topicsForDay(d)}</p>}
         {d.teaching_focus?.map(item=><p key={item.title}>{item.title} · {item.basis}{item.instruction}</p>)}

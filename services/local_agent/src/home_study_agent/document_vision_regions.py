@@ -496,16 +496,28 @@ def prepare(frame_bytes, result, names, engine):
         if has_focal_dispute(result):
             raise DocumentVisionError(fail)
         return None
-    if (result.get('quality',{}).get('orientation_evidence',{}).get('ambiguous') is not False
-            or not 0 < len(frame_bytes) <= MAX_FRAME_BYTES):
+    if result.get('quality',{}).get('orientation_evidence',{}).get('ambiguous') is not False:
+        raise DocumentVisionError(fail, diagnostic_stage='page_direction')
+    if not 0 < len(frame_bytes) <= MAX_FRAME_BYTES:
         raise DocumentVisionError(fail)
     digest = sha256(frame_bytes).hexdigest()
     lines = result['lines']
     text = '\n'.join(line['text'] for line in lines)
+    targets = select_rows(result, all_targets=True)
+    # A rejected crop must not spend a slot. Consider at most four additional
+    # candidates from this exact OCR result. Preserve the original per-role
+    # budget and never substitute context or prose for an arithmetic row.
+    slots = Counter((role, partial) for _, role, _, partial in selections)
+    primary = {s[0] for s in selections}
+    reserves = [t for t in targets if t[0] not in primary and (t[1], t[3]) in slots]
+    reserves.sort(key=lambda t: (t[1] != 'work', -float(lines[t[0]].get('confidence') or 0), t[0]))
     private = _private_line_indices(lines,names)
-    if private and not any(role=='work' and i not in private and _only_arithmetic(lines[i]['text'])
-                           for i,role,_,_ in selections):
-        raise DocumentVisionError('DOCUMENT_VISION_PII_DETECTED')
+    if private:
+        reserves = [s for s in reserves if s[1] == 'work' and s[0] not in private
+                    and _only_arithmetic(lines[s[0]]['text'])]
+        if not any(role=='work' and i not in private and _only_arithmetic(lines[i]['text'])
+                   for i,role,_,_ in selections + reserves):
+            raise DocumentVisionError('DOCUMENT_VISION_PII_DETECTED')
     try:
         geo = text_geometry.validate(result.get('text_geometry'), lines, frame_sha256=digest, text=text)
         with Image.open(BytesIO(frame_bytes)) as image:
@@ -528,7 +540,18 @@ def prepare(frame_bytes, result, names, engine):
             corrected = compensate_lighting(channel,lighting)
     paper_reference=_blue_paper_reference(frame,lines,geo,private)
     strips, rows = [], []
-    for index, role, number, partial in selections:
+    target_screened = False
+    reserve_deadline = None
+    for index, role, number, partial in selections + reserves[:4]:
+        if slots[(role, partial)] <= 0:
+            continue
+        # A secondary local check must not queue multiple slow OCR calls
+        # behind the page. Always finish the current check before using it.
+        if index not in primary:
+            if reserve_deadline is None:
+                reserve_deadline = monotonic() + 2.
+            if monotonic() >= reserve_deadline:
+                break
         local = lines[index]['text']
         polygon = geo['lines'][index]['frame_polygon']
         if len(local)>240:
@@ -540,10 +563,12 @@ def prepare(frame_bytes, result, names, engine):
         strip = _strip(frame, polygon, detectors, corrected, excluded, paper_reference)
         if strip is None:
             continue
+        if role == 'work' or partial:
+            target_screened = True
         # Check the exact outbound derivative for private text and an independent
         # recognizable worksheet reading. An arbitrary user-supplied crop never qualifies.
         allowed = _screen_strip(strip,local,names,engine,bool(private))
-        if allowed is False and private:
+        if allowed is False and private and index in primary:
             # Faint and dark stroke cuts preserve the same region and exclusion
             # mask. Only a newly screened derivative may leave the computer.
             for threshold in (.14,.24):
@@ -560,6 +585,7 @@ def prepare(frame_bytes, result, names, engine):
         if ((max([out.shape[1], *(view.shape[1] for view in strips)])+64)
                 * (out.shape[0]+16+sum(view.shape[0]+16 for view in strips))>MAX_UPLOAD_PIXELS):
             continue
+        slots[(role, partial)] -= 1
         strips.append(out)
         points = np.asarray(geo['lines'][index]['ocr_polygon'])
         x,y = points.min(axis=0).tolist()
@@ -568,7 +594,12 @@ def prepare(frame_bytes, result, names, engine):
                          or lines[index].get('operator_reread') or lines[index].get('notation_reread')), prepared_region=dict(x=x,y=y,width=w,height=h),line_index=index, role=role, local_text=local, frame_polygon=polygon,
                          question_number=number, partial=partial))
     if not rows or all(not row['partial'] and row['role']=='printed' for row in rows):
-        raise DocumentVisionError('DOCUMENT_VISION_PII_DETECTED' if private else fail)
+        if private:
+            raise DocumentVisionError('DOCUMENT_VISION_PII_DETECTED')
+        raise DocumentVisionError(fail, diagnostic_stage='line_readback' if target_screened else 'line_isolation')
+    # The numbered strip and its provenance must always share the same order.
+    ordered = sorted(zip(rows, strips), key=lambda pair: pair[0]['line_index'])
+    rows, strips = zip(*ordered)
     width = max(strip.shape[1] for strip in strips)+64
     height = sum(strip.shape[0]+16 for strip in strips)
     sheet = np.full((height,width),255,dtype='uint8')
@@ -581,7 +612,7 @@ def prepare(frame_bytes, result, names, engine):
     ok, encoded = cv2.imencode('.png',sheet)
     if not ok:
         raise DocumentVisionError(fail)
-    total_targets = len(select_rows(result,all_targets=True))
+    total_targets = len(targets)
     sent_targets = sum(row['role']=='work' or row['partial'] for row in rows)
     return RegionSheet(encoded.tobytes(),width,height,tuple(rows),digest,total_targets-sent_targets)
 

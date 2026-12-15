@@ -27,10 +27,45 @@ function fixture() {
     await Promise.resolve()
     await Promise.resolve()
   }
-  return { auto, setup, feed, report, read, apply, value: () => brightness, original }
+  return { auto, setup, feed, report, read, apply, value: () => brightness, original, track }
 }
 
 describe('scope automatic light to each fresh worksheet stream', () => {
+  it('restores a value written by a driver that then rejected the adjustment', async () => {
+    const f = fixture()
+    const write = f.apply.getMockImplementation()!
+    f.apply.mockImplementationOnce(async constraints => {
+      await write(constraints)
+      throw Error('driver rejected after write')
+    })
+    await f.feed(paper(90))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(f.value()).toBe(48)
+    expect(f.report).toHaveBeenCalledWith('restored', expect.anything())
+  })
+
+  it('retries a rejected restore once while still owning the same adjustment', async () => {
+    const f = fixture()
+    await f.feed(paper(90))
+    expect(f.value()).toBe(60)
+    f.apply.mockRejectedValueOnce(Error('momentary camera busy'))
+    await f.auto.close()
+    expect(f.value()).toBe(48)
+    expect(f.report).toHaveBeenLastCalledWith('restored',expect.anything())
+  })
+
+  it('leaves a manual value alone if another controller changed it during restore', async () => {
+    const f = fixture()
+    const write = f.apply.getMockImplementation()!
+    await f.feed(paper(90))
+    f.apply.mockImplementationOnce(async () => {
+      await write({advanced:[{brightness:61}]})
+      throw Error('intervening setting')
+    })
+    await f.auto.close()
+    expect(f.value()).toBe(61)
+    expect(f.report).toHaveBeenLastCalledWith('manual_override',{})
+  })
   it('adjusts on every open even when the full-frame mean is not very dark and verifies new paper pixels', async () => {
     const f = fixture()
     for (const camera of [f.auto, f.setup()]) {

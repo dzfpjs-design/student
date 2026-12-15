@@ -91,7 +91,7 @@ function replyCaller(){
  const ports={speechSuppressedRef:{current:false},mountedRef:{current:true},qwenRealtimeActive:false,commandGenerationRef:{current:1},ordinarySessionRef:{current:{state:'check_in'}},workspace,
  setVoiceDelivery:vi.fn(),playPublicReply:()=>{throw Error('PUBLIC_REPLY_UNEXPECTED')},ordinaryResponseMayOwnPrompt,ordinaryPromptPlayback,ordinaryTutorPlayback,realtimeSpeechCaptureRef:{current:null},
  lastSpeechRequestedAtRef:{current:0},setVoiceActivationSignal:vi.fn(),privacyStopped:false,tutorialOwnsSpeech:false,playLocalSpeech:inputs.speakLocally,speakLocally:inputs.speakLocally,
- onboardingRef:{current:null},setOnboarding:vi.fn()}
+ learningSurfaceVisibleRef:{current:true},onboardingRef:{current:null},setOnboarding:vi.fn()}
  return new Function(...Object.keys(ports),code+';return speakReply')(...Object.values(ports))
 }
 

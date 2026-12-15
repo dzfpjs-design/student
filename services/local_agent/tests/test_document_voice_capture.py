@@ -576,6 +576,72 @@ def test_partial_spoken_stem_keeps_only_childs_own_conditions_and_number(page_co
     assert '。，' not in turn['action']['question']
 
 
+@pytest.mark.parametrize('goal,facts', [
+    ('求速度。', '小明走了1000米用了5分钟。'),
+    ('平均每分钟走多少米？', '小明走了一千米，用了五分钟。'),
+    ('题目问的是周长。', '长8米宽6米'),
+    ('要求面积', '长8米，宽6米。'),
+])
+def test_spoken_goal_first_waits_for_childs_conditions_not_unread_page(page_context, goal, facts):
+    j = page_context
+    _ask_seventh(j)
+    reply = _native_spoken(j, goal, 'spoken-goal')
+    assert reply['action']['type'] == 'none'
+    assert reply['action'].get('awaiting_spoken_conditions') is True
+    assert not reply['action'].get('awaiting_spoken_goal')
+    assert '第7题第2问' in reply['response_text'] and '条件' in reply['response_text']
+    assert not j['gateway'].requests
+    done = j['client'].put(f"/v1/agent-turns/{reply['agent_turn_id']}/outcome",
+        json=dict(final_response=reply['response_text'], tool_status='completed'))
+    assert done.status_code == 200
+    action = _native_spoken(j, facts, 'spoken-facts')['action']
+    assert action['type'] == 'ask_tutor' and action['subject'] == '数学'
+    assert action['question'] == '第7题第2问（口述）\n' + facts + ('' if facts.endswith('。') else '，') + goal
+    assert not action.get('ocr_confirmation_id') and action['independent_evidence'] is False
+    assert action['mastery_update_allowed'] is False
+
+
+@pytest.mark.parametrize('next_words', [
+    '说错了，是求时间。', '第八题长8米宽6米。', '小明走了1000米。', '长8米，宽6米，求面积。', '今天几时睡觉？',
+])
+def test_goal_first_never_fills_from_wrong_target_or_insufficient_facts(page_context, next_words):
+    j = page_context
+    _ask_seventh(j)
+    reply = _native_spoken(j, '求速度', 'spoken-goal')
+    assert reply['action'].get('awaiting_spoken_conditions')
+    done = j['client'].put(f"/v1/agent-turns/{reply['agent_turn_id']}/outcome",
+        json=dict(final_response=reply['response_text'], tool_status='completed'))
+    assert done.status_code == 200
+    outcome = _native_spoken(j, next_words, 'next-utterance')
+    assert '求速度' not in outcome['action'].get('question', '')
+    if '说错了' in next_words:
+        assert '改好' in outcome['response_text']
+        assert not outcome['action'].get('awaiting_spoken_conditions')
+
+
+@pytest.mark.parametrize('last', ['用了5分钟。', '第8题用了5分钟', '我读错了，走了800米。', '走了1000米。', '小明跑了800米，用了4分钟。'])
+def test_goal_then_two_short_utterances_use_only_current_child_facts(page_context, last):
+    j = page_context
+    _ask_seventh(j)
+    for key, text in [('goal','求速度'), ('distance','小明走了1000米。')]:
+        reply = _native_spoken(j, text, key)
+        assert reply['action'].get('awaiting_spoken_conditions')
+        assert reply['action']['type'] == 'none' and not j['gateway'].requests
+        done = j['client'].put(f"/v1/agent-turns/{reply['agent_turn_id']}/outcome",
+            json=dict(final_response=reply['response_text'], tool_status='completed'))
+        assert done.status_code == 200
+    action = _native_spoken(j, last, 'last-phrase')['action']
+    if last.startswith('用了'):
+        assert action['question'] == '第7题第2问（口述）\n小明走了1000米。用了5分钟。求速度'
+        assert action['mastery_update_allowed'] is False
+    else:
+        assert '1000米' not in action.get('question','')
+        if last.startswith('小明跑'):
+            assert action['question'] == '第7题第2问（口述）\n小明跑了800米，用了4分钟。求速度'
+        else:
+            assert action.get('source') != 'numbered_page_dictation'
+
+
 def test_corrected_quantities_require_new_stem_without_reusing_old_conditions(page_context):
     j = page_context
     _ask_seventh(j)

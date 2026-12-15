@@ -1,19 +1,25 @@
 import { act, cleanup, render } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { QwenRealtimeVoiceInput as CurrentVoiceInput, QWEN_REALTIME_SESSION_REFRESH_MS } from './QwenRealtimeVoiceInput'
+import { QwenRealtimeVoiceInput as CurrentVoiceInput, QWEN_REALTIME_SESSION_REFRESH_MS, resetPermanentQwenRecoveryForTests } from './QwenRealtimeVoiceInput'
 import { createNativeRuntimeBridge } from './nativeRuntimeBridge'
-import type { QwenRealtimeSessionCallbacks, QwenRealtimeQueuedInput } from './qwenRealtimeVoice'
+import type { QwenRealtimeSessionCallbacks, QwenRealtimeQueuedInput, QwenRealtimeVoiceSession } from './qwenRealtimeVoice'
+import type { NativeRealtimeForward } from '../../shared/nativeRealtimeCapability'
+import { QwenNativeConversation } from './qwenNativeConversation'
+import { LocalStandbyWakeControl } from './localStandbyWakeControl'
 import { claimVoiceCapture, releaseVoiceCapture, resetVoiceCaptureCoordinatorForTests } from './voiceCaptureCoordinator'
 import { clearVoiceCaptureContext, setVoiceQuestionCapture } from './voiceCaptureContext'
 
-// Migration evidence: nine original assertions below target the removed
-// onToolCall/onCommittedTurn/onUntooledTurn direct-dispatch protocol and are
-// intentionally retained as failing tests. NativeVoiceBridgeJourney covers
-// onset source, original transcript, one-time admission and retired admission;
-// playback, wake gating and pending-input recovery still need native equivalents.
+type TransportOptions = ConstructorParameters<typeof QwenRealtimeVoiceSession>[0]
+// Native input admission goes through the session bridge. Never reinstall the
+// legacy callbacks here: a second dispatch would execute the same input twice.
 const mock = vi.hoisted(() => ({
-  transports: [] as { callbacks: QwenRealtimeSessionCallbacks; close: ReturnType<typeof vi.fn>; pending: string[]; resumed: string[][] }[],
+  transports: [] as { options: TransportOptions; callbacks: QwenRealtimeSessionCallbacks; close: ReturnType<typeof vi.fn>; pending: string[]; resumed: string[][] }[],
+  forward: vi.fn(async (request: NativeRealtimeForward) => {
+    if (request.operation === 'input') return { voice_input_id: 'voice-' + request.body?.local_input_id }
+    if (request.operation === 'dialogue') return {}
+    throw new Error('unexpected native bridge request')
+  }),
   register: vi.fn(), release: vi.fn(), renew: vi.fn(), diagnostic: vi.fn(), connect: vi.fn(),
 }))
 vi.mock('./qwenRealtimeVoice', () => ({ QwenRealtimeVoiceSession: class {
@@ -24,7 +30,7 @@ vi.mock('./qwenRealtimeVoice', () => ({ QwenRealtimeVoiceSession: class {
   readPlannedRefreshState = vi.fn().mockResolvedValue({ current: true, known: true, fresh: true, pending: false })
   takePendingInputsForReconnect = () => this.pending.splice(0)
   resumePendingInputs = (values: string[]) => { this.resumed.push([...values]); this.pending.push(...values) }
-  constructor(public options: { callbacks: QwenRealtimeSessionCallbacks }) {
+  constructor(public options: TransportOptions) {
     mock.transports.push(this)
   }
   get callbacks() { return this.options.callbacks }
@@ -40,9 +46,9 @@ vi.mock('./qwenRealtimeVoice', () => ({ QwenRealtimeVoiceSession: class {
 function QwenRealtimeVoiceInput(props: ComponentProps<typeof CurrentVoiceInput>) {
   const nativeRuntime = createNativeRuntimeBridge({
     sessionId: props.sessionId, childId: props.childId, current: () => true,
-    forward: async () => { throw new Error('unexpected native bridge request') },
+    forward: mock.forward,
   })
-  return <CurrentVoiceInput {...props} audioAllowed nativeRuntime={nativeRuntime} />
+  return <CurrentVoiceInput visibleLearningSource {...props} audioAllowed nativeRuntime={nativeRuntime} />
 }
 vi.mock('./mediaDevices', () => ({ mediaDeviceRegistration: vi.fn().mockResolvedValue({ systemIdHash: 'synthetic', capabilities: {} }) }))
 vi.mock('./api', () => ({ localApi: { registerDevice: mock.register, releaseDeviceLease: mock.release, renewDeviceLease: mock.renew } }))
@@ -51,6 +57,8 @@ vi.mock('./companionVoice', async importOriginal => ({
   stopCompanionSpeech: vi.fn(), subscribeCompanionVoice: () => () => {}, speakCompanion: vi.fn() }))
 
 beforeEach(() => {
+  resetPermanentQwenRecoveryForTests()
+  mock.forward.mockClear()
   vi.useFakeTimers(); vi.setSystemTime(100_000); mock.transports.length = 0
   mock.register.mockReset(); mock.release.mockReset().mockResolvedValue({}); mock.renew.mockReset().mockResolvedValue({})
   mock.connect.mockReset().mockResolvedValue(undefined); mock.diagnostic.mockReset().mockResolvedValue(undefined)
@@ -112,7 +120,7 @@ it.each(['stored', 'failed', 'timeout', 'unmounted', 'privacy'] as const)('keeps
     await advance(delay + 1)
   }
   await act(async () => mock.transports[3].callbacks.onStatus(status('error')))
-  expect(handoff).toHaveBeenCalledExactlyOnceWith([original], expect.any(AbortSignal))
+  expect(handoff).toHaveBeenCalledExactlyOnceWith([original], expect.any(AbortSignal), false)
   expect(onStatus.mock.calls.at(-1)![0]).toMatchObject({ phase: 'error', recoverable: false, pendingUtterances: 1 })
   expect(onTurn).not.toHaveBeenCalled()
   if (result === 'unmounted') view.unmount()
@@ -133,7 +141,8 @@ it.each(['stored', 'failed', 'timeout', 'unmounted', 'privacy'] as const)('keeps
     await advance(300_000)
     expect(mock.transports).toHaveLength(4)
   }
-  expect(permanent).toHaveBeenCalledTimes(1)
+  expect(permanent).toHaveBeenCalledTimes(result === 'stored' ? 2 : 1)
+  if (result === 'stored') expect(permanent).toHaveBeenLastCalledWith(expect.stringContaining('已保存'), 'input_saved')
 })
 
 it('exhausts speech failures after successful handshakes, retaining pending input and never reviving through rotation', async () => {
@@ -199,155 +208,164 @@ it('restores the reconnect budget only after a newly accepted source-bound trans
   expect(permanent).not.toHaveBeenCalled()
 })
 
+function conversation(index=0) {
+  const { options, callbacks } = mock.transports[index]
+  const catalog = { version: 1 as const, protocol: 'qwen_runtime_capability_v1' as const, capabilities: [{
+    name: 'workspace.navigate', tool_name: 'workspace_navigate', description: 'Navigate.',
+    required_arguments: [], arguments_schema: { type: 'object', properties: {} },
+  }] }
+  const ledger = new QwenNativeConversation('provider', { ...options.nativeRuntime!, catalog },
+    () => options.nativeAudioAllowed?.() === true, 'host-' + index)
+  function capture(id: string) {
+    return { ...callbacks.captureInputContext!(), localInputId: id, capturedAt: Date.now(), source: 'accepted_onset' as const }
+  }
+  async function admit(text: string, input = capture('input')) {
+    const item = input.localInputId
+    if (!ledger.startInput(item, input)) return false
+    const receipt = await ledger.completeInput(item, text)
+    if (!receipt) return false
+    callbacks.onInputCompleted?.(text, input)
+    return true
+  }
+  return { ledger, capture, admit, callbacks, activation: options.nativeActivation! }
+}
+
+async function standby(text: string) {
+  const { activation } = conversation()
+  const source = { inputKind: 'realtime' as const, sessionId: 'trial', childId: 'synthetic',
+    localTrack: { readyState: 'live', enabled: true } as MediaStreamTrack,
+    cloudTrack: { readyState: 'live', enabled: false } as MediaStreamTrack }
+  let now=1000
+  const tap = new LocalStandbyWakeControl({
+    capture: () => source, word: activation.word, eligible: () => !activation.isActive(), now: () => now,
+    recognize: async (_wav, _signal, key) => ({client_action_id:key, transcript:text, duration_ms:2400,
+      status:'completed', model_version:'synthetic', cloud_used:false, persisted:false}),
+    onWake: () => activation.onWake(), onWakeAudio: () => activation.onWake(false)
+  })
+  await act(async () => {
+    for(let n=0;n<38;n++) { tap.processFrame(new Float32Array(1024).fill(.04),16000); now+=64 }
+  })
+  tap.dispose()
+}
+
+async function mountedNative(standbyMode=false) {
+  mock.register.mockResolvedValue({ lease_id: 'native-source-lease' })
+  const onTurn = vi.fn(), onInputCompleted=vi.fn(), onWake=vi.fn()
+  render(<QwenRealtimeVoiceInput active sessionId="trial" childId="synthetic" childName="测试"
+    initialConversationActive={!standbyMode} wakeWord={standbyMode?'小知':undefined}
+    onTurn={onTurn} onStatus={vi.fn()} onInputCompleted={onInputCompleted} onWake={onWake} />)
+  await advance(1)
+  return { ...conversation(), onTurn, onWake, onInputCompleted }
+}
+
+const requests = (op: NativeRealtimeForward['operation']) =>
+  mock.forward.mock.calls.map(([request]) => request).filter(r => r.operation===op).map(r=>r.body)
+
 it('passes the captured local source to Runtime instead of reading a later page', async () => {
-  mock.register.mockResolvedValue({ lease_id: 'source-lease' })
-  const onTurn = vi.fn().mockResolvedValue({ responseText: 'local', speak: false })
-  render(<QwenRealtimeVoiceInput active sessionId="trial" childId="synthetic" childName="测试"
-    initialConversationActive onTurn={onTurn} onStatus={vi.fn()} />)
-  await advance(1)
+  const f=await mountedNative()
   setVoiceQuestionCapture('trial', 'synthetic', { kind: 'diagnostic', binding: { prompt_id: 'original', item_version: 'v1' } })
-  const context = mock.transports[0].callbacks.captureInputContext!()
-  const capture = { ...context, localInputId: 'same-input', capturedAt: Date.now(), source: 'accepted_onset' as const }
+  const input=f.capture('same-input')
   setVoiceQuestionCapture('trial', 'synthetic', { kind: 'diagnostic', binding: { prompt_id: 'new-page', item_version: 'v1' } })
-  await act(async () => { await mock.transports[0].callbacks.onToolCall?.('这道题选B', capture) })
-  expect(onTurn).toHaveBeenCalledExactlyOnceWith('这道题选B', capture)
-  expect(capture.reference.question_reference?.binding).toMatchObject({ prompt_id: 'original' })
+  expect(await f.admit('这道题选B', input)).toBe(true)
+  expect(requests('input')).toEqual([expect.objectContaining({ transcript:'这道题选B',capture_reference:input.reference })])
+  expect(input.reference.question_reference?.binding).toMatchObject({ prompt_id: 'original' })
+  expect(f.onTurn).not.toHaveBeenCalled()
 })
 
-it('reports incomplete RTC delivery without acknowledging teaching or replaying the original turn', async () => {
-  mock.register.mockResolvedValue({ lease_id: 'certainty-lease' })
-  const end = vi.fn(), unconfirmed = vi.fn(), abandoned = vi.fn(), record = vi.fn()
-  vi.stubGlobal('desktop', { recordRendererDiagnostic: record })
-  const onTurn = vi.fn().mockResolvedValue({ responseText: '保留原结果', onPlaybackEnd: end,
-    onPlaybackUnconfirmed: unconfirmed, onPlaybackAbandoned: abandoned })
-  render(<QwenRealtimeVoiceInput active sessionId="trial" childId="synthetic" childName="测试"
-    initialConversationActive onTurn={onTurn} onStatus={vi.fn()} />)
-  await advance(1)
-  const reply = await mock.transports[0].callbacks.onToolCall!('原问题')
-  reply.onPlaybackStart?.()
-  reply.onPlaybackUnconfirmed?.()
-  reply.onPlaybackUnconfirmed?.()
-  reply.onPlaybackEnd?.()
-  reply.onPlaybackAbandoned?.()
-  expect(unconfirmed).toHaveBeenCalledOnce()
-  expect(end).not.toHaveBeenCalled(); expect(abandoned).not.toHaveBeenCalled()
-  expect(record).toHaveBeenCalledWith(expect.objectContaining({ level: 'warn', details: expect.objectContaining({
-    delivered: false, completion_verified: false, reason_code: 'QWEN_REALTIME_PLAYBACK_COMPLETION_UNVERIFIED',
-  }) }))
+it('records interrupted native delivery once without acknowledging teaching or replaying the original turn', async () => {
+  const f=await mountedNative()
+  expect(await f.admit('原问题')).toBe(true)
+  expect(f.ledger.bindResponse('response', 'input')).toBe(true)
+  expect(f.ledger.replaceDialogue('response', '保留原结果')).toBe(true)
+  expect(await f.ledger.finishDialogue('response', 'interrupted')).toBe(true)
+  expect(await f.ledger.finishDialogue('response', 'interrupted')).toBe(false)
+  expect(await f.ledger.finishDialogue('response', 'completed')).toBe(false)
   await advance(1000)
-  expect(onTurn).toHaveBeenCalledOnce()
-  await mock.transports[0].callbacks.onToolCall!('新的问题')
-  expect(onTurn.mock.calls.map(([text]) => text)).toEqual(['原问题', '新的问题'])
-  vi.unstubAllGlobals()
+  expect(requests('dialogue')).toEqual([expect.objectContaining({text:'保留原结果',status:'unverified',terminal:'interrupted'})])
+  expect(await f.admit('新的问题', f.capture('next'))).toBe(true)
+  expect(requests('input').map(body=>body?.transcript)).toEqual(['原问题', '新的问题'])
+  expect(requests('proposal')).toEqual([])
+  expect(f.onTurn).not.toHaveBeenCalled()
 })
 
-it('does not promote a retired reply into complete or unconfirmed delivery after connection replacement', async () => {
-  mock.register.mockResolvedValue({ lease_id: 'certainty-old-lease' })
-  const end = vi.fn(), started = vi.fn(), unconfirmed = vi.fn(), abandoned = vi.fn()
-  const onTurn = vi.fn().mockResolvedValue({ responseText: '原结果', onPlaybackStart: started,
-    onPlaybackEnd: end, onPlaybackUnconfirmed: unconfirmed, onPlaybackAbandoned: abandoned })
-  render(<QwenRealtimeVoiceInput active sessionId="trial" childId="synthetic" childName="测试"
-    initialConversationActive onTurn={onTurn} onStatus={vi.fn()} />)
-  await advance(1)
-  const reply = await mock.transports[0].callbacks.onToolCall!('原问题')
-  await act(async () => mock.transports[0].callbacks.onStatus(status('error')))
+it('does not promote a retired native reply into complete or unconfirmed delivery after replacement', async () => {
+  const f=await mountedNative()
+  await f.admit('原问题')
+  expect(f.ledger.bindResponse('response','input')).toBe(true)
+  expect(f.ledger.replaceDialogue('response','原结果')).toBe(true)
+  await act(async () => f.callbacks.onStatus(status('error')))
   await advance(1001)
-  reply.onPlaybackStart?.(); reply.onPlaybackUnconfirmed?.(); reply.onPlaybackEnd?.()
-  expect(started).not.toHaveBeenCalled(); expect(unconfirmed).not.toHaveBeenCalled(); expect(end).not.toHaveBeenCalled()
-  expect(abandoned).toHaveBeenCalledOnce()
+  expect(mock.transports).toHaveLength(2)
+  expect(f.ledger.ownsResponse('response')).toBe(false)
+  expect(await f.ledger.finishDialogue('response','failed')).toBe(false)
+  expect(await f.ledger.finishDialogue('response','completed')).toBe(false)
+  expect(requests('dialogue')).toEqual([])
+  expect(f.onTurn).not.toHaveBeenCalled()
 })
 
 it('uses the wake word for activation without deleting the child original ASR text', async () => {
-  mock.register.mockResolvedValue({ lease_id: 'wake-source-lease' })
-  const onTurn = vi.fn().mockResolvedValue({ responseText: 'local', speak: false })
-  render(<QwenRealtimeVoiceInput active sessionId="trial" childId="synthetic" childName="测试"
-    wakeWord="小知" onTurn={onTurn} onStatus={vi.fn()} />)
-  await advance(1)
-  const context = mock.transports[0].callbacks.captureInputContext!()
-  const capture = { ...context, localInputId: 'wake-input', capturedAt: Date.now(), source: 'accepted_onset' as const }
-  await act(async () => { await mock.transports[0].callbacks.onToolCall?.('小知，原题我选B。', capture) })
-  expect(onTurn).toHaveBeenCalledExactlyOnceWith('小知，原题我选B。', capture)
-  await act(async () => { await mock.transports[0].callbacks.onToolCall?.('为什么不是C？', { ...capture, localInputId: 'follow-up' }) })
-  expect(onTurn.mock.calls[1][0]).toBe('为什么不是C？')
+  const f=await mountedNative(true)
+  expect(f.activation.isActive()).toBe(false)
+  await standby('小知，原题我选B。')
+  expect(f.activation.isActive()).toBe(true)
+  await f.admit('小知，原题我选B。',f.capture('wake-input'))
+  expect(requests('input')).toEqual([expect.objectContaining({transcript:'小知，原题我选B。'})])
+  expect(f.onTurn).not.toHaveBeenCalled()
 })
 
-it('dispatches the original completed input directly without waiting for a supplier tool', async () => {
-  mock.register.mockResolvedValue({ lease_id: 'committed-source-lease' })
-  const onTurn = vi.fn().mockResolvedValue({ responseText: 'local', speak: false })
-  render(<QwenRealtimeVoiceInput active sessionId="trial" childId="synthetic" childName="测试"
-    wakeWord="小知" onTurn={onTurn} onStatus={vi.fn()} />)
-  await advance(1)
-  const callbacks = mock.transports[0].callbacks
-  const capture = { ...callbacks.captureInputContext!(), localInputId: 'committed-input',
-    capturedAt: Date.now(), source: 'accepted_onset' as const }
-  callbacks.onInputCompleted?.('小知，第一句还有第二句。', capture)
-  expect(callbacks.onCommittedTurn).toEqual(expect.any(Function))
-  await act(async () => { await callbacks.onCommittedTurn?.('小知，第一句还有第二句。', capture) })
-  expect(onTurn).toHaveBeenCalledExactlyOnceWith('小知，第一句还有第二句。', capture)
+it('admits the original before a supplier tool, without a second dispatch on duplicate completion', async () => {
+  const f=await mountedNative()
+  const original='小知，第一句还有第二句。'
+  expect(f.callbacks.onCommittedTurn).toBeUndefined()
+  await f.admit(original)
+  await f.ledger.completeInput('input',original)
+  expect(requests('input')).toEqual([expect.objectContaining({transcript:original})])
+  expect(requests('proposal')).toEqual([])
   expect(mock.transports[0].resumed).toEqual([])
+  expect(f.onTurn).not.toHaveBeenCalled()
 })
 
-it('direct dispatch ignores standby and wake-only inputs but accepts the next complete original', async () => {
-  mock.register.mockResolvedValue({ lease_id: 'wake-direct-lease' })
-  const onTurn = vi.fn().mockResolvedValue({ responseText: 'local', speak: false })
-  render(<QwenRealtimeVoiceInput active sessionId="trial" childId="synthetic" childName="测试"
-    wakeWord="小知" onTurn={onTurn} onStatus={vi.fn()} />)
-  await advance(1)
-  const callbacks = mock.transports[0].callbacks
-  const send = async (utterance: string, id: string) => {
-    const capture = { ...callbacks.captureInputContext!(), localInputId: id,
-      capturedAt: Date.now(), source: 'accepted_onset' as const }
-    callbacks.onInputCompleted?.(utterance, capture)
-    await act(async () => { await callbacks.onCommittedTurn?.(utterance, capture) })
-    return capture
-  }
-  await send('电视里正在说话', 'standby-direct')
-  await send('小知', 'wake-direct')
-  expect(onTurn).not.toHaveBeenCalled()
-  const capture = await send('第二句和第一句都保留。', 'conversation-direct')
-  expect(onTurn).toHaveBeenCalledExactlyOnceWith('第二句和第一句都保留。', capture)
+it('local standby ignores ambient input and a bare wake only activates the next request', async () => {
+  const f=await mountedNative(true)
+  await standby('电视里正在说话')
+  expect(f.activation.isActive()).toBe(false)
+  await standby('小知')
+  expect(f.activation.isActive()).toBe(true)
+  expect(mock.forward).not.toHaveBeenCalled()
+  await f.admit('第二句和第一句都保留。')
+  expect(requests('input')).toEqual([expect.objectContaining({transcript:'第二句和第一句都保留。'})])
+  expect(f.onTurn).not.toHaveBeenCalled()
 })
 
-it('an old direct-dispatch callback cannot run after its connection is replaced', async () => {
-  mock.register.mockResolvedValue({ lease_id: 'direct-owner-lease' })
-  const onTurn = vi.fn().mockResolvedValue({ responseText: 'local', speak: false })
-  render(<QwenRealtimeVoiceInput active sessionId="trial" childId="synthetic" childName="测试"
-    initialConversationActive onTurn={onTurn} onStatus={vi.fn()} />)
-  await advance(1)
-  const old = mock.transports[0].callbacks
-  await act(async () => old.onStatus(status('error')))
+it('a retired connection cannot activate or admit an input after replacement', async () => {
+  const f=await mountedNative(true)
+  await act(async () => f.callbacks.onStatus(status('error')))
   await advance(1001)
   expect(mock.transports).toHaveLength(2)
-  await act(async () => { await old.onCommittedTurn?.('旧连接迟到原话') })
-  expect(onTurn).not.toHaveBeenCalled()
-  await act(async () => { await mock.transports[1].callbacks.onCommittedTurn?.('新连接原话') })
-  expect(onTurn).toHaveBeenCalledExactlyOnceWith('新连接原话')
+  const active=conversation(1)
+  f.activation.onWake()
+  f.activation.onExplicit?.()
+  expect(active.activation.isActive()).toBe(false)
+  expect(await f.admit('旧连接迟到原话')).toBe(false)
+  active.activation.onWake()
+  expect(await active.admit('新连接原话')).toBe(true)
+  expect(requests('input')).toEqual([expect.objectContaining({transcript:'新连接原话'})])
+  expect(f.onTurn).not.toHaveBeenCalled()
 })
 
-it('saves final conversation ASR before tool selection but never promotes a wake-only or standby input', async () => {
-  mock.register.mockResolvedValue({ lease_id: 'completed-source-lease' })
-  const onTurn = vi.fn().mockResolvedValue({ responseText: 'local', speak: false }), onInputCompleted = vi.fn(), onWake = vi.fn()
-  render(<QwenRealtimeVoiceInput active sessionId="trial" childId="synthetic" childName="测试"
-    wakeWord="小知" onTurn={onTurn} onInputCompleted={onInputCompleted} onWake={onWake} onStatus={vi.fn()} />)
-  await advance(1)
-  const callbacks = mock.transports[0].callbacks
-  const capture = { ...callbacks.captureInputContext!(), localInputId: 'idle-input', capturedAt: Date.now(), source: 'accepted_onset' as const }
-  await act(async () => { callbacks.onInputCompleted?.('这是待机闲话', capture) })
-  expect(onInputCompleted).not.toHaveBeenCalled()
-  const wake = { ...capture, localInputId: 'wake-only-input' }
-  await act(async () => { callbacks.onInputCompleted?.('小知', wake) })
-  expect(onInputCompleted).not.toHaveBeenCalled(); expect(onWake).toHaveBeenCalledTimes(1)
-  const next = { ...capture, localInputId: 'next-input' }
-  await act(async () => { callbacks.onInputCompleted?.('原题我选B。', next) })
-  expect(onInputCompleted).toHaveBeenCalledExactlyOnceWith('原题我选B。', next)
-  expect(onTurn).not.toHaveBeenCalled()
-  await act(async () => {
-    await callbacks.onToolCall?.('这是待机闲话', capture)
-    await callbacks.onToolCall?.('小知', wake)
-    await callbacks.onToolCall?.('原题我选B。', next)
-  })
-  expect(onTurn).toHaveBeenCalledExactlyOnceWith('原题我选B。', next)
-  expect(onWake).toHaveBeenCalledTimes(1)
+it('saves final native ASR once before tool selection, never promoting standby or wake-only input', async () => {
+  const f=await mountedNative(true)
+  await standby('这是待机闲话')
+  await standby('小知')
+  expect(mock.forward).not.toHaveBeenCalled()
+  expect(f.onWake).toHaveBeenCalledOnce()
+  const input=f.capture('next-input')
+  await f.admit('原题我选B。',input)
+  expect(requests('input')).toEqual([expect.objectContaining({transcript:'原题我选B。',capture_reference:input.reference})])
+  expect(requests('proposal')).toEqual([])
+  expect(f.onInputCompleted).not.toHaveBeenCalled()
+  expect(f.onTurn).not.toHaveBeenCalled()
+  expect(f.onWake).toHaveBeenCalledOnce()
 })
 
 it.each(['late_success', 'late_failure'])('preserves the new connection after old microphone registration %s', async mode => {
@@ -405,6 +423,19 @@ it('ignores a rejected renewal from the released connection instead of retrying 
   expect(mock.renew).toHaveBeenCalledWith('new-lease')
 })
 
+it('returns waiting input to its owner before closing a failed reconnect', async () => {
+  mock.register.mockResolvedValue({ lease_id: 'reconnect-failure' })
+  render(<QwenRealtimeVoiceInput active sessionId="trial" childId="synthetic" childName="测试"
+    initialConversationActive onTurn={vi.fn()} onStatus={vi.fn()} />)
+  await advance(1)
+  mock.transports[0].pending.push('没处理的第二句话')
+  mock.connect.mockRejectedValueOnce(new Error('transport failed before accepting input'))
+  await act(async () => mock.transports[0].callbacks.onStatus(status('error')))
+  await advance(4_001)
+  expect(mock.transports[1].close).toHaveBeenCalledWith('connect_failed')
+  expect(mock.transports[2].resumed).toEqual([['没处理的第二句话']])
+})
+
 it('retains complete waiting input through two failures without replaying an already-dispatched turn', async () => {
   mock.register.mockResolvedValue({ lease_id: 'current-lease' })
   const onTurn = vi.fn().mockResolvedValue({ responseText: '', speak: false }), onStatus = vi.fn()
@@ -420,8 +451,9 @@ it('retains complete waiting input through two failures without replaying an alr
   await advance(3001)
   expect(mock.transports[2].resumed).toEqual([['第二句', '第三句']])
   const restored = mock.transports[2].pending.shift()!
-  await act(async () => mock.transports[2].callbacks.onUntooledTurn?.(restored, 'reconnect'))
-  expect(onTurn).toHaveBeenCalledExactlyOnceWith('第二句')
+  expect(await conversation(2).admit(restored)).toBe(true)
+  expect(requests('input')).toEqual([expect.objectContaining({transcript:'第二句'})])
+  expect(onTurn).not.toHaveBeenCalled()
   await act(async () => mock.transports[2].callbacks.onStatus(status('error')))
   await advance(8001)
   expect(mock.transports[3].resumed).toEqual([['第三句']])

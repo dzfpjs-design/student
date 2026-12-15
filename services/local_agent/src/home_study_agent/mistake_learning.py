@@ -1573,6 +1573,11 @@ class MistakeLearningService:
                     metadata['science_handoff_review'] = 'grounded_probe'
                 if share_note and 'variant' in parsed and share_note['topic'] == variant_context['coach_focus']:
                     metadata['teaching_note_practice_matches_source'] = True
+                if share_note and (coach_graph_sha or not tracked_coach):
+                    # A graph refresh can invalidate the coaching history, but
+                    # a source-only observation still has its own turn evidence.
+                    metadata['teaching_turns_proof'] = _coach_origin_proof(
+                        c, child_id, mid, source_revision, session_id, client_action_id)
                 if share_note or metadata.get('teaching_note_practice_target'):
                     metadata['teaching_note_source'] = 'selected_original_v1'
                 if operation == 'analyze':

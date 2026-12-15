@@ -417,6 +417,22 @@ describe('continuous document monitor device lifecycle', () => {
       expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
     })
 
+    it.each(['adjusted', 'hung'])('never freezes the pre-adjustment fourth frame on a dim readable page (%s)', async mode => {
+      const camera = exposureCamera()
+      if (mode === 'hung') camera.video.applyConstraints.mockReturnValue(new Promise(() => {}))
+      features = { ...features, brightness: 98, paperMeter: { paperLuma: 126, clipping: 0, sharpness: .8 } }
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active />) })
+      await advance(2150)
+      expect(camera.video.applyConstraints).toHaveBeenCalledOnce()
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      if (mode === 'adjusted') {
+        features = { ...features, brightness: 144, paperMeter: { paperLuma: 178, clipping: 0, sharpness: .8 } }
+      }
+      await advance(2200)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+    })
+
     it('waits for fresh pixels after automatic exposure and resumes formal OCR only on a stable clear sheet', async () => {
       const camera = exposureCamera()
       const bright = features
@@ -3204,12 +3220,26 @@ describe('continuous document monitor device lifecycle', () => {
       }))
     })
 
+    it.each([['page_direction', '让题目和上下几行同时入镜'], ['line_isolation', '看不清完整的题目行'],
+      ['line_readback', '请把题目移到亮处']])('explains the actual failed local region check %s', async (stage, message) => {
+      vi.mocked(localApi.runDocumentMonitorOcr).mockResolvedValue({
+        ...artifact, details: { lines: [], engine: 'local', cloud_vision_fallback: {
+          status: 'blocked', error_code: 'DOCUMENT_VISION_REGIONS_UNPROVEN', region_stage: stage,
+        } },
+      } as typeof artifact)
+      const view = await mount()
+      await advance(2_000)
+      expect(view.getByText(new RegExp(message))).toHaveTextContent('这次未发送图片')
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+    })
+
     it.each([
       ['DOCUMENT_VISION_NOT_CONFIGURED', '尚未配置云端页面解析'],
       ['DOCUMENT_VISION_BUDGET_EXCEEDED', '预算不足'],
       ['DOCUMENT_VISION_FACE_DETECTED', '画面包含人脸'],
       ['DOCUMENT_VISION_PII_DETECTED', '页面可能含个人信息'],
       ['DOCUMENT_VISION_PAGE_BOUNDARY_UNPROVEN', '无法确认安全的页面边界'],
+      ['DOCUMENT_VISION_REGIONS_UNPROVEN', '还看不清完整的题目行'],
       ['DOCUMENT_VISION_PRIVACY_CHECK_UNAVAILABLE', '本地安全检查暂不可用'],
       ['DOCUMENT_VISION_CLOUD_NOT_ALLOWED', '未获授权'],
       ['DOCUMENT_VISION_RATE_LIMITED', '正在限流'],

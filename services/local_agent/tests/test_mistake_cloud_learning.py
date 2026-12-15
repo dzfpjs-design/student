@@ -142,6 +142,17 @@ def test_circle_calculation_resume_adapts_to_new_reply_across_lessons(world):
         recovered = teaching_notes.relevant_notes(c, child_id=CHILD, session_id=next_session,
             subject='数学', question='继续学圆综合题求半径')
         assert teaching_notes.cloud_notes(recovered) == [{**new_note, 'observed': next_reply}]
+        for action in ('circle-calculation-open', 'circle-calculation-resumed'):
+            c.execute('SAVEPOINT revise_source')
+            edited = c.execute("""UPDATE mistake_learning_turn SET text='我刚才念错题了。'
+                WHERE client_action_id=? AND role='user' AND child_id=?""", (action, CHILD))
+            assert edited.rowcount == 1
+            assert not teaching_notes.relevant_notes(c, child_id=CHILD, session_id=next_session,
+                subject='数学', question='继续学圆综合题求半径')
+            assert not teaching_notes.assert_current(c, child_id=CHILD, session_id=next_session, notes=recovered)
+            c.execute('ROLLBACK TO revise_source')
+            c.execute('RELEASE revise_source')
+        assert teaching_notes.assert_current(c, child_id=CHILD, session_id=next_session, notes=recovered)
         c.execute('UPDATE mistake_case SET prompt_summary=? WHERE mistake_id=?', ('更正后的另一道圆综合题。', mid))
         c.commit()
         assert not teaching_notes.relevant_notes(c, child_id=CHILD, session_id=next_session,
@@ -1639,6 +1650,7 @@ def test_revoked_label_right_blocks_old_graph_practice_from_cloud_and_native(wor
 
 
 def test_revoked_label_right_does_not_resend_prior_graph_coaching_history(world):
+    from home_study_agent.teaching_notes import source_current
     db,service,_,_,_,calls,controls,_=world
     class Matcher:
         allowed=True
@@ -1655,8 +1667,15 @@ def test_revoked_label_right_does_not_resend_prior_graph_coaching_history(world)
         'teaching_note': {key:'撤销讲解标签哨兵' for key in ('topic','observed','uncertainty','move','next_check')}}
     assert post(world,'coach','rights-history-first',original_review=True,utterance='请讲解。').json()['action_status']=='completed'
     with db.connect() as c:
-        saved = c.execute('SELECT content_json FROM lesson_teaching_note WHERE source_id=?', ('rights-history-first',)).fetchone()
+        saved = c.execute('SELECT content_json,note_id FROM lesson_teaching_note WHERE source_id=?', ('rights-history-first',)).fetchone()
         assert saved and '撤销讲解标签哨兵' not in json.dumps(json.loads(saved[0]), ensure_ascii=False)
+        c.execute('SAVEPOINT refresh_labels')
+        c.execute('UPDATE mistake_learning_state SET graph_json=NULL WHERE child_id=?', (CHILD,))
+        assert source_current(c, child_id=CHILD, note_id=saved[1])
+        c.execute("DELETE FROM mistake_learning_turn WHERE role='assistant' AND client_action_id='rights-history-first'")
+        assert not source_current(c, child_id=CHILD, note_id=saved[1])
+        c.execute('ROLLBACK TO refresh_labels')
+        c.execute('RELEASE refresh_labels')
     matcher.allowed=False
     controls['coach_response']={'phase':'question','text':'你准备先看哪一步？'}
     before=len(calls)

@@ -130,6 +130,12 @@ class DocumentVisionError(RuntimeError):
         self.transmission_attempted = False
         self.provider_response_received = False
 
+    def local_region_details(self):
+        if (self.code == 'DOCUMENT_VISION_REGIONS_UNPROVEN' and not self.transmission_attempted
+                and self.diagnostic_stage in ('page_direction', 'line_isolation', 'line_readback')):
+            return {'region_stage': self.diagnostic_stage}
+        return {}
+
     @property
     def uploaded_derivative(self):
         if not self.provider_response_received:

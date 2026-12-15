@@ -86,10 +86,18 @@ export class DocumentCameraExposure {
   private expired = false
   private disabled = false
   private blockedDirection = 0
+  private adjustmentStarted = -Infinity
 
   constructor(private readonly track: MediaStreamTrack,
     private readonly report: (event: ExposureEvent, details: Details) => void,
     private readonly onReading?: (value?: PaperReading) => void) {}
+
+  /** The fourth steady sample can also be the one that changes the sensor.
+   * Never submit those old pixels. A stuck camera control cannot hold OCR. */
+  settling(now: number): boolean {
+    const elapsed = now - this.adjustmentStarted
+    return elapsed >= 0 && elapsed < (this.pending ? 1500 : 650)
+  }
 
   observe(frame: DocumentFrameFeatures, motion: number, now: number): void {
     if (this.closed || this.restoring || this.track.readyState !== 'live' || now < this.nextAt) return
@@ -156,7 +164,12 @@ export class DocumentCameraExposure {
     this.nextAt = now + 3500
     this.attempts++
     this.baseline = current
-    this.pending = this.adjust(direction).finally(() => { this.pending = undefined })
+    this.pending = this.adjust(direction).finally(() => {
+      this.pending = undefined
+      // A driver can change the sensor and still reject applyConstraints.
+      // Reconcile that write now, even if the stream stays open all evening.
+      if (this.disabled && !this.expired && this.setting?.requested !== undefined) void this.startRestore()
+    })
   }
 
   private read(axis: Axis): number {
@@ -198,6 +211,7 @@ export class DocumentCameraExposure {
       }
       this.setting = setting
       setting.requested = requested
+      this.adjustmentStarted = this.lastFrame
       await this.apply(setting, requested)
       if (this.expired) return
       const actual = this.read(setting.axis)
@@ -217,6 +231,7 @@ export class DocumentCameraExposure {
   }
 
   suspend(): Promise<void> | undefined {
+    this.adjustmentStarted = -Infinity
     this.nextAt = 0
     this.blockedDirection = 0
     this.lastFrame = -Infinity
@@ -242,14 +257,35 @@ export class DocumentCameraExposure {
       if (this.pending) await this.pending
       const setting = this.setting
       if (!setting || this.expired) return
-      const current = this.read(setting.axis)
-      if ((this.track.getSettings() as Record<string, unknown>).exposureMode === 'manual' ||
-          ![setting.current, setting.original, setting.requested].some(v => v !== undefined && this.same(current, v))) {
-        this.manual()
-        return
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (this.expired || this.track.readyState !== 'live') return
+        stage = 'readback'
+        const current = this.read(setting.axis)
+        if ((this.track.getSettings() as Record<string, unknown>).exposureMode === 'manual' ||
+            ![setting.current, setting.original, setting.requested].some(v => v !== undefined && this.same(current, v))) {
+          this.manual()
+          return
+        }
+        if (this.same(current, setting.original)) {
+          if (attempt === 0 && setting.requested !== undefined && setting.current === setting.original) {
+            // The first adjustment was rejected without changing the sensor.
+            // Leave the original constraints alone on this driver.
+            this.setting = undefined
+            return
+          }
+          break
+        }
+        stage = 'apply'
+        try {
+          await this.apply(setting, setting.original)
+          break
+        } catch (error) {
+          if (attempt || this.expired) throw error
+          // Re-check ownership on the next turn before trying again. A
+          // rejected command may already have changed the physical value.
+          await new Promise<void>(resolve => window.setTimeout(resolve, 60))
+        }
       }
-      stage = 'apply'
-      if (!this.same(current, setting.original)) await this.apply(setting, setting.original)
       if (this.expired) return
       // Clearing an ImageCapture constraint can itself reset the camera.
       // Some drivers refuse to clear it. Verify the physical value either way.
@@ -257,6 +293,10 @@ export class DocumentCameraExposure {
       if (this.expired) return
       stage = 'readback'
       if (!this.same(this.read(setting.axis), setting.original)) {
+        if ((this.track.getSettings() as Record<string, unknown>).exposureMode === 'manual') {
+          this.manual()
+          return
+        }
         stage = 'apply'
         await this.apply(setting, setting.original)
         stage = 'readback'

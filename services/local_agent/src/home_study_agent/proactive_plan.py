@@ -327,23 +327,63 @@ def _recorded_results(day):
     return results
 
 
+def _ongoing_practice(c, plan):
+    """Read the issued sheet only. Do not advance or rewrite a partially graded day."""
+    if not _table(c, 'proactive_practice_item'):
+        return [], None
+    from .proactive_practice import answer_independence, saved_answer_hash
+    rows = c.execute("""SELECT i.*, pending.status AS pending_status
+        FROM proactive_practice_item i JOIN proactive_practice_batch b
+        USING (plan_id,day_number,child_id)
+        LEFT JOIN daily_session pending ON pending.session_id=i.pending_session AND pending.child_id=i.child_id
+        WHERE i.plan_id=? AND i.day_number=? AND i.child_id=? AND b.state='ready'""",
+        (plan['plan_id'],plan['current_day'],plan['child_id'])).fetchall()
+    if not rows:
+        return [], None
+    checked, pending = [], 0
+    for item in rows:
+        if not item['judgement']:
+            if item['pending_answer'] and item['pending_status'] == 'active':
+                pending += 1
+            continue
+        validation = json.loads(item['validation_json']).get('answer_check', {})
+        if (item['judgement'] not in ('correct','incorrect','partial') or not item['submit_key']
+                or saved_answer_hash(item, validation) != item['submit_hash']):
+            pending += 1
+            continue
+        checked.append(dict(judgement=item['judgement'], independent=answer_independence(item), level=item['level']))
+    return checked, dict(total=len(rows), checked=len(checked), awaiting_review=pending)
+
+
 def _view(c,row):
     from .course_learning_state import choices, family_view
+    from .course_workload import LEVELS
     plan={key:row[key] for key in ('plan_id','child_id','title','grade','subject','semester','edition','start_date',
                             'end_date','minutes_per_lesson','total_days','current_day','status','version')}
     current_minutes = _current_lesson_minutes(c, row)
     days=[]
     for day in c.execute('SELECT * FROM proactive_plan_day WHERE plan_id=? ORDER BY day_number',(row['plan_id'],)).fetchall():
         state='completed' if day['completed_at'] else ('current' if day['day_number']==row['current_day'] else 'upcoming')
-        results=_recorded_results(day)
+        progress = None
+        if state == 'current':
+            results, progress = _ongoing_practice(c, row)
+        else:
+            results = _recorded_results(day)
         outcomes={'correct_independent':0,'correct_assisted':0,'correct_unconfirmed':0,'incorrect':0,'partial':0}
+        assisted = {}
         for answer in results:
             label=answer['judgement']
             if label=='correct':
                 label={True:'correct_independent', False:'correct_assisted', None:'correct_unconfirmed'}[answer['independent']]
+            elif label in ('incorrect', 'partial') and answer['independent'] is False:
+                # This breakdown is a subset of the need-for-review count.
+                level = answer.get('level') if answer.get('level') in LEVELS else '未分层练习'
+                assisted.setdefault(level, dict(level=level, incorrect=0, partial=0))[label] += 1
             outcomes[label]+=1
         minutes = day['completed_minutes_planned'] or (current_minutes if state=='current' else row['minutes_per_lesson'])
         days.append({'lesson_minutes': minutes, 'completed_minutes_planned':day['completed_minutes_planned'],'outcome_counts':outcomes,
+                     **({'practice_progress':progress} if progress else {}),
+                     **({'assisted_review':[assisted[k] for k in (*LEVELS, '未分层练习') if k in assisted]} if assisted else {}),
                      'day_number':day['day_number'],'status':state,'original_date':day['original_date'],
                     'scheduled_date':day['scheduled_date'],'completed_at':day['completed_at'],'goals':json.loads(day['goals_json']),
                     'review_goals':json.loads(day['review_json'])})
@@ -429,10 +469,12 @@ class ProactivePlan:
 
     def get(self,*,child_id,plan_id):
         with self.database.connect() as c:
+            c.execute('BEGIN')
             return _view(c,_owned(c,child_id,plan_id))
 
     def list(self,*,child_id):
         with self.database.connect() as c:
+            c.execute('BEGIN')
             _profile(c,child_id)
             rows = c.execute('SELECT * FROM proactive_plan WHERE child_id=? ORDER BY rowid DESC',(child_id,)).fetchall()
             return [_view(c,row) for row in rows]

@@ -147,14 +147,32 @@ it.each([null,false] as const)('submits the selected independence status %s and 
   await waitFor(()=>expect(answer).toHaveBeenCalledWith('s1','math-plan',1,'x1','10',undefined,assisted,expect.any(String),expect.any(AbortSignal)))
   expect(await screen.findByText(independent?/独立答对/:/答对了，待独立复测/)).toBeVisible()
 })
+it('shows partial practice on the active course and keeps unfinished work out of completed history',async()=>{
+  const plan=course('partial','数学')
+  plan.days[0].practice_progress={checked:2,total:4,awaiting_review:1}
+  plan.days[0].outcome_counts={correct_independent:0,correct_assisted:1,correct_unconfirmed:1,incorrect:0}
+  vi.mocked(api.parent).mockResolvedValue(list([plan]))
+  render(<ParentReviewCourse childId="c1"/>)
+  expect(await screen.findByText(/本课练习已判 2 \/ 4 题/)).toHaveTextContent('待核对 1 题')
+  expect(screen.getByText(/已完成 0 \/ 1 课/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'管理课程'}))
+  expect(screen.getByText(/独立答对 0 题 · 提示后答对 1 题 · 答对但独立性待核对 1 题/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'返回我的课程'}))
+  fireEvent.click(screen.getByRole('button',{name:'完成记录'}))
+  expect(screen.queryByText(/独立答对/)).toBeNull()
+})
 it('separates correct work awaiting independent confirmation in the parent history',async()=>{
   const plan=course('history','数学')
   plan.days[0].completed_at='2026-11-29T08:00:00Z'
-  plan.days[0].outcome_counts={correct_independent:0,correct_assisted:1,correct_unconfirmed:2,incorrect:0}
+  plan.days[0].outcome_counts={correct_independent:0,correct_assisted:1,correct_unconfirmed:2,incorrect:2,partial:1}
+  plan.days[0].assisted_review=[{level:'变式题',incorrect:0,partial:1},{level:'提高题',incorrect:1,partial:0}]
   vi.mocked(api.parent).mockResolvedValue(list([plan]))
   render(<ParentReviewCourse childId="c1"/>)
   fireEvent.click(await screen.findByRole('button',{name:'管理课程'}))
   expect(await screen.findByText(/独立答对 0 题 · 提示后答对 1 题 · 答对但独立性待核对 2 题/)).toBeVisible()
+  expect(screen.getByText(/需巩固 3 题/)).toBeVisible()
+  expect(screen.getByText(/变式题提示后部分答对 1 题/)).toBeVisible()
+  expect(screen.getByText(/提高题提示后仍有误 1 题/)).toBeVisible()
 })
 it('requires the parent to choose an unbound installed edition and submits the confirmed calendar',async()=>{
   vi.spyOn(api,'textbooks').mockResolvedValue({textbooks:[{edition:'苏教版',semester:'上册',topic_count:50,selected:false}]})

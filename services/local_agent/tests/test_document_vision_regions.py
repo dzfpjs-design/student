@@ -404,6 +404,39 @@ def source_with_label(*others):
     return raw,result
 
 
+def test_unreadable_first_targets_do_not_hide_later_verified_ink():
+    # The saved transcript reports four disputed rows. Their actual boxes are
+    # blank or clipped. Only the fifth row can pass both local ink checks.
+    raw, result = source_with_label(('School: Example',30,20,190,20))
+    original, label = result['lines']
+    result['lines'] = [dict(original, text=f'{n}+1=8',
+                           box=[[250, 48+n*16],[310,48+n*16],[310,61+n*16],[250,61+n*16]])
+                       for n in range(4)] + [original, label]
+    result['text_geometry'] = build(result['lines'], frame_sha256=sha256(raw).hexdigest(),
+        frame_size=[780,380],prepared_size=[780,380],frame_to_prepared=np.eye(3).tolist(),degrees=0)
+    assert [r[0] for r in regions.select_rows(result)] == [0,1,2,3]
+    sheet = regions.prepare(raw,result,(),StripOcr())
+    assert [(r['line_index'], r['role']) for r in sheet.rows] == [(4,'work')]
+    assert sheet.skipped_regions == 4
+    assert regions.prepare(raw,result,(),StripOcr()).png == sheet.png
+    with pytest.raises(DocumentVisionError, match='PII_DETECTED'):
+        regions.prepare(raw,result,(),RegionEngine('School: Example'))
+
+
+def test_orientation_failure_has_an_actionable_local_reason_before_screening():
+    raw, result = synthetic_source()
+    result['quality']['orientation_evidence']['ambiguous'] = True
+    with pytest.raises(DocumentVisionError, match='REGIONS_UNPROVEN') as error:
+        regions.prepare(raw,result,(),StripOcr())
+    assert error.value.diagnostic_stage == 'page_direction'
+    assert not error.value.transmission_attempted
+    assert error.value.local_region_details() == {'region_stage': 'page_direction'}
+    error.value.transmission_attempted = True
+    assert error.value.local_region_details() == {}
+    assert DocumentVisionError('DOCUMENT_VISION_REGIONS_UNPROVEN',
+                               diagnostic_stage='untrusted').local_region_details() == {}
+
+
 def test_private_label_elsewhere_releases_only_isolated_arithmetic():
     raw,result=source_with_label(('School: Example',30,20,190,20),('数学练习',310,30,80,20))
     sheet=regions.prepare(raw,result,(),StripOcr())

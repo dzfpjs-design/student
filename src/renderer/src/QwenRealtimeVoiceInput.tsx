@@ -111,7 +111,8 @@ const permanentProviderGuidance: Readonly<Record<string, string>> = Object.freez
   QWEN_NATIVE_ACCOUNT_BALANCE: '云语音账户余额不足，请家长检查百炼账户，检查后点重试云语音。',
 })
 export const PLAYBACK_TAIL_RECOVERY_GUIDANCE = '麦克风已暂停，因为还未确认上一段声音结束。请等声音停止后，点“重试麦克风”。'
-type ManualRecovery = { kind: 'provider' | 'playback_tail'; guidance: string }
+type ManualRecovery = { kind: 'provider' | 'playback_tail' | 'pending_input'; guidance: string }
+const pendingInputGuidance = '上次说的话还没确认保存。请核对原话后重连，不会重复执行。'
 type ExplicitCaptureState = 'idle' | 'waiting' | 'ready'
 type ExplicitControlSource = 'keyboard' | 'screen'
 
@@ -119,6 +120,12 @@ type ExplicitControlSource = 'keyboard' | 'screen'
 // discard originals awaiting confirmation. This is process memory, not durable
 // storage: restart recovery still depends on the local admission journal.
 const permanentRecovery = new Map<string, ManualRecovery & { pending: QwenRealtimeQueuedInput[] }>()
+function discardPendingInputs(key: string): void {
+  const retained = permanentRecovery.get(key)
+  if (!retained) return
+  retained.pending.length = 0
+  if (retained.kind === 'pending_input') permanentRecovery.delete(key)
+}
 export function resetPermanentQwenRecoveryForTests(): void { permanentRecovery.clear() }
 
 export function routeQwenRealtimeUtterance(utterance: string, wakeWord: string | undefined,
@@ -201,7 +208,7 @@ export function QwenRealtimeVoiceInput({
   explicitReplyBusy?: () => boolean
   explicitControlsVisible?: boolean
   onKeyboardCaptureStart?: () => void
-  onPermanentFailure?: (message: string) => void
+  onPermanentFailure?: (message: string, outcome?: 'input_saved') => void
   /** Only true confirms durable ownership of every original; never authorizes execution. */
   onPendingInputHandoff?: (inputs: QwenRealtimeQueuedInput[], signal: AbortSignal, retry?: boolean) => Promise<boolean>
   /** Fixed local guidance for an unrecognized segment; never an input/replay. */
@@ -259,14 +266,12 @@ export function QwenRealtimeVoiceInput({
 
   useEffect(() => {
     if (privacyStopPending(sessionId)) {
-      const retained = permanentRecovery.get(JSON.stringify([sessionId, childId]))
-      if (retained) retained.pending.length = 0
+      discardPendingInputs(JSON.stringify([sessionId, childId]))
       setManualRecoveryKind(null)
       return
     }
     if(!handlers.current.audioAllowed){
-      const retained = permanentRecovery.get(JSON.stringify([sessionId, childId]))
-      if (retained) retained.pending.length = 0
+      discardPendingInputs(JSON.stringify([sessionId, childId]))
       setManualRecoveryKind(null)
       if (active) handlers.current.onStatus({runtime:'qwen_omni_realtime',phase:'idle',speechActive:false,pendingUtterances:0,recoverable:true,
         detail:'云音频许可尚未开放，自然语音已暂停。'})
@@ -492,10 +497,10 @@ export function QwenRealtimeVoiceInput({
         if (!scopeCurrent() || !retryExhausted || controller.signal.aborted || stored !== true || pendingHandoffController !== controller) return false
         pendingReconnectInputs.length = 0
         const saved = '待处理原话已保存，未自动重复执行。'
-        const detail = terminalGuidance ? `${terminalGuidance} ${saved}` : saved
+        const detail = terminalGuidance && manualRecovery !== 'pending_input' ? `${terminalGuidance} ${saved}` : saved
         publish({ runtime: 'qwen_omni_realtime', phase: 'error', speechActive: false,
           pendingUtterances: 0, recoverable: false, detail })
-        handlers.current.onPermanentFailure?.(detail)
+        handlers.current.onPermanentFailure?.(detail, 'input_saved')
         return true
       } catch { return false }
       finally {
@@ -536,14 +541,27 @@ export function QwenRealtimeVoiceInput({
         const failure = pendingReconnectInputs.length
           ? `${displayMessage} 还有${pendingReconnectInputs.length}句已识别的话尚未交给运行时，不能当作已处理。点击重试会核对并保存原话。` : displayMessage
         if (recovery) setManualRecoveryKind(recovery.kind)
-        if (!recovery) scheduleSlowRecovery()
+        else if (pendingReconnectInputs.length && handlers.current.onPendingInputHandoff) {
+          // A background reconnect cannot consume unconfirmed speech. Keep
+          // the in-flight owner through a remount until its receipt is known.
+          permanentRecovery.set(recoveryKey, {kind: 'pending_input', guidance: pendingInputGuidance, pending: pendingReconnectInputs})
+        } else scheduleSlowRecovery()
         try {
           publish({ runtime: 'qwen_omni_realtime', phase: 'error', speechActive: false,
             pendingUtterances: 0, recoverable: false, detail: failure })
         } finally {
           try { handlers.current.onPermanentFailure?.(failure) }
           finally {
-            if (pendingReconnectInputs.length) void savePendingHandoff(false)
+            if (pendingReconnectInputs.length && handlers.current.onPendingInputHandoff) void savePendingHandoff(false).then(stored => {
+              if (stopped || recovery || !retryExhausted || privacyStopPending(sessionId)) return
+              if (stored) {
+                permanentRecovery.delete(recoveryKey)
+                scheduleSlowRecovery()
+              } else {
+                manualRecovery = 'pending_input'
+                setManualRecoveryKind(manualRecovery)
+              }
+            })
           }
         }
         return
@@ -809,8 +827,9 @@ export function QwenRealtimeVoiceInput({
         },
         nativeAudioAllowed:nativeRuntimeCurrent,
         nativeActivation:handlers.current.nativeRuntime?{canRecoverPersisted:()=>!backgroundRecoveryNoReplay&&nativeRecoveryWitness,isActive:()=>conversationState.active,word:()=>wakeWord,
-          onExplicit:()=>activateConversation(false),
-          onWake:(announce=true)=>activateConversation(announce,true),onPrivacyStop:()=>{privacyPause();handlers.current.onPrivacyStop?.()},onRecoveryWake:()=>{
+          onExplicit:()=>{ if (nativeRuntimeCurrent()) activateConversation(false) },
+          onWake:(announce=true)=>{ if (nativeRuntimeCurrent()) activateConversation(announce,true) },
+          onPrivacyStop:()=>{privacyPause();handlers.current.onPrivacyStop?.()},onRecoveryWake:()=>{
             if(!ownsConnection()||!retryExhausted||handlers.current.audioAllowed!==true)return
             if(pendingReconnectInputs.length || pendingHandoffController || (householdEntryRef.current && !householdConsumed.current)) {
               publish({...lastStatus,phase:'error',speechActive:false,recoverable:false,
@@ -960,12 +979,22 @@ export function QwenRealtimeVoiceInput({
         },
       })
       session = nextSession
-      if (pendingReconnectInputs.length) nextSession.resumePendingInputs(pendingReconnectInputs.splice(0))
-      applyPlaybackGate(nextSession)
       try {
+        if (pendingReconnectInputs.length) {
+          // Native transport may not support the old queue callback. Transfer
+          // ownership only after acceptance. On refusal, save the originals
+          // with their original input IDs instead of trying to dispatch them.
+          nextSession.resumePendingInputs(structuredClone(pendingReconnectInputs))
+          pendingReconnectInputs.length = 0
+        }
+        applyPlaybackGate(nextSession)
         await nextSession.connect()
         if (ownsConnection()) scheduleRefresh()
       } catch (error) {
+        if (ownsConnection()) {
+          if (pendingReconnectInputs.length) attempt = retryDelays.length
+          else retainWaitingInput() // close() clears the transport's waiting queues.
+        }
         nextSession.close('connect_failed')
         if (!ownsConnection()) return
         releaseLease('qwen_realtime_connect_failed')
@@ -1005,8 +1034,9 @@ export function QwenRealtimeVoiceInput({
       // Explicit privacy stop cancels the unsaved local speech as well as any
       // in-flight handoff. Keep only the non-sensitive rejection guidance.
       pendingReconnectInputs.length = 0
+      discardPendingInputs(recoveryKey)
       if (explicitSource) updateExplicitCapture('idle')
-      if (manualRecovery === 'playback_tail') setManualRecoveryKind(null)
+      if (manualRecovery !== 'provider') setManualRecoveryKind(null)
       releaseLease('qwen_realtime_privacy_pause')
       session?.close('privacy_pause')
       releaseVoiceCapture(owner.current)
@@ -1137,7 +1167,10 @@ export function QwenRealtimeVoiceInput({
       clearRefresh()
       pendingHandoffController?.abort()
       if (pendingHandoffTimer !== null) window.clearTimeout(pendingHandoffTimer)
-      if (!handlers.current.audioAllowed) pendingReconnectInputs.length = 0
+      if (!handlers.current.audioAllowed) {
+        pendingReconnectInputs.length = 0
+        discardPendingInputs(recoveryKey)
+      }
       if (inactivityTimer !== null) window.clearInterval(inactivityTimer)
       releaseLease('qwen_realtime_unmounted')
       session?.close('component_unmounted')
@@ -1151,7 +1184,8 @@ export function QwenRealtimeVoiceInput({
   const manualRecording = capture.state !== 'idle'
   const modeHint = inputMode === 'hands-free' && controlPhase === 'wake_standby' && wakeWord
     ? `说“${wakeWord}”唤醒，也可以按住空格说话` : inputMode === 'hands-free' ? '免按监听中，也可以按住空格说话' : '按住空格说话，松开发送'
-  const hint = capture.state === 'waiting' ? '正在准备麦克风，等提示后再说'
+  const hint = manualRecoveryKind === 'pending_input' ? pendingInputGuidance
+    : capture.state === 'waiting' ? '正在准备麦克风，等提示后再说'
     : capture.state === 'ready' ? capture.source === 'keyboard' ? '正在听，松开空格发送' : '正在听，说完点“结束并发送”'
     : capture.detail ?? (controlPhase === 'connecting' || controlPhase === 'recovering' ? '语音正在连接'
       : controlPhase === 'error' ? '语音暂不可用' : controlPhase === 'speaking' || localTutorPlayback ? '小知正在回答，可以按住空格打断'
@@ -1186,6 +1220,7 @@ export function QwenRealtimeVoiceInput({
       <span className="agent-realtime-hint" role="status">{preferenceError || hint}</span>
     </div>
     {manualRecoveryKind && <button className="secondary-button agent-playback-retry" type="button"
-      onClick={() => manualRetry.current?.()}>{manualRecoveryKind === 'playback_tail' ? '重试麦克风' : '已检查设置，重试云语音'}</button>}
+      onClick={() => manualRetry.current?.()}>{manualRecoveryKind === 'playback_tail' ? '重试麦克风'
+        : manualRecoveryKind === 'pending_input' ? '核对原话并重连' : '已检查设置，重试云语音'}</button>}
   </>
 }

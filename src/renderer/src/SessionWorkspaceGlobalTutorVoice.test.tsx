@@ -32,6 +32,13 @@ vi.mock('./DocumentCameraCapture', () => ({ DocumentCameraCapture: (props: typeo
   return null
 } }))
 
+// This suite supplies a segmented microphone, not a native audio transport.
+// Native admission is exercised separately in the workspace and bridge suites.
+vi.mock('./voiceCaptureMode', async original => {
+  const actual = await original<typeof import('./voiceCaptureMode')>()
+  return { ...actual, selectVoiceCaptureMode: (input: Parameters<typeof actual.selectVoiceCaptureMode>[0]) =>
+    actual.selectVoiceCaptureMode(input.realtimeConfigured ? input : { ...input, nativeDialogueRequired: false }) }
+})
 let microphone: ComponentProps<typeof inputs.HandsFreeVoiceInput>
 vi.mock('./LocalInputs', async original => ({ ...await original<typeof import('./LocalInputs')>(),
   HandsFreeVoiceInput: (props: typeof microphone) => { microphone = props; return null }, VoiceInputButton: () => null }))
