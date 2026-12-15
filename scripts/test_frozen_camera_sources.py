@@ -30,6 +30,11 @@ def test_camera_module_archive_matches_checkout_and_rejects_missing_or_old_code(
 
     package = freeze(modules)
     verify_agent(package, checkout)
+    for component in ('worksheet_review_sections', 'document_voice_question'):
+        module = 'home_study_agent.' + component
+        with pytest.raises(ValueError, match=f'Missing camera module: {module}'):
+            verify_agent(freeze([entry for entry in modules if entry[0] != module]), checkout)
+    package = freeze(modules)
     with (checkout / 'local_ocr/faint_ink.py').open('a', encoding='utf-8') as stream:
         stream.write('\nCAMERA_FIXTURE_REVISION = 2\n')
     with pytest.raises(ValueError, match=r'Stale camera module: home_study_agent\.local_ocr\.faint_ink'):
