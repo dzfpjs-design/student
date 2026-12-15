@@ -22,6 +22,7 @@ SCENE_REASONS = ('broad_spatial_change', 'page_changed_signal', 'blackout_or_pag
 
 @pytest.mark.parametrize('event,reason_field,reasons', [
     ('document.preview.region_ready', 'count', [3, 18, 48]),
+    ('document.monitor.exposure', 'exposure_status', ['unsupported', 'adjusted', 'ignored', 'failed', 'restored', 'restore_failed', 'manual_override']),
     ('document.preview.page_boundary', 'preview_boundary_reason', REASONS),
     ('document.preview.scene_change', 'preview_scene_reason', SCENE_REASONS),
 ])

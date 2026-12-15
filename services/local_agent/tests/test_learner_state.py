@@ -216,6 +216,66 @@ def test_delayed_new_task_from_authoritative_review_is_distinct_from_transfer(fl
         assert skill['transfer']=='unverified'
 
 
+def test_failed_due_task_changes_course_and_parent_guidance_but_does_not_diagnose_forgetting(flow):
+    from home_study_agent.course_learning_state import choices, family_view
+    from home_study_agent.learner_teaching_policy import family_guidance, strategy
+    db, learning, sid, clock = flow
+    first = learning.submit_diagnostic(sid, ITEM, '90', 'first-success')
+    clock[0] += timedelta(days=3)
+    with db.connect() as c:
+        task = c.execute("SELECT review_task_id FROM review_task WHERE source_evidence_id=? AND interval_label='48h'",
+                         (first['evidence_id'],)).fetchone()[0]
+    learning.submit_diagnostic(sid, SECOND, '0', 'different-day-error', task)
+    with db.connect() as c:
+        skill, = project_learner_state(c,child_id=CHILD,subject='数学',as_of=clock[0])['skills']
+        assert skill['signal'] == 'delayed_difficulty' and strategy(skill) == 'reconstruct'
+        assert skill['retention'] == 'unverified' and skill['transfer'] == 'unverified'
+        assert '隔后换题' in family_guidance(skill)['change']
+        goal = dict(node_id=skill['node_id'], title=skill['topic'], cloud_eligible=True)
+        focus = choices(c, child_id=CHILD, subject='数学', goals=[goal], as_of=clock[0].isoformat())
+        assert focus[0]['strategy'] == 'reconstruct'
+        assert '不给公式' in family_view(focus)[0]['instruction']
+        from home_study_agent.proactive_course_http import LessonSource
+        day = dict(subject='数学', grade='四年级', semester='上册', day_number=2, minutes_per_lesson=20,
+                   goals=[goal], review_goals=[], teaching_focus=focus)
+        before = LessonSource({}, day)
+        assert '不给公式' in before.question()
+        assert skill['source_version'] not in str(family_view(focus)) + before.question()
+        day['teaching_focus'] = [dict(focus[0],evidence_version='replaced')]
+        after = LessonSource({}, day)
+        assert after.question() == before.question() and after.action_id != before.action_id
+        assert not choices(c, child_id=CHILD, subject='数学', goals=[dict(goal,cloud_eligible=False)])
+        window = project_learner_state(c, child_id=CHILD, session_id=sid, since=clock[0]-timedelta(hours=1),
+                                      as_of=clock[0], compare_history=True)['skills'][0]
+        assert window['counts']['independent_correct'] == 0 and window['counts']['incorrect'] == 1
+        assert window['signal'] == skill['signal']
+
+
+@pytest.mark.parametrize('elapsed',[timedelta(days=1),timedelta(hours=2)])
+def test_report_compares_prior_work_without_recounting_it_or_retaining_withdrawn_help(lesson_db,elapsed):
+    from home_study_agent.daily_learner_progress import report_progress
+    stamp = (datetime.now(timezone.utc)-timedelta(days=1)).replace(hour=4,minute=0)
+    with connect(lesson_db) as c:
+        for sid, at in [('old', stamp-elapsed), ('new', stamp)]:
+            turn(c, sid, sid, '老师帮我写的圆周角证明。')
+            c.execute("UPDATE tutor_turn SET created_at=? WHERE turn_id=?", (at.isoformat(),sid))
+            put(c, sid, sid, '圆周角证明', '老师帮我写的圆周角证明')
+            c.execute("""UPDATE daily_session SET started_at=?,ended_at=?,status='completed'
+                       WHERE session_id=?""", ((at-timedelta(minutes=1)).isoformat(),
+                                                (at+timedelta(minutes=1)).isoformat(),sid))
+    with connect(lesson_db) as c:
+        progress = report_progress(c, 'student-a', 'new')
+        current, = progress['items']
+        assert '1 次' in current['observation'] and '2 次' not in current['observation']
+        assert '反复' in current['change'] and '那一行' in current['parent_action']
+        assert '圆周角证明' not in str(progress['items'])
+        c.execute("UPDATE tutor_turn SET answer='记录已订正' WHERE turn_id='old'")
+        changed = report_progress(c, 'student-a', 'new')
+        assert changed['source_version'] != progress['source_version']
+        assert 'change' not in changed['items'][0]
+        assert changed['items'][0]['observation'] == current['observation']
+
+
 def test_prerequisite_probe_requires_current_relation_and_actual_difficulty_on_both_skills(flow):
     db, learning, sid, clock = flow
     foundation = 'node-p4-math-arithmetic'

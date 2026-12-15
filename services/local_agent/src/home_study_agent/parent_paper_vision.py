@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import math
 from .worksheet_photo import GATE as PHOTO_GATE
+from .document_vision_regions import transcription_key
 
 
 def _covers(outer, inner):
@@ -27,8 +28,23 @@ def _line_matches(item, row, role):
         return False
     if role == 'printed':
         return local in ''.join(item['observed_text'].split()) and _covers(region, observed)
-    return (local == ''.join(item['text'].split())
+    return (transcription_key(row['local_text']) == transcription_key(item['text'])
             and _covers(observed, region) and _covers(region, observed))
+
+
+def _source_region(item, result):
+    """Return only geometry actually saved for this source, never a nearby box."""
+    if item.get('region_source_id') == result['id']:
+        return item
+    if result['id'] not in item.get('source_ids', []):
+        return None
+    regions = [r for r in item.get('additional_regions', []) if isinstance(r, dict)
+               and r.get('source_id') == result['id'] and r.get('frame_sha256') == result['sha']]
+    if len(regions) != 1 or not regions[0].get('region'):
+        return None
+    region = regions[0]
+    return {**item, 'region': region['region'], 'source_line_region': region.get('source_line_region'),
+            'source_line_readings': region.get('source_line_readings', [])}
 
 
 def _mixed_source_matches(item, row):
@@ -38,7 +54,7 @@ def _mixed_source_matches(item, row):
     source = item.get('source_line_region') if kind == 'equation_crop' else item.get('region')
     observed = row.get('prepared_region')
     return (_covers(source,observed) and _covers(observed,source) and _covers(source,item['region'])
-            and any(w.get('line_index')==row['line_index'] and ''.join(w['text'].split())==''.join(row['local_text'].split())
+            and any(w.get('line_index')==row['line_index'] and transcription_key(w['text'])==transcription_key(row['local_text'])
                     for w in item.get('source_line_readings',[])))
 
 
@@ -117,6 +133,7 @@ def add_paper_vision_readings(db, child, session, selected, artifact_id, reading
         SELECT s.id,s.sha,s.request,v.result_json FROM sources s JOIN document_vision_request v ON v.request_id IN (s.request, s.request||':retry1', s.request||':retry2')
         WHERE v.child_id=? AND v.status='succeeded' AND length(s.sha)=64 AND json_valid(v.result_json)""",
         (child, session, json.dumps(selected), child, session, artifact_id, child))
+    disputed = {}
     for result in results:
         payload = json.loads(result['result_json'] or '{}')
         review = payload.get('region_review') if isinstance(payload, dict) else None
@@ -157,19 +174,30 @@ def add_paper_vision_readings(db, child, session, selected, artifact_id, reading
                     or not isinstance(row.get('local_text'), str) or not isinstance(row.get('reading'), (str, type(None)))):
                 continue
             key = 'written_response_candidates' if role == 'work' else 'partial_questions'
-            matches = [item for item in readings.get(key, []) if item.get('region_source_id') == result['id']
-                       and _line_matches(item, row, role)]
+            candidates = [(item, region) for item in readings.get(key, [])
+                          if (region := _source_region(item, result)) is not None]
+            matches = [item for item, region in candidates if _line_matches(region, row, role)]
             entry = {'status': status, 'reading': (row.get('reading') or '')[:500]}
-            mixed = [item for item in readings.get(key,[]) if role=='work' and item.get('region_source_id')==result['id']
-                     and _mixed_source_matches(item,row)]
+            mixed = [(item, region) for item, region in candidates if role=='work' and _mixed_source_matches(region,row)]
             if len(matches)==1 and not mixed:
                 _append_once(matches[0], 'cloud_readings', entry)
+                if role == 'work' and status == 'conflicts':
+                    disputed[id(matches[0])] = matches[0]
             elif not matches and len(mixed)==1:
-                _append_once(mixed[0], 'source_line_cloud_readings', entry)
-                prefix = _confirmed_prefix(mixed[0], row)
+                item, region = mixed[0]
+                _append_once(item, 'source_line_cloud_readings', entry)
+                prefix = _confirmed_prefix(region, row)
                 if prefix:
-                    _append_once(mixed[0], 'cloud_readings', prefix)
+                    _append_once(item, 'cloud_readings', prefix)
+                elif status == 'conflicts':
+                    disputed[id(item)] = item
             elif role == 'work':
                 unmatched_work += 1
         if unmatched_work:
             readings.setdefault('unmatched_cloud_work', []).append({'source_id': result['id'], 'count': unmatched_work})
+    # A later agreement or retry is not independent evidence that can resolve
+    # a competing transcription. Leave the parent a durable correction path.
+    if disputed:
+        from .document_answer_regions import hold_answer_reading
+        for item in disputed.values():
+            hold_answer_reading(item, 'cloud_disagreement')

@@ -147,7 +147,8 @@ def signature(day, *, include_time=True):
             [[g['node_id'], g['title']] for g in day['goals']],
             [[g['node_id'], review_title(g)] for g in day['review_goals']]]
     if day.get('teaching_focus'):
-        material.append(['course_state_opening_v1', [[x['node_id'], x['action']] for x in day['teaching_focus']]])
+        material.append(['course_state_opening_v2', [[x['node_id'], x['action'],
+                         x.get('strategy'), x['evidence_version']] for x in day['teaching_focus']]])
     return material
 
 
@@ -173,7 +174,7 @@ class LessonSource:
             raise TutorDispatchRevokedError() from None
 
     def question(self):
-        from .course_learning_state import MOVES, OPENING
+        from .course_learning_state import instruction, OPENING
         day = self.day
         budget = lesson_budget(day['minutes_per_lesson'])
         topics = '、'.join(g['title'] for g in day['goals'])
@@ -183,8 +184,9 @@ class LessonSource:
         if day.get('teaching_focus'):
             item = day['teaching_focus'][0]
             focus = f'上次留下的复习目标是“{review}”。' if review else ''
-            opening = ('本课先处理“'+item['title']+'”。'+MOVES[item['action']][0]+
-                       '本轮讲述和板书按以下安排展开：'+OPENING[item['action']])
+            opening = '本课先处理“'+item['title']+'”。'+instruction(item)
+            opening += ('在板书上给出这个小任务所需的全部条件，留一个问题等孩子回答。'
+                        if item.get('strategy') else '本轮讲述和板书按以下安排展开：'+OPENING[item['action']])
         return (f"开始{day['grade']}{day['subject']}{day['semester']}复习计划第{day['day_number']}课。"
                 f"本课共{budget['lesson_minutes']}分钟，讲解和互动约{budget['teaching_minutes']}分钟，给独立练习留{budget['practice_minutes']}分钟。"
                 f"今天的学习目标是“{topics}”。{focus}{opening}课后另做独立练习。")

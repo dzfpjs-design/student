@@ -86,6 +86,22 @@ def test_independent_attempt_in_scope_field_and_irrelevant_example_shape_on_foll
     assert checked(False)['status'] == 'unavailable'
 
 
+def test_guided_check_needs_both_references_and_exactly_one_unanswered_task():
+    board = {'title': '一起看这一步', 'segments': [{'narration': '三格都是一样长的。哪一格表示一分钟？',
+             'blocks': [{'kind': 'text', 'text': '三格一样长。'}, {'kind': 'question', 'text': '哪一格表示一分钟？'}]}]}
+    def check(**change):
+        evidence = {'example_ref': 'B1.1', 'task_ref': 'B1.2', 'matches_skill': True,
+                    'outputs': ['指认一格'], 'given': '', **change}
+        return assess(json.dumps({'turn_fit': {'status': 'aligned'}, 'guided_check': evidence}),
+                      board, require_turn_check=True, require_guided_check=True)['status']
+
+    assert check() == 'not_needed'
+    assert check(example_ref='N1') == check(task_ref='B1.1') == 'unavailable'
+    assert check(outputs=['写算式', '说说含义']) == check(given='N1') == 'needs_refocus'
+    assert check(matches_skill=False) == 'needs_refocus'
+    assert check(given='不在现有板书中的片段') == check(matches_skill=1) == 'unavailable'
+
+
 def test_targeted_independent_check_requires_a_visible_action_and_vetoes_already_solved_work():
     board = {'title': '独立试一试', 'segments': [{'narration': '再来看一题。', 'blocks': [
         {'kind': 'question', 'text': '每本三元，十二元能买几本？只列式。'}]}]}

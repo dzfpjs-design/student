@@ -105,6 +105,51 @@ def test_wrong_question_automatically_saves_crop_in_same_revision(tmp_path):
             assert stored != raw and raw not in stored
 
 
+@pytest.mark.parametrize('kind',['cloud_region','local_reread','cloud_page','duplicate_stem','different_region'])
+def test_disputed_answer_stays_in_review_and_never_becomes_an_automatic_score(tmp_path,kind):
+    with local_client(tmp_path) as client:
+        configure(client)
+        sid, _ = advance_to_study(client)
+        root = f'/v1/sessions/{sid}/document-monitor'
+        assert client.post(root+'/start',json={'client_action_id':'start-disputed'}).status_code == 200
+        artifact = add_ocr_facts(client,sid,'disputed-answer',blue=True)
+        db = client.app.state.document_monitoring.database
+        with db.connect() as c:
+            row = c.execute('SELECT details_json FROM capture_artifact WHERE artifact_id=?',(artifact['artifact_id'],)).fetchone()
+            details = json.loads(row[0])
+            if kind == 'local_reread':
+                details['lines'][1]['local_reread_conflict'] = True
+            elif kind == 'duplicate_stem':
+                marks = details['local_pipeline']['correction_mark_candidates']
+                repeated = dict(marks[0],strict_capture_facts=dict(marks[0]['strict_capture_facts'],answer_text='8'))
+                marks.append(repeated)
+            elif kind == 'cloud_page':
+                details['cloud_vision_fallback'] = dict(status='needs_review',privacy=dict(original_frame_uploaded=False),
+                    blocks=[dict(kind='text',source='printed',text=details['lines'][0]['text'],bbox=[.11,.12,.54,.17],confidence=.96),
+                            dict(kind='text',source='handwritten',text='8',bbox=[.14,.19,.20,.23],confidence=.91)])
+            else:
+                review = dict(source_frame_sha256=details['monitor_frame_sha256'],rows=[dict(
+                    status='conflicts', role='work', local_text='= 9', reading='= 8',
+                    prepared_region=dict(x=108,y=156 if kind=='cloud_region' else 300,width=56,height=28))])
+                details['cloud_vision_fallback'] = dict(status='needs_review',region_review=review)
+            c.execute('UPDATE capture_artifact SET details_json=? WHERE artifact_id=?',(json.dumps(details),artifact['artifact_id']))
+            c.commit()
+        response = revise(client,sid,artifact)
+        assert response.status_code == 200, response.text
+        if kind == 'different_region':
+            assert len(response.json()['auto_saved_mistakes']) == 1
+            return
+        assert not response.json()['auto_saved_mistakes']
+        assert response.json()['queued_mistake_candidate_count'] == 1
+        from home_study_agent.document_monitoring import DocumentMonitoringService
+        DocumentMonitoringService(db)
+        with db.connect() as c:
+            assert c.execute('SELECT status FROM mistake_capture_candidate').fetchone()[0] == 'pending'
+            assert not c.execute("SELECT 1 FROM observed_answer_evidence WHERE answer_text<>''").fetchone()
+            for table in ('mistake_case','paper_scoring_request','paper_scoring_decision','visual_answer_evidence_promotion'):
+                assert not c.execute('SELECT 1 FROM '+table).fetchone()
+
+
 def test_mark_without_strict_answer_binding_remains_pending(tmp_path):
     with local_client(tmp_path) as client:
         configure(client)

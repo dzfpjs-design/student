@@ -70,6 +70,37 @@ def test_numbered_parts_belong_to_parent_and_clipped_or_orphan_do_not_publish():
         assert not inventory_page_questions([source('a',bad)])['questions']
 
 
+def test_orphan_subquestions_keep_only_visible_prompt_and_require_a_real_parent_in_one_view():
+    intro = '3. 学校买来24个足球和16个排球。'
+    part = '（1）一共有多少个球？'
+    clipped = source('a',[('question',part+'答：40个。\n24+16=40',False)])
+    out = inventory_page_questions([clipped], expected_count=1)
+    partial, = out['partial_questions']
+    assert not out['questions'] and not out['complete']
+    assert partial['observed_text'] == part and partial['region'] is None
+    assert partial['missing']==['orphan_subquestion'] and partial['number'] is None
+    orphan = source('cropped',[('fragment','作业本',True),('question',part,False)])
+    standalone = source('other',[('question',intro,False)])
+    assert not inventory_page_questions([standalone,orphan],parent_confirmed_physical_page=True)['questions']
+    whole = source('full',[('question',intro,False),('question',part,False)])
+    assert not inventory_page_questions([orphan,whole],expected_count=1)['complete']
+    restored = inventory_page_questions([orphan,whole],expected_count=1,parent_confirmed_physical_page=True)
+    assert restored['complete'] and not restored['partial_questions']
+    assert restored['questions'][0]['source_ids']==['full']
+
+
+def test_unnumbered_question_blocks_require_two_independent_views_just_like_fragments():
+    one = source('a',[('question',A,False)])
+    two = source('b',[('question',A,False)])
+    item, = inventory_page_questions([one])['partial_questions']
+    assert item['observed_text']==A and item['missing']==['independent_frame_needed']
+    assert not inventory_page_questions([one,dict(two,frame_sha256=one['frame_sha256'])])['questions']
+    assert inventory_page_questions([one,two],expected_count=1)['complete']
+    for frame in one,two:
+        frame['result']['question_blocks'][0]['needs_manual_boundary_check']=True
+    assert not inventory_page_questions([one,two])['questions']
+
+
 def test_course_ref_must_bind_to_its_actual_printed_prompt_and_owned_item():
     ref='XZ-13AF43C0'
     rows=[('fragment','第 5 题 基础题 '+ref+'\n'+A,True)]
@@ -272,6 +303,26 @@ def test_verified_written_work_stays_out_of_prompt_and_is_reported_once():
     assert len(work)==1 and work[0]['text']=='24×12=288' and work[0]['number']==4
     assert work[0]['binding']=='question' and work[0]['source_ids']==['fr']
     assert work[0]['basis']=='response_layout' and work[0]['review_required'] is True
+
+
+def test_changed_answer_at_one_question_is_held_without_poisoning_the_printed_prompt():
+    def seen(frame, question, answer):
+        return add_work(source(frame,[('question',question+'\n'+answer,False)]))
+    first = seen('fr1','4. '+A,'24×12=288')
+    second = seen('fr2','4. '+A,'24×12=283')
+    third = seen('fr3','4. '+A,'24×12=288')
+    out = inventory_page_questions([first,second,third], parent_confirmed_physical_page=True)
+    assert [q['question_text'] for q in out['questions']] == ['4. '+A]
+    candidates = out['written_response_candidates']
+    assert {w['text'] for w in candidates} == {'24×12=288','24×12=283'}
+    assert len(candidates) == 2
+    assert all(w['binding']=='page_only' and w['number'] is None and w['region_question']['number']==4
+               and w['reading_review_reason']=='changed_between_frames' for w in candidates)
+    # A second exercise can occupy similar camera coordinates after a sheet moves.
+    other = seen('fr4','5. '+B,'60×3=180')
+    distinct = inventory_page_questions([first,other])['written_response_candidates']
+    assert sorted(w['number'] for w in distinct) == [4,5]
+    assert all(not w['reading_conflict'] for w in distinct)
 
 
 def test_only_page_bound_work_never_acquires_question_of_same_fragment():

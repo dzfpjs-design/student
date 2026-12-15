@@ -56,11 +56,12 @@ def test_voice_practice_uses_only_real_assessment_and_retains_review_after_resta
                     changed = await parent_client.put('/v1/parent/privacy', headers={**auth, 'X-HSC-Session': TOKEN},
                                                       json={'cloud_model_text_allowed': False})
                     assert changed.status_code == 200, changed.text
-        elif '数学核验器' in messages[0]['content']:
-            result = {'kind': 'guidance', 'source': '1'}
         elif '独立练习审题员' in messages[0]['content']:
             result = {'task_check': {'outputs': [output], 'given': '', 'matches_skill': True,
                                      'self_contained': True, 'grade_appropriate': True, 'ref': 'N1'}}
+            if scenario == 'math':
+                assert '数学核验器' in messages[0]['content']
+                result['math'] = {'kind': 'guidance', 'source': 'N1'}
         elif '教学呈现核查员' in messages[0]['content']:
             result = {'turn_fit': {'status': 'aligned'}, 'applicability': 'not_needed', 'reason': 'unsuitable'}
         elif len(requests) == 1:

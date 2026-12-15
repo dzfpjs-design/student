@@ -51,6 +51,10 @@ async def resolve(*, repository, gateway, session_id, child_id, subject, questio
         pre_dispatch()
         result = await asyncio.wait_for(gateway.complete(request), timeout=10.0)
         post_result()
+    except asyncio.CancelledError:
+        repository.finish_model_call(call_id, 'failed', None, None, error_code='TUTOR_LESSON_INTENT_INTERRUPTED',
+                                     verification_status='rejected', safety_status='blocked')
+        raise
     except TutorDispatchRevokedError:
         repository.finish_model_call(call_id, 'failed', None, None, error_code='TUTOR_SOURCE_AUTHORIZATION_CHANGED',
                                      verification_status='rejected', safety_status='blocked')

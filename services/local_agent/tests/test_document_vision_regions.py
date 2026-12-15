@@ -598,6 +598,19 @@ def test_cloud_only_reading_stays_source_bound_when_the_detector_missed_text():
     assert outcome('7×5＝31', source=ink)['reading'] == ''
 
 
+def test_ink_strips_reject_cross_row_swaps_and_keep_digit_boundaries():
+    raw, source = synthetic_source()
+    sheet = regions.prepare(raw, source, (), StripOcr())
+    first = dict(sheet.rows[0], local_text='42+7=49', local_disputed=False, question_number=2)
+    second = dict(first, local_text='43+7=49', question_number=3)
+    ink = regions.RegionSheet(b'', 200, 90, (first, second), sheet.frame_sha256, 0)
+    rows = regions.parse(cloud([read(1,'43+7=49'), read(2,'43+7=4 9')]), ink, ())['region_review']['rows']
+    assert [(row['status'],row['question_number']) for row in rows]==[('unreadable',None),('conflicts',None)]
+    assert rows[0]['reading']=='' and rows[1]['reading']=='43+7=4 9'
+    rows = regions.parse(cloud([read(1,'42 ＋ 7 ＝ 49'), read(2,'43+7=49')]), ink, ())['region_review']['rows']
+    assert [(row['status'],row['question_number']) for row in rows]==[('agrees',2),('agrees',3)]
+
+
 def test_rejects_photo_result_shifted_to_near_identical_neighbor():
     from home_study_agent.worksheet_photo import WorksheetPhoto
     raw, result = synthetic_source()

@@ -192,6 +192,8 @@ class ParentAssistedPages:
             if saved:
                 readings = {key: json.loads(saved[key]) for key in saved.keys()}
                 add_paper_vision_readings(c, child, row['session_id'], ids, row['artifact_id'], readings)
+                for work in readings['written_response_candidates']:
+                    work.pop('additional_regions', None)
             add_handwriting_reviews(c, child, page_id, readings, {source['source_id'] for source in sources})
         history_ids = {pid for q in questions for pid in q.get('corroborating_preview_ids', [])} - set(ids)
         possible_ids = {pid for part in readings.get('partial_questions', [])

@@ -23,11 +23,13 @@ def follow(client,sid,previous,words,key):
     return client.post(root+'/tutor-followup',json=payload)
 
 
-@pytest.mark.parametrize("case", ['normal', 'retry_demo', 'reject_task', 'uncertain'])
+@pytest.mark.parametrize("case", ['normal', 'retry_demo', 'double_prompt', 'guided_leak', 'reject_task', 'uncertain'])
 def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_path, case):
     invalid_first_demo, rejected_task = case == 'retry_demo', case == 'reject_task'
     generators = []
     guided_attempts = []
+    guided_reviews = []
+    wires = []
     words = '这道题是妈妈教了我才写的。'
     note = dict(topic='路程如何平均分', observed=words, move='先看一份是哪段路',
                 uncertainty='还要核对独立列式', next_check='请孩子独立列式，并解释为什么选择这个除数')
@@ -38,20 +40,35 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
 
     def respond(req):
         messages = json.loads(req.content)['messages']
+        wires.append(req.content.decode())
         if '你核对的是示范' in messages[0]['content'] or '你核对一次未揭晓' in messages[0]['content']:
             result = {'verdict':'correct','confidence':'medium' if case == 'uncertain' else 'high',
                       'task':'1','answer':'1'}
         elif '独立练习审题员' in messages[0]['content']:
-            assert '路程如何平均分' in json.loads(messages[1]['content'])['本次独立检查的目标']
-            result = {'task_check': {'outputs':['一个算式'], 'given':'', 'matches_skill':not rejected_task,
+            goal = json.loads(messages[1]['content'])['本次独立检查的目标']
+            assert '路程如何平均分' in goal and '刚才在提示下完成的任务' in goal
+            assert '三格加起来' not in json.loads(messages[1]['content'])['问题']
+            assert '数学核验器' in messages[0]['content']
+            result = {'math': {'kind': 'guidance', 'source': 'N1'},
+                      'task_check': {'outputs':['一个算式'], 'given':'', 'matches_skill':not rejected_task,
                                      'self_contained':True, 'grade_appropriate':True, 'ref':'N1'}}
         elif '撤掉提示' in messages[0]['content']:
             result = {'teaching_move':'independent_attempt','independent_check':{
                 'given':'小月走了800米，用了4分钟。','task':'求每分钟走多少米，只列式。'}}
+        elif '教学呈现核查员' in messages[0]['content']:
+            assert '数学核验器' in messages[0]['content']
+            result = {'math': {'kind': 'guidance', 'source': 'N1'},
+                      'turn_fit':{'status':'aligned'}, 'applicability':'not_needed', 'reason':'unsuitable'}
+            if 'guided_check' in messages[0]['content']:
+                evidence = json.loads(messages[1]['content'])
+                guided_reviews.append(evidence)
+                assert '路程如何平均分' in evidence['本次跟练要解决的困难']
+                assert '并解释' not in evidence['本次跟练要解决的困难']
+                result['guided_check'] = {
+                    'example_ref': 'B1.1', 'task_ref': 'B1.2', 'outputs': ['指认总路程'], 'matches_skill': True,
+                    'given': 'B1.1' if '三格合起来就是全部路程' in evidence['passages']['B1.1'] else ''}
         elif '数学核验器' in messages[0]['content']:
             result = {'kind':'guidance', 'source':'1'}
-        elif '教学呈现核查员' in messages[0]['content']:
-            result = {'turn_fit':{'status':'aligned'}, 'applicability':'not_needed', 'reason':'unsuitable'}
         elif '只追问一个有助澄清意思的问题' in messages[0]['content']:
             result = {'teaching_move':'probe', 'teaching_note':dict(note, topic='三格与总路程',
                       observed='三格加起来才是全部路程。'), 'blackboard': {'title':'再看一下',
@@ -61,8 +78,14 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
             guided_attempts.append(True)
             demo = ('每一格代表什么？' if invalid_first_demo and len(guided_attempts) == 1 else
                     '三分钟对应三格一样长的路，每格是一分钟的路程。')
-            result = {'guided_step':{'demonstration':demo,
-                                     'task':'哪一部分代表全部路程？'}}
+            task = '哪一部分代表全部路程？'
+            if case == 'double_prompt' and len(guided_attempts) == 1:
+                task = '请你写这一步：1000÷5，然后跟我说说，这里的5表示什么？'
+            if case == 'guided_leak' and len(guided_attempts) == 1:
+                demo = '三格合起来就是全部路程。'
+            if len(guided_attempts) == 2:
+                assert '不让孩子先照写' in messages[-1]['content']
+            result = {'guided_step': {'demonstration': demo, 'task': task}}
         else:
             generators.append(messages)
             speech = '我们先画三个一样大的格子。每一格代表几分钟？'
@@ -88,15 +111,22 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
         unrelated = ask(client, other, '数学', '开始上数学课', 'state-policy-other')
         assert 'learner_teaching_policy' not in unrelated['output_envelope']
         current = switch(client, other, 'child-primary-4', 'state-policy-back')
+        if case == 'normal':
+            repo = client.app.state.repository
+            repo.transition(current,'check_in','classroom_recall','开始学习','reopened-check-in')
+            repo.add_recall(current,'数学','课堂讲过四边形面积。','reopened-class-recall')
         resumed = ask(client, current, '数学', '开始上数学课', 'state-policy-reopened')
         applied = resumed['output_envelope']['learner_teaching_policy']
         assert applied['action'] == 'scaffold' and len(applied['basis']) == 64
         assert '三分钟对应三格' in resumed['answer']
-        assert len(guided_attempts) == (2 if invalid_first_demo else 1)
+        assert len(guided_attempts) == (2 if case in {'retry_demo', 'double_prompt', 'guided_leak'} else 1)
+        assert len(guided_reviews) == (2 if case == 'guided_leak' else 1)
+        assert '1000÷5' not in resumed['answer'] and '三格合起来就是全部路程' not in resumed['answer']
         assert applied['basis'] not in json.dumps(generators[-1])
         assert ask(client,current,'数学','开始上数学课','state-policy-reopened')['turn_id'] == resumed['turn_id']
         assert resumed['output_envelope']['teaching_move'] == 'guided_attempt'
         assert '先用一个图示' in generators[-1][0]['content']
+        assert '四边形面积' not in json.dumps(generators[-1],ensure_ascii=False)
         practice = follow(client, current, resumed, '三格加起来才是全部路程。', 'guided-correct')
         assert practice.status_code == 200, practice.text
         practice = practice.json()
@@ -125,6 +155,11 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
             with client.app.state.repository.database.connect() as c:
                 return project_learner_state(c, child_id='child-primary-4', subject='数学')['skills'][0]
         assert skill()['counts']['independent_correct'] == 0
+        guided = skill()
+        assert guided['counts']['guided_correct'] == 1
+        assert guided['next_action'] == 'vary' and not guided['next_review_at']
+        assert guided['method_observations'][-1]['ref'] == 'tutor:'+practice['turn_id']
+        assert guided['independence'] == 'not_demonstrated'
         if rejected_task:
             from home_study_agent.tutor_followup_source import snapshot
             with client.app.state.repository.database.connect() as c:
@@ -144,3 +179,30 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
                                ('child-primary-4',)).fetchall()
         goal = check_goal(json.loads(saved[0]))
         assert '只列式' in goal and '解释为什么选择这个除数' in goal and '尚未核对' in goal
+        if case == 'normal':
+            opening = resumed['output_envelope']
+            followup = reply.json()['output_envelope']
+            assessment_id = env['guided_practice_result']['assessment_request_id']
+            assert assessment_id != env['request_id']
+            assert followup['independent_practice_result']['assessment_request_id'] == followup['request_id']
+            ids = [first['output_envelope']['request_id'],
+                   opening['request_id'], opening['example_quality']['review_request_id'], assessment_id,
+                   env['request_id'], env['example_quality']['review_request_id'], followup['request_id']]
+            assert len(set(ids)) == len(ids) and not any(i in payload for payload in wires for i in ids)
+            with client.app.state.repository.database.connect() as c:
+                def positives():
+                    projected = project_learner_state(c, child_id='child-primary-4', subject='数学')
+                    return sum(s['counts']['independent_correct'] for s in projected['skills'])
+
+                assert positives() == 1
+                for key in ids:
+                    c.execute('SAVEPOINT retract_one')
+                    c.execute("UPDATE model_call SET status='failed' WHERE call_id=?", (key,))
+                    assert positives() == 0
+                    c.execute('ROLLBACK TO retract_one')
+                    c.execute('RELEASE retract_one')
+                assert positives() == 1
+                c.execute("""UPDATE model_call SET context_manifest_json=json_set(context_manifest_json,
+                          '$.candidate_request_id',?) WHERE call_id=?""",
+                          (opening['request_id'], env['example_quality']['review_request_id']))
+                assert positives() == 0

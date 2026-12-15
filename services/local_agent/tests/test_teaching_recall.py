@@ -56,10 +56,10 @@ def test_typographic_repetition_is_not_a_new_retest(other):
 def test_change_teaching_method_without_turning_correlation_into_a_diagnosis():
     facts = dict(next_action='probe', state='needs_probe', prerequisite_probes=[],
                  method_observations=[{'method':'口头讲解', 'subsequent_result':'partial'}])
-    assert policy._strategy(facts) == 'switch_representation'
-    assert policy._strategy(dict(facts, state='mixed')) == 'contrast_steps'
-    assert policy._strategy(dict(facts, prerequisite_probes=[{'status':'hypothesis_to_check'}])) == 'check_prerequisite'
-    assert policy._strategy(dict(facts, next_action='vary')) is None
+    assert policy.strategy(facts) == 'switch_representation'
+    assert policy.strategy(dict(facts, state='mixed')) == 'contrast_steps'
+    assert policy.strategy(dict(facts, prerequisite_probes=[{'status':'hypothesis_to_check'}])) == 'check_prerequisite'
+    assert policy.strategy(dict(facts, next_action='vary')) is None
 
 
 def test_do_not_deliver_double_prompt_as_one_guided_step():

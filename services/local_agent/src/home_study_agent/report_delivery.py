@@ -1807,7 +1807,12 @@ def render_message(snapshot: dict, redaction_level: str = "standard") -> tuple[s
             label = ' · '.join(filter(None, (item['subject'], item.get('topic'))))
             if item.get('skill_count', 1) > 1:
                 label += f"（{item['skill_count']} 个学习点各有以下记录）"
-            progress_lines.extend([f"- {label} · {item['observation']}", f"  下次小知会怎么教　{item['next_step']}"])
+            progress_lines.append(f"- {label} · {item['observation']}")
+            if item.get('change'):
+                progress_lines.append(f"  学习变化　{item['change']}")
+            progress_lines.append(f"  下次小知会怎么教　{item['next_step']}")
+            if item.get('parent_action'):
+                progress_lines.append(f"  家长可以这样做　{item['parent_action']}")
         lines = [
             edit.get("delivery_intro") or "", summary.get("headline", ""), "", "已确认的学习事实：",
             *[f"- {item}" for item in facts],

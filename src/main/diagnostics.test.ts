@@ -146,6 +146,16 @@ describe('voice media observation metadata', () => {
     expect(sanitizeDiagnosticValue({ route_template: '/v1/sessions/PRIVATE_SESSION/document-monitor/previews' }))
       .toEqual({})
   })
+  it('records only a closed document exposure outcome, never camera settings or device names', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hsc-exposure-diagnostics-')); roots.push(root)
+    const recorder = new DiagnosticRecorder(root)
+    const statuses = ['unsupported', 'adjusted', 'ignored', 'failed', 'restored', 'restore_failed', 'manual_override']
+    for (const exposure_status of statuses) await recorder.record({ source: 'renderer', event: 'document.monitor.exposure',
+      details: { exposure_status, exposureCompensation: 1.7, label: 'PRIVATE_CAMERA' } })
+    const rows = (await readFile(recorder.logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    expect(rows.map(row => [row.event, row.details])).toEqual(statuses.map(exposure_status => ['document.monitor.exposure', { exposure_status }]))
+    expect(sanitizeDiagnosticValue({ exposure_status: 'PRIVATE_NAME' })).toEqual({})
+  })
   it('persists closed preview recovery stages while removing raw IDs, images and errors', async () => {
     const root = await mkdtemp(join(tmpdir(), 'hsc-preview-diagnostics-')); roots.push(root)
     const recorder = new DiagnosticRecorder(root)

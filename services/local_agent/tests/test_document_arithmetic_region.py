@@ -59,6 +59,66 @@ def test_complete_or_small_frame_avoids_a_reread_and_slow_raw_pass_skips_second(
     assert info['passes']==1 and info['budget_exhausted'] and not info['lines']
 
 
+def test_loaded_service_completes_the_pair_and_retries_only_an_incomplete_receipt(tmp_path, monkeypatch):
+    from home_study_agent.local_ocr import service as ocr
+    color, base = paper()
+    raw = cv2.imencode('.png', color)[1].tobytes()
+    x, y, _, _ = _target(color.shape[:2], base, _line_bbox)
+    path = tmp_path / 'reread.db'
+
+    class Reader:
+        name = RapidOcrEngine.name
+        whole = crops = 0
+
+        def health(self):
+            return {'ready': True, 'route': 'cpu'}
+
+        def recognize(self, image, route):
+            if min(image.shape[:2]) >= 1000:
+                self.whole += 1
+                return base if self.whole == 1 else []
+            self.crops += 1
+            return [row('682÷2=340', 800-x, 520-y, 210, 36)]
+
+        recognize_page_orientation = recognize
+
+    # Repeat the same pixels with detector latency above the old 1.5s
+    # cutoff. Both successful readings are required, even on a busy CPU.
+    def delayed(*args, **kwargs):
+        ticks = iter([0, 1.8])
+        return reread_arithmetic_region(*args, **kwargs, clock=lambda: next(ticks))
+
+    monkeypatch.setattr(ocr, 'reread_arithmetic_region', delayed)
+    initial = Reader()
+    original_read = initial.recognize_page_orientation
+
+    def interrupted(image, route):
+        data = original_read(image, route)
+        if initial.crops == 2:
+            raise RuntimeError('confirmation unavailable')
+        return data
+
+    initial.recognize_page_orientation = interrupted
+    service = ocr.LocalOcrService(path, [initial])
+    request = service.enqueue(raw, 'first')
+    partial = service.run(request['job_id'], raw)
+    assert partial['result']['local_arithmetic_reread']['unavailable']
+    assert 'arithmetic_reread_incomplete' in partial['result']['manual_review']['reasons']
+    assert initial.crops == 2
+
+    reader = Reader()
+    restarted = ocr.LocalOcrService(path, [reader])
+    assert restarted.enqueue(raw, 'first')['result'] == partial['result']
+    fresh = restarted.enqueue(raw, 'retry')
+    assert fresh['status'] == 'queued'
+    result = restarted.run(fresh['job_id'], raw)['result']
+    assert reader.crops == 2
+    reread = result['local_arithmetic_reread']
+    assert reread['passes'] == 2 and reread['lines'][0]['text'] == '682÷2=340'
+    assert reread['lines'][0]['review_only'] and not result['proven_wrong_questions']
+    assert restarted.enqueue(raw, 'reuse')['result'] == result
+
+
 def test_real_rapidocr_reads_two_native_views_of_same_pixels_and_maps_the_result_back():
     color,base = paper()
     canvas = Image.fromarray(color)

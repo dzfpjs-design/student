@@ -18,7 +18,7 @@ def _recover(questions, partials, observations, provisional, source_aliases):
     printed = {_slot(q): _body(q['question_text']) for q in questions if q['number'] is not None}
     # Repeated instructions and tiny fragments are weak evidence of identity.
     fragments = [(part, _body(part['observed_text'])) for part in partials
-                 if part.get('source_ids') and not set(part.get('missing', ())) & {'conflicting_readings'}]
+                 if part.get('source_ids') and not set(part.get('missing', ())) & {'conflicting_readings','orphan_subquestion'}]
     fragments = [(part, text) for part, text in fragments if len(text) >= 24 and len(set(text)) >= 12
                  and not any(text in body for body in printed.values())]
     all_votes = defaultdict(lambda: defaultdict(dict))

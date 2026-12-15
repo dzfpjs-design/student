@@ -26,7 +26,9 @@ def report_progress(c, child_id, session_id):
     end = min(end, closed)
     if end < start:
         return {}
-    state = project_learner_state(c, child_id=child_id, session_id=session_id, since=start, as_of=end)
+    from .learner_teaching_policy import family_guidance
+    state = project_learner_state(c, child_id=child_id, session_id=session_id, since=start, as_of=end,
+                                  compare_history=True)
     if not state['skills']:
         return {}
     from .learning_state import NODES, SPECIALIZED_NODES
@@ -36,7 +38,8 @@ def report_progress(c, child_id, session_id):
         # Only fixed pedagogical summaries leave the machine via an approved
         # standard parent report. Source-derived titles and prompts stay local.
         subject = skill['subject'] if skill['subject'] in _SUBJECTS else '本次学习'
-        entry = {'subject': subject, 'observation': skill['summary'], 'next_step': skill['action_summary']}
+        entry = {'subject': subject, 'observation': skill['summary'], 'next_step': skill['action_summary'],
+                 **family_guidance(skill)}
         detail.append({**entry, 'topic': skill['topic'], 'probe': skill['next_probe']})
         if (skill['node_id'], subject, skill['topic']) in public_titles:
             entry['topic'] = skill['topic']

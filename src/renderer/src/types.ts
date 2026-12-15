@@ -403,9 +403,9 @@ export type DailyReport = {
     facts: string[]
     interpretation: string
     evidence_count: number
-    learner_progress?: Array<{ subject: string; topic?: string; observation: string; next_step: string; skill_count?: number }>
+    learner_progress?: Array<{ subject: string; topic?: string; observation: string; next_step: string; skill_count?: number; change?: string; parent_action?: string }>
   }
-  learner_progress_detail?: Array<{ subject: string; topic: string; observation: string; next_step: string; probe: string }>
+  learner_progress_detail?: Array<{ subject: string; topic: string; observation: string; next_step: string; probe: string; change?: string; parent_action?: string }>
   parent_coaching: ParentCoaching
   evidence_detail: {
     recalls: Array<{ subject: string; summary: string; confirmation_status: string; confidence: number; created_at: string }>
@@ -1003,7 +1003,7 @@ export type CurrentLearningEvidence = {
 export type LearningState = {
   child_id: string
   learning_progress?: Array<{
-    subject: string; topic: string; observation: string; next_step: string; probe: string
+    subject: string; topic: string; observation: string; next_step: string; probe: string; change?: string; parent_action?: string
     recorded_days: number; distinct_tasks: number; independent_tasks: number
     delayed_check_observed: boolean; transfer_observed: boolean
     last_at: string; next_review_at: string | null

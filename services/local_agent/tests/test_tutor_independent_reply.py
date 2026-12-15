@@ -17,7 +17,7 @@ def result(status='correct', confidence='high', task='1', answer='2'):
     return json.dumps(dict(verdict=status, confidence=confidence, task=task, answer=answer))
 
 
-@pytest.mark.parametrize('status', ['correct', 'assisted', 'incorrect', 'partial', 'no_attempt', 'uncertain'])
+@pytest.mark.parametrize('status', ['correct', 'assisted', 'no_attempt', 'uncertain'])
 def test_assessment_grounded_in_one_task_and_the_actual_reply(status):
     texts = {'1': '240÷3=80。', '2': '因为是把总路程平分到每一分钟。'}
     r = parse_assessment(result(status), {'1': TASK}, texts)
@@ -29,10 +29,37 @@ def test_assessment_grounded_in_one_task_and_the_actual_reply(status):
         assert r['feedback'] == ''
 
 
+@pytest.mark.parametrize('status', ['incorrect', 'partial'])
+def test_negative_decision_requires_a_real_contradiction_or_missing_instruction(status):
+    tasks = {'1': '写出算式，解释5的含义。'}
+    answers = {'2': '5代表每份的路程。'}
+    verdict = json.loads(result(status))
+    def check():
+        return parse_assessment(json.dumps(verdict), tasks, answers)['status']
+    assert check() == 'uncertain'
+    verdict['conflict'] = {'quote':'凭空捏造', 'expected':'分成5份'}
+    assert check() == 'uncertain'
+    verdict['conflict'] = ({'quote':'5代表每份的路程','expected':'分成5份'} if status == 'incorrect'
+                           else {'quote':'写出算式','expected':'1000÷5'})
+    assert check() == status
+    answers['2'] += '我改一下，是1000除以5，分成5份，每份对应一分钟。'
+    assert check() == 'uncertain'
+
+
 @pytest.mark.parametrize('content', [result(confidence='medium'), result(answer='10'), result(task=''),
                                     result(status='mastered'), '{"verdict":"correct"}', '{} extra'])
 def test_missing_evidence_or_unsure_cannot_confirm_correct(content):
     assert parse_assessment(content, {'1': TASK}, {'2': ANSWER})['status'] == 'uncertain'
+
+
+def test_spoken_equation_echo_can_omit_neutral_prefix_but_not_a_qualifier():
+    said = '我的算式是600除以5。'
+    verdict = result(answer='600除以5')
+    matched = parse_assessment(verdict, {'1':TASK}, {'1':said})
+    assert matched['answer_quote'] == said and matched['status'] == 'correct'
+    for altered in ('我的算式不是600除以5。','我的算式是600除以5？','我的算式是600除以5，我不确定。',
+                    '妈妈教我600除以5。','我改成了600除以5。','我的算式是600除以50。'):
+        assert parse_assessment(verdict, {'1':TASK}, {'1':altered})['status'] == 'uncertain'
 
 
 @pytest.mark.parametrize('wrong', ['240÷3=81米每分钟。', '我写的是240除以3，等于81米每分钟。'])
@@ -57,12 +84,14 @@ def test_assessment_sends_only_bound_task_and_current_text_with_two_authority_ch
     assert authorized == ['before', 'after'] and saved[-1][0][1] == 'completed'
 
 
-@pytest.mark.parametrize('failure', ['network', 'revoked'])
+@pytest.mark.parametrize('failure', ['network', 'revoked', 'interrupted'])
 def test_failed_or_revoked_review_never_supplies_credit(failure):
     saved = []
     async def complete(request):
         if failure == 'network':
             raise ModelResponseError('MODEL_HTTP_503')
+        if failure == 'interrupted':
+            raise asyncio.CancelledError()
         return ModelResult(content=result(), provider='deepseek', model='synthetic', latency_ms=3)
     def after():
         raise TutorDispatchRevokedError()
@@ -73,7 +102,7 @@ def test_failed_or_revoked_review_never_supplies_credit(failure):
     if failure == 'network':
         assert asyncio.run(assess(**args))['status'] == 'uncertain'
     else:
-        with pytest.raises(TutorDispatchRevokedError):
+        with pytest.raises(asyncio.CancelledError if failure == 'interrupted' else TutorDispatchRevokedError):
             asyncio.run(assess(**args))
     assert saved == ['failed']
 

@@ -148,10 +148,13 @@ def test_current_parent_report_and_frozen_mail_share_the_observation_and_next_st
             _row, combined = _inspect_in_connection(c, family['telemetry'], combined_id, SYNTHETIC_KEY)
         _, text, html = render_message(family['formal'])
         assert all(progress['observation'] in body and progress['next_step'] in body for body in (text, html))
+        assert all(progress['parent_action'] in body for body in (text, html))
         _, minimal, _ = render_message(family['formal'], 'minimal')
         assert progress['observation'] not in minimal and progress['next_step'] not in minimal
+        assert progress['parent_action'] not in minimal
         combined_text = daily_report_combined_delivery._render(combined, 'standard')[1]
         assert progress['next_step'] in combined_text and PRIVATE_TOPIC not in combined_text and WORDS not in combined_text
+        assert progress['parent_action'] in combined_text
         install(family)
         monkeypatch.setattr(notification_channels, '_admit_external_delivery_budget', lambda: None)
         with sink() as smtp:

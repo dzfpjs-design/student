@@ -11,26 +11,70 @@ INSTRUCTIONS = {
 }
 
 
-def _strategy(skill):
+def strategy(skill):
     # Compare a specific teaching move with the next recorded attempt only.
     # There is no basis to call the previous method the cause of a result.
     if skill['next_action'] not in {'probe', 'scaffold'}:
         return None
-    if skill['prerequisite_probes']:
+    if skill.get('prerequisite_probes'):
         return 'check_prerequisite'
+    if skill.get('signal') == 'delayed_difficulty':
+        return 'reconstruct'
+    if skill.get('signal') in {'unknown_support', 'mixed_together'}:
+        return None
+    history = skill.get('method_observations', [])
+    if history and history[-1].get('ref') in skill.get('last_checked', ()) and history[-1]['subsequent_result'] in {
+            'assisted', 'incorrect', 'partial'}:
+        return 'concrete_example' if history[-1]['method'] in ('table','diagram') else 'show_relationship'
+    if skill.get('signal') == 'repeated_difficulty':
+        return 'isolate_step'
     if skill['state'] == 'mixed':
         return 'contrast_steps'
-    history = skill['method_observations']
-    if history and history[-1]['subsequent_result'] in {'assisted', 'incorrect', 'partial'}:
+    if (not skill.get('last_checked') and history and
+            history[-1]['subsequent_result'] in {'assisted', 'incorrect', 'partial'}):
         return 'switch_representation'
     return None
 
 
 ADAPTATIONS = {
+    'reconstruct': '先不给公式或提示，用更短的新情境让孩子自己找出第一步。只在她卡住后对照前一次正确思路，不断言她忘了。',
+    'isolate_step': '把容易混淆的两个环节拆开。只核对最早一个尚不确定的决定，暂时去掉后面的计算或书写负担。',
+    'concrete_example': '从图表换成一个熟悉的具体情境，用实物或生活中的动作说明这一步，只问一个问题。',
+    'show_relationship': '换成标清对应关系的图表或对照板书，留出卡住的那一处让孩子自己补。',
     'switch_representation': '上次引导后仍需帮助或只完成了一部分。不要照搬上次讲法，换一种表示，只处理那一个卡点。',
     'contrast_steps': '同一能力曾有不同表现。让孩子比较两种情境里第一步的不同，不要重讲她已能完成的部分。',
     'check_prerequisite': '先把本题用到的一项前置关系单独拿出来核对，依据当前题和可用资料选取。不要预设孩子不会。',
 }
+
+_CHANGES = {
+    'delayed_difficulty': '以前曾独立答对，隔后换题又遇到困难。还要区分记忆和新情境的影响。',
+    'repeated_difficulty': '在不同题目或不同课次中反复需要帮助或未能答对，具体原因还待核对。',
+    'independent_after_help': '前一次有帮助，这次已能独立答对。还要看隔天换题的表现。',
+    'independent_after_error': '前一次没有完全答对，这次已能独立答对。',
+    'guided_step': '跟着示范已经能做这一步，独立完成还需核对。',
+    'mixed_together': '同一批作答表现不同，暂时无法判断先后变化。',
+    'delayed_success': '到期换题时独立答对了。',
+    'transfer_success': '在需要迁移的方法题中独立答对了。',
+}
+
+_PARENT = {
+    'delayed_difficulty': '先遮住旧解法，请孩子说第一步。记下她需要哪一句提示才能继续。',
+    'repeated_difficulty': '请孩子指出从哪一步开始需要帮忙，留住那一行原答，先别替她改。',
+    'unknown_support': '确认这次哪些步骤是孩子自己完成的，哪些有提示。',
+    'guided_step': '先收起示范，让孩子自己做一道不同数据的题，只观察第一步。',
+    'needs_support': '请孩子说出自己能做的最后一步，下一步再给一个小提示。',
+    'no_judgment': '这次还没有明确作答，等孩子自己试过再判断。',
+    'mixed_together': '只挑一道有分歧的题，请孩子从第一步说起，先不提醒。',
+}
+
+
+def family_guidance(skill):
+    """Only fixed, non-identifying text may enter an approved report."""
+    signal = skill.get('signal')
+    if not signal:
+        return {}
+    return {'parent_action': _PARENT.get(signal, '先让孩子独立尝试，下次换情境时听她说为什么选这个方法。'),
+            **({'change': _CHANGES[signal]} if signal in _CHANGES else {})}
 
 
 def for_notes(c, child_id, subject, notes):
@@ -47,7 +91,7 @@ def for_notes(c, child_id, subject, notes):
     action = skill['next_action']
     if action not in INSTRUCTIONS or skill['state'] == 'observed_only':
         return None
-    choice = _strategy(skill)
+    choice = strategy(skill)
     return {'action': action, 'basis': skill['source_version'], **({'strategy': choice} if choice else {})}
 
 

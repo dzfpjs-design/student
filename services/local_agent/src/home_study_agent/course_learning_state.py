@@ -1,5 +1,6 @@
 """Select teaching and paper-practice moves for approved goals in one course day."""
 from datetime import datetime, timezone
+from .learner_teaching_policy import strategy
 
 # Only authored teaching instructions and approved curriculum labels leave the
 # device. A learner's quotes, paper, note contents and source IDs stay local.
@@ -16,6 +17,20 @@ OPENING = {
     'vary': '这轮直接给一道不同情境的新题，请孩子独立作一个关键决定。讲述和板书只给条件和这个任务，等孩子先尝试。',
     'delayed_review': '这轮直接给一道隔后复测的新题，换情境，请孩子独立作一个关键决定。讲述和板书都将方法和答案留给孩子。',
 }
+
+
+_PROMPTS = {
+    'reconstruct': '先换一个更短的情境，只问第一步，题干里先不给公式或方法。',
+    'isolate_step': '拆开容易混在一起的两个环节，只核对先做的那一步。',
+    'check_prerequisite': '先用一个小问题检查本题需要的前置关系，先不把困难归因到它。',
+    'contrast_steps': '换一对只有一个条件不同的例子，请孩子判断第一步有什么变化。',
+    'concrete_example': '换一个生活中的具体例子，只保留要判断的那一步。',
+    'show_relationship': '改用对应关系表，在需要孩子判断的位置留空。',
+}
+
+
+def instruction(row):
+    return _PROMPTS.get(row.get('strategy'), MOVES[row['action']][0])
 
 
 def choices(c, *, child_id, subject, goals, as_of=None):
@@ -40,16 +55,20 @@ def choices(c, *, child_id, subject, goals, as_of=None):
             continue
         if action == 'delayed_review' and skill.get('next_review_at'):
             due = datetime.fromisoformat(skill['next_review_at'].replace('Z', '+00:00'))
-            now = datetime.fromisoformat(as_of) if as_of else datetime.now(timezone.utc)
+            now = datetime.fromisoformat(as_of.replace('Z', '+00:00')) if as_of else datetime.now(timezone.utc)
             if due > now:
                 continue
         if ident not in matched or skill['last_at'] > matched[ident]['at']:
+            adaptation = strategy(skill)
             matched[ident] = {'node_id': ident, 'title': eligible[ident]['title'],
+                              'evidence_version': skill['source_version'],
+                              **({'strategy': adaptation} if adaptation in _PROMPTS else {}),
                               'action': action, 'at': skill['last_at'], 'basis': skill['summary']}
-    selected = sorted(matched.values(), key=lambda item: PRIORITY.index(item['action']))
+    selected = sorted(matched.values(), key=lambda item: (
+        item.get('strategy') not in {'reconstruct', 'isolate_step', 'check_prerequisite'}, PRIORITY.index(item['action'])))
     # One or two focused decisions fit a real lesson. Extra goals retain their ordinary coverage.
-    return [{k: row[k] for k in ('node_id', 'title', 'action', 'basis')} for row in selected[:2]]
+    return [{k:v for k,v in row.items() if k != 'at'} for row in selected[:2]]
 
 
 def family_view(focus):
-    return [{'title': row['title'], 'basis': row['basis'], 'instruction': MOVES[row['action']][0]} for row in focus]
+    return [{'title': row['title'], 'basis': row['basis'], 'instruction': instruction(row)} for row in focus]

@@ -466,6 +466,45 @@ def _formula_reading(text, key):
     return re.sub(r'(?<=\d)[xX](?=\d)', '*', key(text)).translate(_ARITHMETIC_TYPOGRAPHY)
 
 
+def hold_answer_reading(work, reason):
+    """Keep the original transcript and its physical location, never pick an answer by vote."""
+    work.update(reading_conflict=True, review_required=True)
+    work.setdefault('reading_review_reason', reason)
+    if work.get('binding') == 'question':
+        if type(work.get('number')) is int:
+            work['region_question'] = dict(number=work['number'], section=work.get('section', ''))
+        work.update(binding='page_only', number=None, section='')
+        work.pop('binding_basis', None)
+
+
+def hold_changed_answer_rows(works, sources, *, key):
+    """Two whole readings of the same numbered answer slot may reflect editing or OCR drift.
+
+    This veto does not transfer an answer between frames, including frames where
+    the printed question is occluded. Separate exercises and rows stay separate.
+    """
+    slots = {}
+    for work in works:
+        if (work.get('binding') != 'question' or type(work.get('number')) is not int
+                or work.get('region_scope') != 'ocr_line' or not work.get('_location')):
+            continue
+        sha = sources[work['source_id']].get('frame_sha256')
+        if isinstance(sha, str) and re.fullmatch('[a-fA-F0-9]{64}', sha):
+            slot = work.get('section', ''), work['number']
+            slots.setdefault(slot, []).append((sha.lower(), work, _formula_reading(work['text'], key)))
+    for rows in slots.values():
+        for i, (sha, work, reading) in enumerate(rows):
+            x, y, w, h = work['_location']
+            for other_sha, other, other_reading in rows[:i]:
+                if sha == other_sha or reading == other_reading:
+                    continue
+                a, b, u, v = other['_location']
+                overlap = max(0, min(x+w, a+u)-max(x, a)) * max(0, min(y+h, b+v)-max(y, b))
+                if overlap >= .75 * max(w*h, u*v):
+                    hold_answer_reading(work, 'changed_between_frames')
+                    hold_answer_reading(other, 'changed_between_frames')
+
+
 def _compare_independent_frames(source_id, reading, position, reference_lanes, sources, key):
     image_hash = sources[source_id]['frame_sha256'].lower()
     agreeing_by_image_hash = {}

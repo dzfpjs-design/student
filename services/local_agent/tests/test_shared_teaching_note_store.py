@@ -113,6 +113,25 @@ def test_new_class_proposes_one_current_subject_check_and_preserves_differences(
         assert get(c,'开始上数学课',child='student-b',sid='other') == []
         assert list(notes.cloud_notes(result)[0]) == list(notes.FIELDS)
 
+def test_due_new_problem_precedes_a_new_topic_unless_child_asks_for_last_lesson(lesson_db):
+    from datetime import datetime, timedelta, timezone
+    with connect(lesson_db) as c:
+        turn(c,'due','old','我自己算出了半径。')
+        schedule = notes.independent_review_schedule(c, child_id='student-a', subject='数学', consulted=[],
+                    now=datetime.now(timezone.utc)-timedelta(days=3))
+        row = c.execute("SELECT output_envelope_json FROM tutor_turn WHERE turn_id='due'").fetchone()
+        env = dict(json.loads(row[0]), independent_practice_result={'status':'correct', **schedule})
+        c.execute("UPDATE tutor_turn SET output_envelope_json=? WHERE turn_id='due'", (json.dumps(env),))
+        due = put(c,'due','old','半径的求法','我自己算出了半径')
+        turn(c,'later','old','二次函数的图像怎么画？')
+        recent = put(c,'later','old','二次函数的图像','只看过示范')
+        c.execute("UPDATE daily_session SET status='completed' WHERE session_id='old'")
+        c.execute("UPDATE daily_session SET status='active' WHERE session_id='new'")
+    with connect(lesson_db) as c:
+        assert get(c,'开始上数学课')[0]['note_id'] == due
+        assert get(c,'接着上次数学课讲')[0]['note_id'] == recent
+
+
 def test_authority_change_blocks_cross_session_replay_and_dependency(lesson_db):
     with connect(lesson_db) as c:
         turn(c,'circle','old','圆中的最值需要用哪个模型？')

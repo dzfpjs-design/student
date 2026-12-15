@@ -341,6 +341,8 @@ EVENTS = EVENTS.union(('structured_event', 'document.capture.frame_deferred', 'v
 REASON_CODES = REASON_CODES.union(('quiet_not_verified','source_or_close_unknown'))
 ENUMS['reason'] = ENUMS['reason'].union(('transient_occlusion',))
 EVENTS = EVENTS.union(('document.capture.frame_state', 'document.capture.ocr_pending'))
+EVENTS = EVENTS.union(('document.monitor.exposure',))
+ENUMS['exposure_status'] = frozenset(('unsupported', 'adjusted', 'ignored', 'failed', 'restored', 'restore_failed', 'manual_override'))
 EVENTS = EVENTS.union(('document.monitor.frame_state', 'document.monitor.frame_stalled', 'document.monitor.ocr_started', 'document.monitor.ocr_pending',
     'document.monitor.ocr_result', 'document.monitor.ocr_discarded', 'document.monitor.ocr_retry_considered',
     'document.monitor.revision_saved', 'document.monitor.revision_inflight_interrupted', 'document.monitor.revision_historical',

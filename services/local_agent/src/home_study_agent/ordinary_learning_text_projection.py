@@ -317,7 +317,8 @@ def _tutor_call_matches(c, tutor, model, envelope):
         return False
     receipt = envelope.get('guided_practice_result' if guided else 'independent_practice_result')
     source = envelope.get('ordinary_followup_source')
-    versions = ('guided_reply_v1',) if guided else ('independent_reply_v2', 'independent_reply_v3')
+    versions = ('guided_reply_v1', 'guided_reply_v2') if guided else (
+        'independent_reply_v2', 'independent_reply_v3', 'independent_reply_v4')
     valid = (model['purpose'] == TUTOR_INDEPENDENT_REPLY and model['prompt_version'] in versions
             and model['verification_status'] == tutor['verification_status'] == 'formative_task_answer_checked'
             and model['safety_status'] == tutor['safety_status'] == 'passed'

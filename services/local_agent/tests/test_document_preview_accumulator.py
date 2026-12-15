@@ -32,12 +32,13 @@ def raw_frame(index, entries, move):
     """Render the reported text inside its actual source boxes, then move both."""
     image = np.full((1600, 1600, 3), 248, dtype=np.uint8)
     height, width = image.shape[:2]
-    for text, x, y in entries:
+    for text, x, y, *size in entries:
+        radius = size[0] if size else .086
         (text_width, text_height), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 1.2, 2)
         tile = np.full((text_height + baseline + 8, text_width + 8, 3), 248, dtype=np.uint8)
         cv2.putText(tile, text, (4, text_height + 4), cv2.FONT_HERSHEY_SIMPLEX, 1.2,
                     (10, 10, 10), 2, cv2.LINE_AA)
-        left, right = (round(value * (width - 1)) for value in (x - .086, x + .086))
+        left, right = (round(value * (width - 1)) for value in (x - radius, x + radius))
         top, bottom = (round(value * (height - 1)) for value in (y - .012, y + .012))
         image[top:bottom + 1, left:right + 1] = cv2.resize(tile, (right - left + 1, bottom - top + 1))
     source = np.array([[0., 0.], [1., 0.], [0., 1.]])
@@ -71,9 +72,10 @@ def cpu_observations(monkeypatch):
     def recognize(_, image, route):
         height, width = image.shape[:2]
         lines = []
-        for text, x, y in received['entries']:
-            corners = [(x - .086, y - .012), (x + .086, y - .012),
-                       (x + .086, y + .012), (x - .086, y + .012)]
+        for text, x, y, *size in received['entries']:
+            radius = size[0] if size else .086
+            corners = [(x - radius, y - .012), (x + radius, y - .012),
+                       (x + radius, y + .012), (x - radius, y + .012)]
             points = [received['move'](*point) * (width - 1, height - 1) for point in corners]
             box = [[int(round(x)), int(round(y))] for x, y in points]
             lines.append({'text': text, 'confidence': .98, 'box': box, 'kind': 'printed'})
@@ -221,6 +223,29 @@ def test_http_rejects_same_token_wrong_alignment_template_and_chain_drift(tmp_pa
         assert duplicate_heading.status_code == 200
         assert duplicate_heading.json()['page_draft']['reason'] == 'insufficient_anchors'
         assert duplicate_heading.json()['page_draft']['anchor_preview_id'] is None
+
+
+def test_registered_writing_tracks_fill_occlusion_and_correction_without_carrying_into_next_page(tmp_path, cpu_observations):
+    with client_for(tmp_path) as client:
+        root, _, generation = start_homework(client)
+        route = root + '/previews'
+        def read(text, radius, index, token=PAGE):
+            response, _ = upload(client, route, generation, cpu_observations,
+                                 ANCHORS + [(text, .12 + radius, .69, radius)], index, token=token)
+            assert response.status_code == 200, response.text
+            draft = response.json()['page_draft']
+            assert draft['merged'] == (index not in (81,86))
+            return {line['text']:(line['status'], line['conflict']) for line in draft['lines'] if '=' in line['text']}
+        assert read('24+12=', .060, 81) == {'24+12=':('current',False)}
+        assert read('24+12=36', .085, 82) == {'24+12=36':('current',False)}
+        assert read('24+12=', .060, 83) == {'24+12=':('current',False),'24+12=36':('historical',False)}
+        assert read('24+12=36', .085, 84) == {'24+12=36':('current',False)}
+        assert read('24+12=37', .085, 85) == {'24+12=36':('historical',True),'24+12=37':('current',True)}
+        assert read('24+12=30', .085, 86, ANOTHER_PAGE) == {'24+12=30':('current',False)}
+    with client_for(tmp_path) as restarted:
+        history = restarted.get(route).json()['items']
+        assert any({line['text'] for line in item['page_draft']['lines'] if line['conflict']} ==
+                   {'24+12=36','24+12=37'} for item in history)
 
 
 def test_answer_revisions_across_regions_keep_fixed_anchor_and_history(tmp_path, cpu_observations):

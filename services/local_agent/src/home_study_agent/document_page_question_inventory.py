@@ -678,7 +678,7 @@ def _bind_response_rows(works, questions, sources, confirmed_page):
                    and _key(q['question_text']) == prompt]
         if len(matches)==1:
             work.update(binding='question',number=matches[0]['number'],section=matches[0]['section'])
-    from .document_answer_regions import corroborate_answer_locations, locate_review_work
+    from .document_answer_regions import corroborate_answer_locations, hold_changed_answer_rows, locate_review_work
     for sid, source in sources.items():
         local_work = [w for w in works if w['source_id']==sid]
         locate_review_work(source['result'], sid, local_work, questions, confirmed_page=confirmed_page,
@@ -689,6 +689,7 @@ def _bind_response_rows(works, questions, sources, confirmed_page):
             _bind_reread_segment(work, segment)
     if confirmed_page is True:
         corroborate_answer_locations(works, questions, sources, key=_key, strip_heading=_strip_head, printed_number=_printed_number)
+    hold_changed_answer_rows(works, sources, key=_key)
     for work in works:
         focus = work.pop('_review_focus', None)
         if focus and (focus['component'] != 'unit' or work.get('disputed_component') == 'unit'
@@ -702,10 +703,10 @@ def _bind_response_rows(works, questions, sources, confirmed_page):
         tuple(e['text'] for e in p.get('source_line_readings', [])),
         tuple(e['text'] for e in p.get('alternative_readings', [])),
         (p.get('notation_reread') or {}).get('text'), tuple((p.get('operator_reread') or {}).get('alternate_symbols', [])),
-    ))
+    ), sources=sources)
 
 
-def _group_observations(rows, key_for):
+def _group_observations(rows, key_for, *, sources=None):
     # Only coalesce unique same-position readings. Repeated answers on two
     # different exercises must remain associated with their own observations.
     grouped = defaultdict(list)
@@ -716,6 +717,14 @@ def _group_observations(rows, key_for):
                 and _near(row.get('_location'), r.get('_location'))]
         if len(same) == 1:
             same[0]['source_ids'].extend(row['source_ids'])
+            if sources is not None:
+                # Each cloud crop is prepared in its own frame's coordinates.
+                # Never project a different frame's readback onto the first box.
+                sid = row['region_source_id']
+                same[0].setdefault('additional_regions', []).append({
+                    'source_id': sid, 'frame_sha256': sources[sid].get('frame_sha256'),
+                    **{k: row[k] for k in ('region', 'source_line_region', 'source_line_readings') if k in row},
+                })
         else:
             candidates.append(row)
             ordered.append(row)
@@ -776,6 +785,48 @@ def _record_partial(partials, source, section, number, text, box, missing, start
     partials.append(dict(_location=location,partial_id=identity, number=number, section=section, observed_text=text.strip(),
                          missing=sorted(set(missing)), source_ids=[sid], region_source_id=sid,
                          region=dict(zip(('x','y','width','height'),box)) if box else None))
+
+
+def _record_orphan_prompt(partials, source, section, text, block, by_text):
+    """Keep the visible subquestion, not the answer, or a guessed parent number."""
+    first = text.splitlines()[0]
+    end = _QEND.search(first)
+    if not end or end.end() > _MAX_PROMPT or _SOLUTION.search(first[:end.end()]):
+        return False
+    _, _, box, clear = _fragment_rows(first, by_text, block)[0]
+    if not box or not clear or not _near(box, _box(block.get('bbox_xywh'))):
+        return False
+    if any(r.get('local_reread_conflict') for r in by_text.get(first, [])):
+        return False
+    # Do not claim the whole rectangle if the detector also saw the answer.
+    crop = None if first[end.end():].strip() else box
+    _record_partial(partials, source, section, None, first[:end.end()], crop,
+                    ['orphan_subquestion'], 0, end.end())
+    return True
+
+
+def _orphan_already_seen(part, questions, sources):
+    """A separate, complete exercise can explain an earlier clipped view.
+
+    Never manufacture a numbered exercise by joining a stem to an orphan.
+    Require the full exercise to contain the same unique printed line at
+    the same position. A matching phrase on a neighbouring exercise is not enough.
+    """
+    text = part['observed_text']
+    matches = [q for q in questions if q['number'] is not None and q['section'] == part['section']
+               and text in q['question_text'].splitlines()]
+    if len(matches) != 1 or not part.get('_location'):
+        return False
+    for sid in matches[0]['source_ids']:
+        if sid in part['source_ids']:
+            continue
+        source = sources[sid]['result']
+        size = _frame_size(source)
+        rows = [row for row in source.get('lines') or [] if isinstance(row,dict) and row.get('text') == text]
+        if size and len(rows) == 1 and (box := _line_box(rows[0])):
+            if _near(part['_location'], tuple(v / size[i%2] for i,v in enumerate(box))):
+                return True
+    return False
 
 
 def _layout_breaks(contained, all_boxes, size):
@@ -1056,7 +1107,8 @@ def _read_source(source, course, events, partials):
             if current is not None and column != current_column:
                 finish()
             if current is None:
-                events.add(('orphan_subquestion',None,section))
+                if not _record_orphan_prompt(partials, source, section, text, block, by_text):
+                    events.add(('orphan_subquestion',None,section))
             else:
                 _,_,parts,boxes,flags=current
                 if int(part[1])!=len(parts) or not good or not _TERMINAL.search(text):
@@ -1080,7 +1132,9 @@ def _read_source(source, course, events, partials):
                          and not _NEXT_NUMBER.search(body)) else ['boundary']
             current_column=column
             current=(num,section,[text],[box],flags)
-        elif kind=='fragment' or explicit_example:
+        elif (kind=='fragment' or explicit_example
+              or (kind=='question' and good and not head and _QEND.search(text)
+                  and not re.search(r'[=＝]', text))):
             fragment_items=_fragment_readings(source,section,block,by_text,partials,explicit_example)
             items.extend(fragment_items)
             handled = sum(len(_QEND.findall(r['question_text'])) for r in fragment_items)
@@ -1187,6 +1241,12 @@ def inventory_page_questions(sources, *, expected_count=None, expected_question_
         events.add(('expected_count_mismatch',None,''))
     if expected and (numbers!=expected or len(numbers)!=len(questions)):
         events.add(('expected_numbers_mismatch',None,''))
+    if parent_confirmed_physical_page is True:
+        partials = [p for p in partials if 'orphan_subquestion' not in p['missing']
+                    or not _orphan_already_seen(p,questions,work_sources)]
+    for part in partials:
+        if 'orphan_subquestion' in part['missing']:
+            events.add(('orphan_subquestion',None,part['section']))
     pending=[dict(reason=r,number=n,section=s) for r,n,s in sorted(events,key=lambda e:(e[0],e[1] or 0,e[2]))]
     for part in partials:
         measures = part.pop('_layout',None)

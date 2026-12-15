@@ -265,11 +265,15 @@ export function extractDocumentFrameFeatures(image: Pick<ImageData, 'data' | 'wi
     if (luminance >= 135 && colorSpread <= 70) {
       paper += 1
       cellPaper[cell] += 1
-    } else if (luminance >= 30 && luminance < 135 && colorSpread <= Math.max(24, luminance * .38)) {
+    } else if (luminance >= 12 && luminance < 135 && colorSpread <= Math.max(24, luminance * .38)) {
       // At low gain a small colour cast dominates the luminance. Only the
       // preview may use this wider band, never the whole-page paper gate.
       if (luminance >= 45 && colorSpread <= luminance * .38) dimNeutral += 1
-      cellPaper[cell] += 1
+      // At low gain only locally smooth background counts towards paper.
+      // Otherwise fixed sensor noise can look like the same ink every tick.
+      const pixel = y * image.width + x
+      if (luminance >= 45 || (x > 0 && y > 0 && Math.abs(contentPixels[pixel - 1] - luminance) < 3
+          && Math.abs(contentPixels[pixel - image.width] - luminance) < 3)) cellPaper[cell] += 1
     }
     if (red > 70 && green > 35 && blue > 20 && red > green * 1.08 && red > blue * 1.18 && Math.max(red, green, blue) - Math.min(red, green, blue) > 18) skin += 1
     samples += 1
@@ -364,7 +368,8 @@ function documentInk(pixels: Uint8Array, width: number, height: number, samples:
 function fineStrokeAt(pixels: Uint8Array, i: number, along: number, across: number) {
   const side = Math.min(pixels[i - across], pixels[i + across])
   const j = i + along
-  return side >= 27 && side - pixels[i] >= 10 && Math.min(pixels[j - across], pixels[j + across]) - pixels[j] >= 10
+  const contrast = Math.max(4, Math.min(10, side * .21))
+  return side >= 11 && side - pixels[i] >= contrast && Math.min(pixels[j - across], pixels[j + across]) - pixels[j] >= contrast
 }
 
 function darkStrokeAt(pixels: Uint8Array, center: number, along: number, across: number): boolean {

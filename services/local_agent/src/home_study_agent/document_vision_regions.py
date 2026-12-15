@@ -30,6 +30,13 @@ def compact(text):
     return ''.join(normalize('NFC', text).translate(str.maketrans('（）＝＋－．','()=+-.')).split())
 
 
+def transcription_key(text):
+    # A gap between two digit groups can be the boundary between answers.
+    # Preserve it for comparison even though the approximate crop search uses
+    # a whitespace-free form.
+    return tuple(compact(part) for part in re.split(r'(?<=\d)\s+(?=\d)', text))
+
+
 
 def _subject_headings(text):
     return [subject for subject in SUBJECTS if re.search(
@@ -640,7 +647,7 @@ def parse(body, sheet, names, *, isolated_gap=False):
                        question_number=None, subject=None)
             rows.append(row)
             continue
-        repeated_from_other_row = photo and rival != local and rival in local_readings
+        repeated_from_other_row = rival != local and rival in local_readings
         if repeated_from_other_row or vis=='unreadable' or similar<.55 or len(rival)>len(local)+max(2,len(local)//5):
             reading, status = '', 'unreadable'
         elif partial or vis=='partial':
@@ -651,8 +658,10 @@ def parse(body, sheet, names, *, isolated_gap=False):
             else:
                 status = 'partial'
         else:
-            status = 'agrees' if local==rival else 'conflicts'
+            status = 'agrees' if transcription_key(row['local_text']) == transcription_key(reading) else 'conflicts'
         subjects = set(_subject_headings(row['local_text'])).intersection(_subject_headings(reading))
+        if row['role']=='work' and (status != 'agrees' or row.get('local_disputed')):
+            row['question_number'] = None
         if row['role']=='printed' and _printed_number(reading)!=row['question_number']:
             row['question_number'] = None
         row.update(reading=reading,status=status,subject=next(iter(subjects)) if row['role']=='printed' and len(subjects)==1 else None)

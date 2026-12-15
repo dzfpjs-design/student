@@ -849,7 +849,9 @@ class LearningStateService:
                                              _formal_projections=context['projections'])
             # The parent view needs the learning step and its basis. Source IDs,
             # receipts, raw answers and provider records remain in the local store.
+            from .learner_teaching_policy import family_guidance
             progress = [{
+                **family_guidance(skill),
                 'subject': skill['subject'], 'topic': skill['topic'], 'observation': skill['summary'],
                 'next_step': skill['action_summary'], 'probe': skill['next_probe'],
                 'recorded_days': skill['counts']['distinct_days'], 'distinct_tasks': skill['counts']['distinct_tasks'],

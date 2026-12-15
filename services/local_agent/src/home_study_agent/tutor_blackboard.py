@@ -70,21 +70,42 @@ def independent_task_instruction():
         '只对孩子说“你”，不要转述教师指令。'
         '辨认含义、解释关系、独立列式、计算结果是不同的任务。保留要辨别的动作，可换数据或情境。'
         '换题时保留技能和它所需的材料。要解释一个表示，就给出该表示，把解释留给孩子。'
-        '即使旧计划写着“分别”辨认多个量、词或步骤，也只挑其中一个最能区分困难的对象，本轮不问第二个。'
+        '如果要辨认多个量的先后或对应关系，优先让孩子用一个式子或一种表示交出这个关系。'
+        '若目标是单独辨认一个对象，就只问它。其他并列目标只挑其中最能区分困难的一项。'
+        '保留新情境中的所求目标或判断标准。不能只给几个数就问哪个量被分，缺少所求时同一组数能问出不同问题。'
         '给出真实情境中的事实；把事实对应到待检验概念的判断留给孩子，不在题干中预先给它贴上答案标签。'
         '保持原有年级、知识范围和难度，不引入另一学段的术语、换算或附加考点。'
         'given只写新情境的已知事实，不照抄原题。task只写一个动词带一个对象，不能用“并、再、然后”追加要求。'
         '如果记录中只核对过一个动作而原卡点还有未查部分，优先检查未查部分，已经会的可以作为已知。'
+        '列式时只说“请列式求某个量”，别在task或given里先说运算顺序、运算符或所需公式。'
         '要辨认关系时不能先给出正确关系让孩子复述。要解释现成表示时则直接给出表示，不要求先写它。'
         '只输出JSON：{"teaching_move":"independent_attempt","independent_check":{"given":"已知条件",'
         '"task":"一个动作"}}。程序将原样朗读并排成板书。不要另写blackboard、讲解、示范或答案。'
     )
 
 
-def _one_prompt(task):
+_ACTION = (r'(?:说|讲|解释|说明|列式|列出|写|抄|算(?!式)|回答|指出|告诉|求出|画|读出|念|填|圈|选|标|判断|'
+           r'找出|描述|比较|证明|举例|约分|化简|换算|翻译|拼读|背诵|举出|归纳|总结)')
+_APPENDED_ACTION = re.compile(
+    r'(?:并且?|然后|再|接着|接下来|还要|顺便|另外|同时|最后|[，,；;。！](?=请|你|能|帮我|给我|跟我|说说|解释|写出))'
+    r'[,，：:、]?(?:请你?|试着|试试|能不能|可不可以|你|能|来|自己|帮我|给我|跟我|向我|和我|对我|再|也|用一句话|用自己的话|简单地?){0,6}'
+    + _ACTION)
+
+
+def _single_task(task):
     # A single question mark can hide a second request after it. Do not cut
     # the sentence automatically; the omitted part may contain a condition.
-    return not re.search(r'[？?]\s*\S|(?:并且?|然后|再|还要|顺便)(?:请你?|试着)?(?:说|讲|解释|列式|写|算|回答|指出|告诉|求出|画)', task)
+    compact = ''.join(task.split())
+    if re.search(r'[？?].', compact):
+        return False
+    for action in _APPENDED_ACTION.finditer(compact):
+        earlier = compact[:action.start()]
+        if re.search(r'(?:不用|不必|不要|无需|无须|别|不需要)$', earlier):
+            continue
+        if re.search(_ACTION + r'|哪个|几份|多少|什么|哪里|为什么|哪一', earlier):
+            return False
+    return not re.search(r'\b(?:write|say|tell|calculate|find|explain|draw)\b.*\b(?:and|then|also)\s+'
+                         r'(?:please\s+)?(?:write|say|tell|calculate|find|explain|draw)\b', task, re.I)
 
 
 def scaffold_presentation(content, subject, hint_level):
@@ -98,7 +119,7 @@ def scaffold_presentation(content, subject, hint_level):
         if (isinstance(demo, str) and 6 <= len(demo.strip()) <= 180 and not re.search(r'[？?\x00-\x1f]', demo)
                 and isinstance(task, str) and 2 <= len(task.strip()) <= 180 and not re.search(r'[\x00-\x1f]', task)
                 and len(demo.strip()) + len(task.strip()) + 1 <= 280
-                and _one_prompt(task) and demo.strip() != task.strip()):
+                and _single_task(task) and demo.strip() != task.strip()):
             demo, task = _clean_text(demo, 180), _clean_text(task, 180)
             spoken = demo + ('' if demo[-1] in '。！.!' else '。') + task
             representation = step.get('representation', {'kind': 'text', 'text': demo})
@@ -116,6 +137,19 @@ def scaffold_presentation(content, subject, hint_level):
     return message, build_degraded_presentation(message, subject, hint_level, 'scaffold_missing'), False, False
 
 
+def _supplied_setup(given, task):
+    """Do not count copying a verbal formula as independent selection of a relation."""
+    if not re.search(r'列(?:出|个|一[个道])?(?:算|等|方程)?式|(?:写|用|说|列).{0,40}(?:算式|式子|表达式|等式|方程)', task):
+        return False
+    formula = re.compile(r'[\u4e00-\u9fff\d)A-Za-z](?:除以|乘以|加上|减去|[÷×])(?=[\u4e00-\u9fff\d(A-Za-z])')
+    if formula.search(''.join(task.split())):
+        return True
+    # "又加上三本书" can describe a real event. Block a worked setup
+    # supplied with the givens only if it is a formula or a method cue.
+    facts = ''.join(given.split())
+    return bool(formula.search(facts) and re.search(r'[÷×=＝]|(?:应当|应该|只需|公式|算法|提示|先用|可以用)', facts))
+
+
 def interactive_presentation(content, subject, hint_level, *, require_attempt=False):
     """Only the givens and the unsolved task can reach speech or the board for a practice turn."""
     try:
@@ -130,7 +164,7 @@ def interactive_presentation(content, subject, hint_level, *, require_attempt=Fa
         given, task = attempt['given'], attempt['task']
         if (isinstance(given, str) and len(given) <= 160 and isinstance(task, str) and 2 <= len(task.strip()) <= 120
                 and not re.search(r'[\x00-\x1f]', given + task) and not re.search(r'[？?]', given)
-                and len(re.findall(r'[？?]', task)) <= 1):
+                and _single_task(task) and not (subject == '数学' and _supplied_setup(given, task))):
             given, task = given.strip(), task.strip()
             board_blocks = ([{'kind': 'text', 'text': given}] if given else []) + [{'kind': 'question', 'text': task}]
             spoken = given + ('。' if given and given[-1] not in '。！？.!?' else '') + task
@@ -434,6 +468,11 @@ def _clean_text(value: Any, limit: int) -> str:
         return ""
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
     text = re.sub(r"\s+", " ", text).strip()
+    # Never read a model's reference to its internal observation field aloud.
+    # Only strip the attribution before a direct report, not book titles or a
+    # student's own mathematical variables.
+    text = re.sub(r'(?:《(?:ob|observed|observation_quotes)》|【observation_quotes】|observation_quotes)'
+                  r'(?:里|中)[，, ]*(?=你(?:刚才|之前|上次)?(?:说|写|提到|问))', '', text, flags=re.I)
     return text[:limit]
 
 

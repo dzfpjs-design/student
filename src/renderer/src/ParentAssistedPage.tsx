@@ -32,6 +32,7 @@ type Page = {
   written_response_candidates?: (RowRevision & {
     text: string; basis: string; binding: string; binding_basis?: string; authorship?: string; number?: number | null
     reading_conflict?: boolean; notation_uncertain?: boolean; agreed_equation?: string; disputed_component?: 'unit'
+    reading_review_reason?: 'changed_between_frames' | 'cloud_disagreement'
     boundary_review?: { preceding_number: number; following_number: number }; region_question?: { number: number; section: string }; alternative_readings?: { text: string }[]
     source_line_readings?: { text: string }[]; region_source_id?: string; review_focus?: ReviewFocus; cloud_readings?: CloudReading[]; source_line_cloud_readings?: CloudReading[]
     notation_reread?: { text: string; original_symbol: string; alternate_symbol: string; review_required: boolean }
@@ -74,6 +75,7 @@ const pendingReasons: Record<string, string> = {
 }
 
 const missingParts: Record<string, string> = {
+  orphan_subquestion: '缺大题题干，请把题号、已知条件和这条小问一起拍入',
   question_start_unconfirmed: '请将题号和第一行题干一并拍入', missing_givens: '缺已知条件', question_end_not_seen: '缺问题末尾', layout_unresolved: '行的位置待核对',
   low_ocr_confidence: '部分字迹读不清', frame_edge: '文字在画面边缘', independent_frame_needed: '还需另一帧核对',
   ambiguous_boundary: '题目分界待核对', conflicting_readings: '不同帧的文字有出入', incomplete_question: '题干待补全',
@@ -295,7 +297,7 @@ function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; reque
   }
   page.partial_questions?.forEach((part,index) => {
     const id = part.region_source_id
-    if (id && page.preview_ids?.includes(id) && !part.cloud_readings?.length) mark(id,'printed',index)
+    if (id && page.preview_ids?.includes(id) && !part.cloud_readings?.length && !part.missing.includes('orphan_subquestion')) mark(id,'printed',index)
   })
   page.written_response_candidates?.forEach((line, index) => {
     const id = line.region_source_id
@@ -330,7 +332,9 @@ function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; reque
           {line.binding_basis === 'corroborated_work_sequence' && '的连续作答（多张画面的算式顺序、行位置和题目单位相符）'}
           {line.authorship === 'unverified' && ' · 书写者待核对'}
           {' · '}{line.basis === 'separate_ink' ? '按笔迹颜色识别' : '按书写位置识别'}
-          {line.reading_conflict && ' · 同一处笔迹有不同读数'}
+          {line.reading_conflict && (line.reading_review_reason === 'changed_between_frames'
+            ? ' · 同一位置前后读数不同，可能有改写，请对照原卷确认最后的写法'
+            : line.reading_review_reason === 'cloud_disagreement' ? ' · 云端和本机读数不同，请核对算式和题号' : ' · 同一处笔迹有不同读数')}
           {line.notation_uncertain && ' · 算式符号待核对'}</small>
         {line.agreed_equation && line.disputed_component === 'unit' && <small className="assisted-page-source">数与算符复读一致　{line.agreed_equation} · 单位待核对</small>}
         {line.notation_reread?.review_required && <small className="assisted-page-source">局部复读为 {line.notation_reread.text}，其中「{line.notation_reread.original_symbol}」也可能是「{line.notation_reread.alternate_symbol}」，请对照原卷确认。</small>}

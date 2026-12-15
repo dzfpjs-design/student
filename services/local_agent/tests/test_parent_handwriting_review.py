@@ -93,6 +93,67 @@ def test_parent_transcription_is_owned_versioned_reversible_and_separate_from_oc
             c.commit()
 
 
+def test_cloud_disagreement_on_secondary_frame_survives_restart_without_overwriting_parent(tmp_path, monkeypatch):
+    from uuid import uuid4
+    settings = Settings(data_dir=tmp_path,database_path=tmp_path/'second-frame.sqlite',
+                        maintenance_enabled=False, session_token=LOCAL['X-HSC-Session'])
+    def open_app():
+        return TestClient(create_app(settings),client=('127.0.0.1',4139))
+    with open_app() as client:
+        client.headers.update(LOCAL)
+        route, db, generation = start_homework(client)
+        headers = unlock(client, setup=True)
+        token, previews, regions = str(uuid4()), [], {}
+        for i, offset in enumerate([0,6]):
+            frame = source(str(i), [('question', '1. '+A+'\n24×12=288',False)])
+            for line in frame['result']['lines']:
+                for point in line['box']:
+                    point[1] += offset
+            frame['result']['question_blocks'][0]['bbox_xywh'][1] += offset
+            reading = add_work(frame)['result']
+            monkeypatch.setattr(client.app.state.local_ocr, '_process', lambda *_a,**_kw:{
+                **reading, 'engine':'rapidocr-onnx','pipeline_version':OCR_PIPELINE_VERSION})
+            body = dict(image_request(generation,signed=True,diagonal=bool(i)),
+                        page_token=token,client_action_id='second-frame-screen-'+str(i))
+            preview = client.post(route+'/previews',json=body).json()
+            previews.append(preview['preview_id'])
+            regions[preview['preview_id']] = dict(x=40,y=80+offset,width=720,height=20)
+        base = BASE+'/assisted-pages'
+        body = dict(session_id=route.split('/')[3],preview_ids=previews,subject='数学',helper='mother',
+                    whole_page_assisted=True,parent_confirms_same_page=True,client_action_id='two-aligned-readings')
+        page = client.post(base,headers=headers,json=body).json()
+        url = base+'/'+page['page_id']
+        work, = page['written_response_candidates']
+        assert work['binding']=='question' and set(work['source_ids']) == set(previews)
+        secondary, = set(previews)-{work['region_source_id']}
+        assert work['region'] != regions[secondary]
+        parent = dict(line_key=work['line_key'], expected_revision=0,client_action_id='parent-original-notes',
+                      action='save',text='24×12=288',question_mistake_id=page['questions'][0]['mistake_id'])
+        assert client.post(url+'/handwriting-reviews',headers=headers,json=parent).status_code == 200
+        with db.connect() as c:
+            sha = c.execute('SELECT frame_sha256 FROM document_ocr_preview WHERE preview_id=?',(secondary,)).fetchone()[0]
+            for suffix, status, text in [('', 'conflicts', '24×12=283'), (':retry1','agrees','24×12=288')]:
+                row = dict(role='work',local_text='24×12=288',reading=text,status=status,prepared_region=regions[secondary])
+                receipt = dict(region_review=dict(source_frame_sha256=sha,rows=[row]))
+                c.execute("""INSERT INTO document_vision_request(child_id,request_id,image_hash,status,reserved_tokens,
+                    charged_tokens,created_at,result_json) VALUES(?,?,?,'succeeded',1,1,?,?)""",
+                    (CHILD, 'preview:'+secondary+suffix, sha, page['created_at'], json.dumps(receipt)))
+            c.commit()
+        current = client.get(url,headers=headers).json()
+        row, = current['written_response_candidates']
+        assert {r['status'] for r in row['cloud_readings']} == {'agrees','conflicts'}
+        assert row['number'] is None and row['binding']=='page_only' and row['region_question']['number']==1
+        assert row['reading_review_reason']=='cloud_disagreement' and 'unmatched_cloud_work' not in current
+        assert row['parent_review']['number']==1 and row['parent_review']['text']=='24×12=288'
+        assert row['line_key']==work['line_key'] and 'additional_regions' not in row
+    with open_app() as client:
+        restored = client.get(url,headers=unlock(client,setup=False)).json()
+        assert restored['written_response_candidates']==[row]
+        with client.app.state.document_monitoring.database.connect() as c:
+            for table in ('observed_answer_evidence', 'paper_scoring_decision','learning_evidence'):
+                assert not c.execute('SELECT 1 FROM '+table).fetchone()
+
+
 def test_open_existing_page_from_before_parent_reviews_and_revoke_after_restart(tmp_path, monkeypatch):
     settings = Settings(data_dir=tmp_path,database_path=tmp_path/'legacy.sqlite',maintenance_enabled=False,
                         session_token=LOCAL['X-HSC-Session'])

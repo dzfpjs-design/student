@@ -91,11 +91,15 @@ def parse_note(obj):
         return None
     return note
 
-def check_goal(note):
+def check_goal(note, *, guided_board=None):
     """Keep the original difficulty visible even when a later plan drifted."""
     goal = '要验证的卡点：' + note['topic'] + '。可参考的检查方法：' + note['next_check']
     if note['move'].startswith(_CHECKED_ACTION):
         goal += '。' + note['move'] + '。若另有尚未核对的关键动作，换题只查那一项。'
+    if guided_board:
+        checked = checked_move(guided_board)
+        if checked.startswith(_CHECKED_ACTION):
+            goal += '。刚才在提示下完成的任务为「' + checked[len(_CHECKED_ACTION):] + '」。这一步还未独立验证。'
     return goal
 
 
@@ -417,11 +421,17 @@ def relevant_notes(c, *, child_id, session_id, subject, question, request_id=Non
     opening = lesson_opening(question, subject) if resume_lesson is None else resume_lesson
     if opening and not allows_lesson_handoff(c, request_id, subject, question, session_id, child_id):
         return []
+    # An explicit continuation resumes the most recent lesson. A general
+    # opening gives an overdue independent check priority over a newer note.
+    prioritize_due = opening and not re.search(r'上次|上一节|上节|上堂|上回|继续|接着', question)
     rows = c.execute("""SELECT n.* FROM lesson_teaching_note n LEFT JOIN tutor_turn t ON t.turn_id=n.tutor_turn_id
         WHERE n.child_id=? AND n.subject=? AND n.superseded_by IS NULL AND n.is_pending=1
         AND (?=0 OR (n.session_id<>? AND COALESCE(
             julianday(json_extract(t.output_envelope_json,'$.independent_practice_result.next_review_at')),0)
-            <= julianday('now'))) ORDER BY n.rowid DESC""", (child_id, subject, int(opening), session_id))
+            <= julianday('now'))) ORDER BY
+            CASE WHEN ?=1 AND json_extract(t.output_envelope_json,'$.independent_practice_result.status')='correct'
+                THEN julianday(json_extract(t.output_envelope_json,'$.independent_practice_result.next_review_at'))
+            END ASC NULLS LAST, n.rowid DESC""", (child_id, subject, int(opening), session_id, int(prioritize_due)))
 
     from . import teaching_recall
 

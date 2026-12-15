@@ -147,6 +147,41 @@ def test_resuming_switching_topics_and_declining_in_a_reopened_lesson(tmp_path):
         assert not gateway.requests and replay['output_envelope']['resumed_teaching_note'] == note_id
 
 
+def test_interrupted_classification_cannot_dispatch_a_late_lesson_or_claim_success(tmp_path):
+    import httpx
+    gateway = RecallGateway()
+    sid, _ = seed_session(tmp_path, gateway)
+    body = {'subject':'数学', 'question':'昨天那个再教教我', 'hint_level':4, 'client_action_id':'interrupt-recall'}
+    path = f'/v1/sessions/{sid}/tutor'
+    with client_for(tmp_path, model_gateway=gateway) as client:
+        complete = gateway.complete
+        async def interrupt():
+            entered = asyncio.Event()
+            async def wait_for_reply(req):
+                if req.request_type == TUTOR_LESSON_INTENT:
+                    entered.set()
+                    await asyncio.sleep(30)
+                return await complete(req)
+            gateway.complete = wait_for_reply
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app),
+                                         base_url='http://testserver',headers=client.headers) as sender:
+                request = asyncio.create_task(sender.post(path,json=body))
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+        asyncio.run(interrupt())
+        gateway.complete = complete
+        with client.app.state.repository.database.connect() as c:
+            row = c.execute('SELECT status,error_code FROM model_call WHERE purpose=?', (TUTOR_LESSON_INTENT,)).fetchone()
+            assert tuple(row) == ('failed','TUTOR_LESSON_INTENT_INTERRUPTED')
+            assert not c.execute('SELECT 1 FROM tutor_turn WHERE client_action_id=?',(body['client_action_id'],)).fetchone()
+        gateway.requests.clear()
+        assert client.post(path,json=body).status_code == 409
+        assert not gateway.requests
+        assert client.post(path,json=dict(body,confirm_unknown_outcome_retry=True)).is_success
+
+
 def test_revoking_text_permission_during_classification_never_sends_the_note(tmp_path):
     gateway = RecallGateway()
     sid, _ = seed_session(tmp_path, gateway)

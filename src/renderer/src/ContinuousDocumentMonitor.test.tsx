@@ -363,6 +363,170 @@ describe('continuous document monitor device lifecycle', () => {
       } as unknown as CanvasRenderingContext2D)
     }
 
+    function exposureCamera() {
+      const original = { width: { ideal: 1280 }, advanced: [{ focusMode: 'continuous' }] }
+      let exposure = 0
+      const video = {
+        ...track,
+        getSettings: () => ({ exposureCompensation: exposure, exposureMode: 'continuous' }),
+        getConstraints: () => original,
+        getCapabilities: () => ({ exposureCompensation: { min: -2, max: 2, step: .5 } }),
+        applyConstraints: vi.fn(async (value: { advanced?: Array<{ exposureCompensation?: number }> }) => {
+          exposure = value.advanced?.at(-1)?.exposureCompensation ?? exposure
+        })
+      }
+      vi.mocked(navigator.mediaDevices.getUserMedia).mockResolvedValue({
+        getTracks: () => [video], getVideoTracks: () => [video]
+      } as unknown as MediaStream)
+      return { video, original, value: () => exposure }
+    }
+
+    it.each(['privacy', 'unmount', 'pagehide', 'analysis paused'])('restores only the leased document exposure on %s', async boundary => {
+      prepareWarmPreview()
+      const camera = exposureCamera()
+      let pixels = worksheet(30)
+      readPixels(() => pixels)
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(1700)
+      expect(camera.video.applyConstraints).not.toHaveBeenCalled()
+      await advance(1300)
+      expect(camera.value()).toBe(1)
+      expect(camera.video.applyConstraints).toHaveBeenCalledWith({
+        width: { ideal: 1280 }, advanced: [{ focusMode: 'continuous' }, { exposureCompensation: 1 }]
+      })
+      await advance(14_000)
+      expect(camera.value()).toBe(2)
+      expect(camera.video.applyConstraints).toHaveBeenCalledTimes(2)
+      pixels = worksheet(30, 6, undefined, false)
+      await act(async () => {
+        if (boundary === 'unmount') view.unmount()
+        else if (boundary === 'privacy') window.dispatchEvent(new Event('hsc-privacy-pause'))
+        else if (boundary === 'pagehide') window.dispatchEvent(new Event('pagehide'))
+        else view.rerender(<ContinuousDocumentMonitor sessionId="session" childId="child" active analysisActive={false} localOcrPreviewPhase="homework_capture" />)
+      })
+      expect(camera.value()).toBe(0)
+      expect(camera.video.applyConstraints).toHaveBeenLastCalledWith(camera.original)
+      if (boundary === 'analysis paused') expect(stop).not.toHaveBeenCalled()
+      else {
+        expect(camera.video.enabled).toBe(false)
+        expect(stop).toHaveBeenCalledOnce()
+        expect(stop.mock.invocationCallOrder[0]).toBeGreaterThan(camera.video.applyConstraints.mock.invocationCallOrder.at(-1)!)
+      }
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+    })
+
+    it('waits for fresh pixels after automatic exposure and resumes formal OCR only on a stable clear sheet', async () => {
+      const camera = exposureCamera()
+      const bright = features
+      features = { ...bright, brightness: 19.6, contrast: 14.4, paperRatio: 0,
+        inkRegions: new Map([1, 2, 3, 4].map(i => [i, new Uint8Array(64).fill(2)])) }
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active />) })
+      await advance(2900)
+      expect(camera.value()).toBe(1)
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      features = { ...bright, brightness: 128 }
+      await advance(900)
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      await advance(3000)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+    })
+
+    it('uses the second exposure to retry an empty preview of the same shaded worksheet', async () => {
+      const preview = prepareWarmPreview().mockImplementationOnce(async (...args) => ({
+        ...warmPreview, text: '', question_count: 0, client_action_id: args[3]
+      }))
+      const camera = exposureCamera()
+      const frames = [23, 31, 47].map(level => {
+        const pixels = worksheet(30, 16)
+        for (let i = 0; i < pixels.data.length; i++) if (pixels.data[i] === 75) pixels.data[i] = level
+        return pixels
+      })
+      readPixels(() => frames[camera.value()])
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(5300)
+      expect(camera.value()).toBe(1)
+      expect(preview).toHaveBeenCalledOnce()
+      expect(view.getByLabelText('本机待核对预览').textContent).toContain('这次未读出可核对的文字')
+      await advance(25_000)
+      expect(camera.value()).toBe(2)
+      expect(preview).toHaveBeenCalledTimes(2)
+      expect(view.getByLabelText('本机待核对预览').textContent).toContain(warmPreview.text)
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+    })
+
+    it.each(['unsupported', 'manual', 'rejected', 'ignored', 'hung'])('keeps reading and respects privacy when exposure adjustment is %s', async cause => {
+      const preview = prepareWarmPreview()
+      const camera = exposureCamera()
+      const pixels = worksheet(30)
+      readPixels(() => pixels)
+      if (cause === 'unsupported') Object.assign(camera.video, { getCapabilities: () => ({}) })
+      if (cause === 'manual') Object.assign(camera.video, { getSettings: () => ({ exposureCompensation: 0, exposureMode: 'manual' }) })
+      if (cause === 'rejected') camera.video.applyConstraints.mockRejectedValue(new Error('rejected'))
+      if (cause === 'ignored') camera.video.applyConstraints.mockResolvedValue(undefined)
+      if (cause === 'hung') camera.video.applyConstraints.mockReturnValue(new Promise(() => undefined))
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(15_000)
+      expect(camera.value()).toBe(0)
+      expect(preview).toHaveBeenCalledOnce()
+      expect(camera.video.applyConstraints).toHaveBeenCalledTimes(cause === 'unsupported' || cause === 'manual' ? 0 : 1)
+      await act(async () => { window.dispatchEvent(new Event('hsc-privacy-pause')) })
+      if (cause === 'hung') expect(camera.video.enabled).toBe(false)
+      await advance(1200)
+      expect(stop).toHaveBeenCalledOnce()
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+    })
+
+    it('leaves track control untouched on a black frame, blank desk or a clear sheet', async () => {
+      const camera = exposureCamera()
+      let pixels = worksheet(300, 0)
+      readPixels(() => pixels)
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active />) })
+      await advance(3400)
+      pixels = worksheet(30, 6, undefined, false)
+      await advance(5000)
+      pixels = worksheet(30, 210)
+      await advance(5000)
+      expect(camera.video.applyConstraints).not.toHaveBeenCalled()
+    })
+
+    it('restores an exposure acknowledged during privacy pause before stopping the old track', async () => {
+      const camera = exposureCamera()
+      const pending = deferred<void>()
+      const apply = camera.video.applyConstraints.getMockImplementation()!
+      camera.video.applyConstraints.mockImplementationOnce(async value => { await pending.promise; await apply(value) })
+      const pixels = worksheet(30)
+      readPixels(() => pixels)
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active />) })
+      await advance(2700)
+      expect(camera.video.applyConstraints).toHaveBeenCalledOnce()
+      await act(async () => { window.dispatchEvent(new Event('hsc-privacy-pause')) })
+      expect(camera.video.enabled).toBe(false)
+      expect(stop).not.toHaveBeenCalled()
+      await act(async () => pending.resolve())
+      expect(camera.value()).toBe(0)
+      expect(stop).toHaveBeenCalledOnce()
+      expect(camera.video.applyConstraints).toHaveBeenLastCalledWith(camera.original)
+    })
+
+    it('does not overwrite a later manual exposure setting when the user turns on the lamp', async () => {
+      const camera = exposureCamera()
+      let pixels = worksheet(30)
+      readPixels(() => pixels)
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active />) })
+      await advance(2700)
+      expect(camera.value()).toBe(1)
+      await camera.video.applyConstraints({ advanced: [{ exposureCompensation: -.5 }] })
+      pixels = worksheet(30, 210)
+      await advance(4500)
+      await act(async () => view.unmount())
+      expect(camera.value()).toBe(-.5)
+      expect(stop).toHaveBeenCalledOnce()
+    })
+
     it('uses visible ink for a partial preview when the whole frame fails both light gates', async () => {
       const preview = prepareWarmPreview()
       const pixels = worksheet(30)

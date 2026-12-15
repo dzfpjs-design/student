@@ -106,12 +106,64 @@ def _reported_correction(words):
                           words or '') and not _current_help_disclosure({'1': words}))
 
 
-def _proof_valid(c, row, env, grant):
-    if (not grant or not isinstance(env.get('request_id'), str) or env.get('local_only')
+def _child_call(c, row, call_id):
+    if not isinstance(call_id, str) or not call_id:
+        return None
+    return c.execute("""SELECT * FROM model_call WHERE call_id=? AND child_id=? AND session_id=?
+                        AND status='completed' AND (safety_status IS NULL OR safety_status='passed')
+                        AND (verification_status IS NULL OR verification_status!='rejected')""",
+                     (call_id, row['child_id'], row['session_id'])).fetchone()
+
+
+def _review_calls_valid(c, row, env, model):
+    """Check only actual recorded links. Never guess a legacy grader from call order."""
+    from .model_gateway import TUTOR_INDEPENDENT_REPLY
+
+    guided = 'guided_practice_result' in env
+    receipt = _mapping(env.get('guided_practice_result' if guided else 'independent_practice_result'))
+    if 'assessment_request_id' in receipt:
+        grader = _child_call(c, row, receipt['assessment_request_id'])
+        expected = 'bound_guided_task' if guided else 'bound_independent_task'
+        if (not grader or grader['purpose'] != TUTOR_INDEPENDENT_REPLY
+                or grader['verification_status'] != 'formative_task_answer_checked' or grader['safety_status'] != 'passed'
+                or grader['prompt_version'] != ('guided_reply_v2' if guided else 'independent_reply_v4')
+                or receipt.get('status') != 'correct' or receipt.get('confidence') != 'high'
+                or receipt.get('mastery_update_allowed') is not False
+                or receipt.get('source_turn_id') != _mapping(env.get('ordinary_followup_source')).get('turn_id')
+                or (env.get('presentation_origin') and grader['call_id'] != model['call_id'])):
+            return False
+        audit = _obj(grader['context_manifest_json'])
+        if (audit.get('object_types') != [expected, 'sanitized_current_reply']
+                or audit.get('raw_audio_or_video') is not False):
+            return False
+
+    quality = _mapping(env.get('example_quality'))
+    # The fallback keeps the guided result, never the rejected next exercise.
+    if env.get('presentation_origin') == 'checked_guided_feedback':
+        return True
+    if {'math_verification', 'review_request_id', 'math_ref'}.isdisjoint(quality):
+        return True
+    review = _child_call(c, row, quality.get('review_request_id'))
+    if (not review or review['purpose'] != 'tutor_math_verification'
+            or review['prompt_version'] != 'tutor_math_quality_v1'
+            or review['policy_version'] != 'math_verification_v1' or review['safety_status'] != 'passed'
+            or not (review['verification_status'] == quality.get('math_verification')
+                    == model['verification_status'] == row['verification_status'] == 'same_provider_method_reviewed')
+            or quality.get('status') not in ('not_needed', 'evidence_present')):
+        return False
+    audit = _obj(review['context_manifest_json'])
+    return (audit.get('candidate_request_id') == model['call_id']
+            and audit.get('reviews') == ['math_method', 'teaching_quality']
+            and audit.get('answer_provider') == model['provider'] == review['provider']
+            and isinstance(quality.get('math_ref'), str) and bool(quality['math_ref']))
+
+
+def _proof_valid(c, row, env, grant, *, observation=False):
+    if (not grant or row['status'] != 'completed' or row['safety_status'] != 'passed'
+            or row['ocr_confirmation_id'] or env.get('local_only')
             or env.get('cloud_transmission_allowed') is False):
         return False
-    model = c.execute("SELECT * FROM model_call WHERE call_id=? AND child_id=? AND session_id=? AND status='completed'",
-                      (env.get('request_id'), row['child_id'], row['session_id'])).fetchone()
+    model = _child_call(c, row, env.get('request_id'))
     if not model or not _tutor_call_matches(c, row, model, env):
         return False
     manifest = _obj(model['context_manifest_json'])
@@ -123,7 +175,8 @@ def _proof_valid(c, row, env, grant):
             and proof.get('privacy') == grant
             and proof.get('model_identity') == {k:model[k] for k in ('purpose','prompt_version','policy_version','knowledge_version')}
             and proof.get('admitted_privacy_sha256') == source_hash(manifest.get('privacy_transform'))
-            and not manifest.get('knowledge_excerpt_count') and not manifest.get('recall_count')
+            and _review_calls_valid(c, row, env, model)
+            and (observation or (not manifest.get('knowledge_excerpt_count') and not manifest.get('recall_count')))
             and not _material({k:v for k,v in env.items() if k != 'local_teaching_control'}))
 
 
@@ -138,7 +191,8 @@ def _teaching(c, child_id, subject, tables, session_id):
         ON s.session_id=t.session_id AND s.child_id=t.child_id
         WHERE t.child_id=? AND (? IS NULL OR t.subject=?) AND (? IS NULL OR t.session_id=?)
         AND t.status='completed' AND t.safety_status='passed' AND t.ocr_confirmation_id IS NULL
-        AND t.output_envelope_json LIKE '%independent_practice_result%'""",
+        AND (t.output_envelope_json LIKE '%independent_practice_result%'
+             OR t.output_envelope_json LIKE '%guided_practice_result%')""",
         (child_id,subject,subject,session_id,session_id)))
     def consulted(envelope):
         ids = envelope.get('consulted_teaching_notes', [])
@@ -157,9 +211,44 @@ def _teaching(c, child_id, subject, tables, session_id):
             if parent:
                 opening = _obj(parent[0])
                 target_ids.update(consulted(opening))
-                if isinstance(opening.get('practice_target_note'),str):
-                    target_ids.add(opening['practice_target_note'])
+                for key in ('practice_target_note','guided_target_note'):
+                    if isinstance(opening.get(key),str):
+                        target_ids.add(opening[key])
     valid, invalid = set(), set()
+    # Classroom context is allowed for a local teaching observation, but
+    # cannot establish that a subsequent answer was independent. Never share
+    # that more permissive decision with the proof cache for graded replies.
+    turn_checks = {False:(set(), set()), True:(set(), set())}
+
+    def authorized(turn, *, observation=False):
+        # Each earlier turn of this conversation can itself be the response to
+        # a guided step. Validate all linked requests in the same read snapshot,
+        # without recursion, and publish the cache only after reaching the root.
+        trusted_turns, denied_turns = turn_checks[observation]
+        path = set()
+        while turn['turn_id'] not in trusted_turns:
+            key = turn['turn_id']
+            env = _obj(turn['output_envelope_json'])
+            if key in path or key in denied_turns or not _proof_valid(c, turn, env, grant, observation=observation):
+                denied_turns.update(path | {key})
+                return False
+            path.add(key)
+            if 'ordinary_followup_source' not in env:
+                break
+            binding = _mapping(env['ordinary_followup_source'])
+            prior_id = binding.get('turn_id')
+            if not isinstance(prior_id, str):
+                denied_turns.update(path)
+                return False
+            prior = c.execute("""SELECT * FROM tutor_turn WHERE turn_id=? AND child_id=?
+                                  AND session_id=? AND subject=?""",
+                              (prior_id, child_id, turn['session_id'], turn['subject'])).fetchone()
+            if not prior or _tutor_version(prior) != binding.get('source_sha256'):
+                denied_turns.update(path)
+                return False
+            turn = prior
+        trusted_turns.update(path)
+        return True
 
     def current(row):
         # The verifier grows its visited set before checking the entire chain.
@@ -180,6 +269,20 @@ def _teaching(c, child_id, subject, tables, session_id):
             if not teaching_notes._current(c, child_id, note_id, grant['consent_sha256'], checked):
                 invalid.add(note_id)
                 return False
+            for key in checked - valid:
+                source_note = row if key == note_id else teaching_notes._record(c, child_id, key)
+                if source_note['source_kind'] != 'tutor':
+                    continue
+                source = c.execute('SELECT * FROM tutor_turn WHERE turn_id=? AND child_id=?',
+                                   (source_note['source_id'], child_id)).fetchone()
+                if not source:
+                    return False
+                env = _obj(source['output_envelope_json'])
+                # Legacy note-only records have no linked request. They can
+                # still supply an observation, never a signed attempt.
+                if 'request_id' in env and not authorized(source, observation=True):
+                    invalid.update((key, note_id))
+                    return False
         except (ValueError, TypeError, KeyError):
             invalid.add(note_id)
             return False
@@ -200,7 +303,8 @@ def _teaching(c, child_id, subject, tables, session_id):
             if row['source_kind'] == 'tutor':
                 source = c.execute('SELECT question,created_at,output_envelope_json FROM tutor_turn WHERE turn_id=?',
                                    (row['source_id'],)).fetchone()
-                at, words, has_receipt = source[1], source[0], bool(_obj(source[2]).get('independent_practice_result'))
+                at, words = source[1], source[0]
+                has_receipt = not {'guided_practice_result', 'independent_practice_result'}.isdisjoint(_obj(source[2]))
             else:
                 if 'mistake_learning_action' not in tables:
                     continue
@@ -233,11 +337,14 @@ def _teaching(c, child_id, subject, tables, session_id):
             continue
     for row in replies:
         env = _obj(row['output_envelope_json'])
-        receipt = _mapping(env.get('independent_practice_result'))
+        guided = 'guided_practice_result' in env
+        if guided and 'independent_practice_result' in env:
+            continue
+        receipt = _mapping(env.get('guided_practice_result' if guided else 'independent_practice_result'))
         binding = _mapping(env.get('ordinary_followup_source'))
         prior_id = binding.get('turn_id')
         if (not isinstance(prior_id,str) or not prior_id or receipt.get('source_turn_id') != prior_id or receipt.get('mastery_update_allowed') is not False
-                or not _proof_valid(c, row, env, grant)):
+                or not authorized(row)):
             continue
         prior = c.execute("""SELECT * FROM tutor_turn WHERE turn_id=? AND child_id=? AND session_id=? AND subject=?
             AND status='completed' AND safety_status='passed' AND ocr_confirmation_id IS NULL""",
@@ -245,11 +352,14 @@ def _teaching(c, child_id, subject, tables, session_id):
         if not prior or _tutor_version(prior) != binding.get('source_sha256'):
             continue
         opening = _obj(prior['output_envelope_json'])
-        target_id = opening.get('practice_target_note')
+        target_id = opening.get('guided_target_note' if guided else 'practice_target_note')
         target = notes.get(target_id) if isinstance(target_id,str) else None
         own = own_notes.get(row['turn_id'])
-        if (not (target or own) or opening.get('teaching_move') != 'independent_attempt'
-                or not _proof_valid(c, prior, opening, grant)):
+        if guided and (not target or target_id not in consulted(opening) or target_id not in consulted(env)
+                       or receipt.get('next_review_at')):
+            continue
+        if (not (target or own) or opening.get('teaching_move') != ('guided_attempt' if guided else 'independent_attempt')
+                or not authorized(prior)):
             continue
         if any(key not in notes for key in [*consulted(env), *consulted(opening)]):
             continue
@@ -257,15 +367,18 @@ def _teaching(c, child_id, subject, tables, session_id):
         if note['subject'] != row['subject']:
             continue
         status = receipt.get('status')
+        if status == 'no_attempt':
+            continue
         if status == 'correct' and receipt.get('confidence') == 'high':
-            result = 'assisted' if _current_help_disclosure({'1': row['question']}) else 'independent_correct'
+            result = 'assisted' if _current_help_disclosure({'1': row['question']}) else (
+                'guided_correct' if guided else 'independent_correct')
         elif status in ('assisted', 'incorrect', 'partial') and receipt.get('confidence') in ('medium','high'):
             result = 'assisted' if _current_help_disclosure({'1': row['question']}) else status
         else:
             result = 'uncertain'
         delayed = False
         previous_due = None
-        if target and target[0]['tutor_turn_id']:
+        if not guided and target and target[0]['tutor_turn_id']:
             earlier = c.execute("SELECT * FROM tutor_turn WHERE turn_id=? AND child_id=? AND subject=?",
                                 (target[0]['tutor_turn_id'],child_id,row['subject'])).fetchone()
             earlier_env = _obj(earlier['output_envelope_json']) if earlier else {}
@@ -274,19 +387,30 @@ def _teaching(c, child_id, subject, tables, session_id):
             if (earlier_result.get('status') == 'correct' and earlier_result.get('confidence') == 'high'
                     and isinstance(earlier_result.get('source_turn_id'),str) and previous_due
                     and not _current_help_disclosure({'1': earlier['question']})
-                    and _proof_valid(c,earlier,earlier_env,grant)):
+                    and earlier_result.get('mastery_update_allowed') is False
+                    and earlier_result['source_turn_id'] == _mapping(earlier_env.get('ordinary_followup_source')).get('turn_id')
+                    and authorized(earlier)):
                 old_task = c.execute("SELECT * FROM tutor_turn WHERE turn_id=? AND child_id=? AND session_id=? AND subject=?",
                     (earlier_result.get('source_turn_id'),child_id,earlier['session_id'],row['subject'])).fetchone()
                 actual_at = _moment(row['created_at'],stored=True)
                 delayed = bool(actual_at and previous_due <= actual_at and old_task and old_task['answer'] and
+                    _obj(old_task['output_envelope_json']).get('teaching_move') == 'independent_attempt' and authorized(old_task) and
                     _tutor_version(old_task) == _mapping(earlier_env.get('ordinary_followup_source')).get('source_sha256')
                     and _tutor_task_identity(old_task['answer']) != _tutor_task_identity(prior['answer']))
+        # Tie the outcome to the task actually shown, never an old note's
+        # description of a different move. Expose no learner text here.
+        method = ''
+        if guided:
+            board = _mapping(_mapping(opening.get('result')).get('blackboard'))
+            kinds = {b['kind'] for s in board.get('segments') or [] if isinstance(s, dict)
+                     for b in s.get('blocks') or [] if isinstance(b,dict) and isinstance(b.get('kind'),str)}
+            method = next((k for k in ('table','relation','diagram','formula') if k in kinds), 'demonstration')
         yield _Event(row['subject'], view['topic'], None, row['session_id'], row['created_at'],
                      'tutor:'+row['turn_id'], _digest([_tutor_version(row), note['source_hash'], view]),
                      _tutor_task_identity(prior['answer']), result, view['next_check'],
                      receipt.get('next_review_at') if result == 'independent_correct' else '',
                      delayed, _reported_correction(row['question']),
-                     view['move'] if target and not previous_due else '',
+                     method,
                      tuple(dict.fromkeys(n[0]['note_id'] for n in (target,own) if n)),
                      judged=status if receipt.get('confidence')=='high' and status in ('correct','incorrect','partial') else '')
 
@@ -502,6 +626,44 @@ def _notebook(c, child_id, subject, tables, session_id):
                      _identity(r['question']), judgment, correction_reported=_reported_correction(r['response']), judged=actual_grade)
 
 
+_DIFFICULT = frozenset(('incorrect', 'partial', 'assisted'))
+
+
+def _change(checked, simultaneous):
+    """Compare actual attempts. A late date alone says nothing about recall."""
+    if not checked:
+        return 'no_judgment'
+    if len(simultaneous) > 1:
+        return 'mixed_together'
+    now = checked[-1]
+    if now.result == 'correct_unconfirmed':
+        return 'unknown_support'
+    if now.result == 'guided_correct':
+        return 'guided_step'
+    day = family_time(_moment(now.at, stored=True)).date()
+    # Do not establish sequence from the row order of one paper submission.
+    prior = [e for e in checked if _moment(e.at, stored=True) < _moment(now.at, stored=True)
+             and e.result not in ('correct_unconfirmed', 'guided_correct')]
+    last = prior[-1] if prior else None
+    if last and len({e.result for e in prior if _moment(e.at,stored=True)==_moment(last.at,stored=True)}) > 1:
+        last = None
+    different = bool(last and now.task and last.task and last.task != now.task)
+    later_day = bool(last and family_time(_moment(last.at, stored=True)).date() < day)
+    if now.result in _DIFFICULT:
+        if now.tested_after_due or (different and later_day and last.result == 'independent_correct'):
+            return 'delayed_difficulty'
+        if last and last.result in _DIFFICULT and (different or last.session != now.session):
+            return 'repeated_difficulty'
+        return 'needs_support'
+    if now.qualified_transfer:
+        return 'transfer_success'
+    if now.tested_after_due:
+        return 'delayed_success'
+    if last and last.result in _DIFFICULT:
+        return 'independent_after_help' if last.result == 'assisted' else 'independent_after_error'
+    return 'independent_now'
+
+
 def _summarize(events):
     events = sorted(events, key=lambda e: (_moment(e.at, stored=True), e.ref))
     counts = Counter(e.result for e in events)
@@ -513,7 +675,11 @@ def _summarize(events):
     positives = [e for e in checked if e.result == 'independent_correct']
     distinct = {e.task for e in positives if e.task}
     needs_help = any(e.result in {'assisted','incorrect','partial'} for e in checked)
-    retained = any(e.tested_after_due for e in positives)
+    # A later setback reopens the question. Historical successes remain in
+    # the counts but cannot keep the current retention/transfer badges lit.
+    last_setback = max((_moment(e.at,stored=True) for e in checked if e.result in _DIFFICULT), default=None)
+    current = [e for e in positives if not last_setback or _moment(e.at,stored=True) > last_setback]
+    retained = any(e.tested_after_due for e in current)
     supported_or_wrong = [i for i,e in enumerate(checked) if e.result in {'assisted','incorrect','partial'}]
     new_independent = {e.task for e in checked[(supported_or_wrong[-1]+1 if supported_or_wrong else 0):]
                        if e.result == 'independent_correct' and e.task}
@@ -531,7 +697,10 @@ def _summarize(events):
         state = 'needs_probe'
     else:
         state = 'observed_only'
-    if decisive.result == 'assisted':
+    if decisive.result == 'guided_correct':
+        state, action = 'assisted', 'vary'
+        due_time = None
+    elif decisive.result == 'assisted':
         action = 'scaffold'
     elif decisive.result in ('incorrect','partial','correct_unconfirmed'):
         action = 'probe'
@@ -546,7 +715,10 @@ def _summarize(events):
         action = 'probe'
         if 'independent_correct' in simultaneous:
             state = 'mixed'
-    labels = [('independent_correct','独立答对'), ('correct_unconfirmed','答对，独立性待核对'),
+    signal = _change(checked, simultaneous)
+    if signal in ('delayed_difficulty', 'repeated_difficulty'):
+        action = 'probe'
+    labels = [('independent_correct','独立答对'), ('guided_correct','跟着示范答对'), ('correct_unconfirmed','答对，独立性待核对'),
               ('assisted','在帮助下作答'), ('incorrect','作答有误'),
               ('partial','完成部分要求'), ('uncertain','尚不能判定'), ('observed','只记录到学习过程')]
     graded = Counter(e.judged for e in events)
@@ -579,12 +751,15 @@ def _summarize(events):
                    'reported_self_correction':sum(e.correction_reported for e in events)},
         'independence': 'observed' if positives else 'not_demonstrated',
         'retention': 'observed_on_due_new_task' if retained else 'unverified',
-        'transfer': 'observed_on_qualified_transfer' if any(e.qualified_transfer for e in positives) else 'unverified',
+        'transfer': 'observed_on_qualified_transfer' if any(e.qualified_transfer for e in current) else 'unverified',
+        'signal': signal, 'last_checked': [e.ref for e in checked if _moment(e.at, stored=True)==_moment(decisive.at,stored=True)],
+        'difficulty_observed': bool(simultaneous & _DIFFICULT),
         'evidence_refs':[e.ref for e in events], 'note_ids':note_ids,
         'method_observations': strategies[-3:], 'causal_method_effect_verified':False,
         'last_at': _moment(last.at, stored=True).isoformat(),
         'next_review_at': due_time.isoformat() if due_time and len(simultaneous) < 2 else None, 'mastery_claim_allowed':False,
-        'source_version': _digest([(e.ref,e.revision,e.result,e.task,e.due) for e in events]),
+        'source_version': _digest([signal, action, [(e.ref,e.revision,e.result,e.task,e.due,e.at,e.session,
+                                 e.tested_after_due,e.qualified_transfer) for e in events]]),
     }
 
 
@@ -595,7 +770,7 @@ def _prerequisites(c, child, skills, tables):
     by_node = {s['node_id']:s for s in skills if s['node_id']}
     for skill in skills:
         skill['prerequisite_probes'] = []
-        if not skill['node_id'] or skill['next_action'] not in ('scaffold','probe'):
+        if not skill['node_id'] or not skill['difficulty_observed'] or skill['next_action'] not in ('scaffold','probe'):
             continue
         candidates = []
         if 'knowledge_edge' in tables:
@@ -610,7 +785,8 @@ def _prerequisites(c, child, skills, tables):
                 ORDER BY edge_id""",(skill['node_id'],)))
         for parent, edge, revision in candidates:
             earlier = by_node.get(parent)
-            if earlier and earlier['subject']==skill['subject'] and earlier['next_action'] in ('scaffold','probe'):
+            if (earlier and earlier is not skill and earlier['difficulty_observed'] and
+                    earlier['subject']==skill['subject'] and earlier['next_action'] in ('scaffold','probe')):
                 skill['prerequisite_probes'].append({
                     'node_id':parent,'topic':earlier['topic'],'relation_ref':edge,'relation_version':revision,
                     'evidence_refs':earlier['evidence_refs'],'basis_version':earlier['source_version'],
@@ -622,7 +798,7 @@ def _prerequisites(c, child, skills, tables):
 
 
 def project_learner_state(c, *, child_id, subject=None, session_id=None, since=None, as_of=None,
-                          _formal_projections=None):
+                          _formal_projections=None, compare_history=False):
     """Read one coherent SQLite snapshot, without starting or changing a lesson.
 
     Bounds apply to actual observation times, including a historical report on
@@ -642,6 +818,16 @@ def project_learner_state(c, *, child_id, subject=None, session_id=None, since=N
             c.execute('BEGIN')
         tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         events = []
+        scoped = set()
+        compare = bool(compare_history and session_id and begin)
+        source_session = None if compare else session_id
+        history_end = begin
+        if compare and 'daily_session' in tables:
+            requested = c.execute('SELECT started_at FROM daily_session WHERE session_id=? AND child_id=?',
+                                  (session_id,child_id)).fetchone()
+            started = _moment(requested[0],stored=True) if requested else None
+            if started and started <= end:
+                history_end = max(begin, started)
         child = None
         if {'child_profile','daily_session','deletion_job'} <= tables:
             child = c.execute("""SELECT * FROM child_profile p WHERE child_id=? AND status='active'
@@ -651,17 +837,21 @@ def project_learner_state(c, *, child_id, subject=None, session_id=None, since=N
         if child:
             sources = []
             if {'lesson_teaching_note','tutor_turn','model_call','privacy_preference','consent_record'} <= tables:
-                sources.append(_teaching(c, child_id, subject, tables, session_id))
+                sources.append(_teaching(c, child_id, subject, tables, source_session))
             if {'learning_evidence','knowledge_node','diagnostic_attempt','mistake_attempt'} <= tables:
-                sources.append(_formal(c, child, subject, end, session_id, _formal_projections))
+                sources.append(_formal(c, child, subject, end, source_session, _formal_projections))
             if {'proactive_plan','proactive_plan_day','proactive_practice_item'} <= tables:
-                sources.append(_courses(c, child, subject, session_id))
-            sources.append(_notebook(c, child_id, subject, tables, session_id))
+                sources.append(_courses(c, child, subject, source_session))
+            sources.append(_notebook(c, child_id, subject, tables, source_session))
             for source in sources:
                 for e in source:
                     at = _moment(e.at, stored=True)
-                    if (at and (not begin or begin <= at) and at <= end and
-                            (session_id is None or e.session == session_id) and e.topic):
+                    if not at or at > end or not e.topic:
+                        continue
+                    if (not begin or begin <= at) and (session_id is None or e.session == session_id):
+                        scoped.add(e.ref)
+                        events.append(e)
+                    elif compare and at < history_end:
                         events.append(e)
         # Known textbook labels join only when exactly one authorized node in
         # this subject has the exact same label. Never merge by model similarity.
@@ -675,8 +865,21 @@ def project_learner_state(c, *, child_id, subject=None, session_id=None, since=N
             matches = nodes[e.subject, label]
             key = e.node or (next(iter(matches)) if len(matches) == 1 else 'topic:'+label)
             grouped[e.subject, key][e.ref] = e
-        skills = sorted((_summarize(group.values()) for group in grouped.values()),
-                        key=lambda s: (s['last_at'],s['subject'],s['topic']), reverse=True)
+        skills = []
+        for group in grouped.values():
+            selected = [e for e in group.values() if e.ref in scoped]
+            if not selected:
+                continue
+            skill = _summarize(selected)
+            # Compare the requested session to earlier work (including a
+            # morning session on the same day). Never add it to today's count.
+            if compare and len(group) > len(selected) and skill['last_checked']:
+                timeline = _summarize(group.values())
+                skill.update(signal=timeline['signal'], next_action=timeline['next_action'],
+                             action_summary=timeline['action_summary'], next_probe=timeline['next_probe'],
+                             source_version=_digest([skill['source_version'], timeline['source_version']]))
+            skills.append(skill)
+        skills.sort(key=lambda s: (s['last_at'],s['subject'],s['topic']), reverse=True)
         _prerequisites(c, child_id, skills, tables)
         if own_read:
             c.commit()  # Finish a read-only snapshot without invalidating the caller's open SELECT cursor.

@@ -51,11 +51,13 @@ const receipt = {
   observation: 'completed_with_parent_explanation', needs_independent_retest: true, expected_count: 3, recognized_count: 1,
   complete: false, created_at: now, questions: [{ mistake_id: 'mistake-1', number: 12, section: '应用题', question_text: '服务端核对后的完整题干', corroborating_preview_ids: ['prev-1','prev-2'] }],
   pending: [{ reason: 'expected_question_unresolved', number: 13 }],
-  partial_questions: [{ partial_id: 'f1', observed_text: '还要走多少米？', missing: ['missing_givens'], possible_printed_reading: {number:13, question_text:'其他拍摄记录中完整的一道题',source_ids:['prev-1','prev-2'],page_association:'unconfirmed',recapture_overlap:'还要走多少米'} }],
+  partial_questions: [{ partial_id: 'f1', observed_text: '还要走多少米？', missing: ['missing_givens'], possible_printed_reading: {number:13, question_text:'其他拍摄记录中完整的一道题',source_ids:['prev-1','prev-2'],page_association:'unconfirmed',recapture_overlap:'还要走多少米'} },
+    {partial_id:'f2', observed_text:'（2）还剩几个？',missing:['orphan_subquestion']}],
   written_response_candidates: [
     { text: '24+18=42', binding: 'page_only', basis: 'response_layout', notation_reread: { text: '(24+18)=42', original_symbol:'8', alternate_symbol:')', review_required:true },
       review_focus: {component:'closing_parenthesis', pixel_reading:{text:'(24+18)=42'}} },
     { text: '63÷7=9', binding: 'page_only', basis: 'response_layout', reading_conflict: true,
+      reading_review_reason: 'changed_between_frames',
       region_question: { number: 12, section: '' }, alternative_readings: [{ text: '63÷7=8' }] },
     { text: '56÷8=7', number: 12, binding: 'question', basis: 'response_layout',
       binding_basis: 'same_frame_print_and_work_region', authorship: 'unverified',
@@ -110,12 +112,14 @@ it('confirms the paper, selects complementary frames, retries the same action an
   expect(within(shown).getByText(/请补拍原卷第 13 题的题号和开头，并在同一画面带上「还要走多少米」/)).toBeInTheDocument()
   expect(within(shown).getByText(/是否属于本页仍待核对/)).toBeInTheDocument()
   expect(within(shown).getByRole('region', { name: '读到的题干片段' })).toHaveTextContent('还要走多少米？缺已知条件')
+  expect(within(shown).getByRole('region', { name: '读到的题干片段' })).toHaveTextContent('（2）还剩几个？缺大题题干，请把题号、已知条件和这条小问一起拍入')
   const work = within(shown).getByRole('region', { name: '纸面作答待核对' })
   expect(within(shown).getByRole('region',{name:'云端新读到的笔迹，题号待核对'})).toHaveTextContent('14+15=30')
   expect(within(shown).getByRole('region',{name:'未读清的笔迹'})).toHaveTextContent('纸面下部')
   expect(work).not.toHaveTextContent('14+15=30')
   expect(work).toHaveTextContent('24+18=42所属题目待核对')
   expect(work).toHaveTextContent('63÷7=9位于第 12 题下方，读数待核对')
+  expect(work).toHaveTextContent('同一位置前后读数不同，可能有改写，请对照原卷确认最后的写法')
   expect(work).toHaveTextContent('其他帧读作 63÷7=8')
   expect(work).toHaveTextContent('运算符待核对，同一处笔迹读作「÷」「+」')
   expect(work).toHaveTextContent('局部复读为 (24+18)=42')

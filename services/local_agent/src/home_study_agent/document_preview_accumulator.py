@@ -9,7 +9,7 @@ import numpy as np
 
 from .local_ocr.text_geometry import validate as validate_geometry
 from .local_ocr.arithmetic_ink import valid_division_reading
-from .document_text_overlap import compare as compare_text_overlap
+from .document_text_overlap import compare as compare_text_overlap, text_key as overlap_text
 
 MAX_SOURCE_FRAMES = 32
 MAX_LINES = 300
@@ -198,6 +198,26 @@ def _redundant_alternatives(previous, incoming, old_indices, new_indices):
     return discarded
 
 
+def _filled_equation(blank, completed):
+    """A visibly longer, complete answer can supersede its empty slot on a registered draft.
+
+    A change to even one existing digit remains disputed. Never stitch separate
+    readings, infer a missing result or evaluate what the learner should write.
+    """
+    if min(blank['confidence'], completed['confidence']) < .80 or blank.get('conflict'):
+        return False
+    prefix, full = overlap_text(blank['text']), overlap_text(completed['text'])
+    number = r'\d+(?:[.．]\d+)?'
+    if (not re.fullmatch(number + r'(?:[+\-−×*÷/]' + number + r')+=', prefix)
+            or not full.startswith(prefix) or not re.fullmatch(r'[+\-−]?' + number, full[len(prefix):])):
+        return False
+    low, high = _boxes([blank, completed])
+    widths, heights = (high-low).T
+    return (min(heights) > 0 and abs(low[0,0]-low[1,0]) <= min(.009, .1*widths[0])
+            and min(high[:,1])-max(low[:,1]) >= .70*max(heights)
+            and high[1,0]-high[0,0] >= .05*widths[0])
+
+
 def _merge(previous, incoming, anchor_id, *, allow_page_reset=True, compact_alternatives=False):
     # Compare placement in the fixed original coordinate system. A repeat at
     # another location is a different line. An overlapped contradictory line
@@ -209,7 +229,17 @@ def _merge(previous, incoming, anchor_id, *, allow_page_reset=True, compact_alte
     broad_conflicts = []
     for group in compare_text_overlap(previous, incoming):
         replaced.update(group.replaced_old)
-        older_conflicts.update(group.conflicting_old)
+        disputed = group.conflicting_old
+        if compact_alternatives and group.conflicting_new and len(group.conflicting_new | group.matched_new) == 1:
+            new = incoming[next(iter(group.conflicting_new))]
+            filled = {old for old in disputed if _filled_equation(previous[old], new)}
+            replaced.update(filled)
+            # A new partial reading does not erase digits seen earlier, or
+            # prove that they are still on the page. Keep them historical.
+            disputed = {old for old in disputed - filled if not _filled_equation(new, previous[old])}
+            if not disputed:
+                continue
+        older_conflicts.update(disputed)
         for index in group.conflicting_new:
             incoming[index]['conflict'] = True
         if group.broad_conflict:

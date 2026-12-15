@@ -192,6 +192,8 @@ for (const event of ['frame_state','frame_stalled','ocr_started','ocr_pending','
 for (const event of ['started', 'saved', 'unconfirmed', 'resolve_saved', 'resolve_retired', 'resolve_source_blocked', 'refresh_due', 'region_ready']) EVENTS.add(`document.preview.${event}`)
 EVENTS.add('document.preview.page_boundary')
 EVENTS.add('document.preview.scene_change')
+EVENTS.add('document.monitor.exposure')
+ENUMS.exposure_status = new Set(['unsupported', 'adjusted', 'ignored', 'failed', 'restored', 'restore_failed', 'manual_override'])
 ENUMS.preview_scene_reason = new Set(['broad_spatial_change', 'page_changed_signal', 'blackout_or_page_missing', 'reference_returned', 'registered'])
 ENUMS.preview_boundary_reason = new Set(['initial', 'source_changed', 'counter_reset', 'blackout_or_page_missing', 'page_changed_signal', 'broad_spatial_change', 'explicit_invalidation'])
 for (const code of ['DOCUMENT_PREVIEW_RESULT_UNCONFIRMED', 'DOCUMENT_PREVIEW_SOURCE_CHANGED', 'DOCUMENT_PREVIEW_ACTION_CONFLICT',

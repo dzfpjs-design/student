@@ -14,11 +14,13 @@ def test_short_primary_hint_replaces_an_unrequested_later_stage_method_even_on_p
     written = []
     def respond(req):
         messages = json.loads(req.content)['messages']
-        if '数学核验器' in messages[0]['content']:
+        if '教学呈现核查员' in messages[0]['content']:
+            assert '数学核验器' in messages[0]['content']
+            content = json.dumps({'math': {'kind': 'guidance', 'source': 'N1'},
+                                  'turn_fit': {'status': 'aligned'}, 'applicability': 'not_needed', 'reason': 'unsuitable'})
+        elif '数学核验器' in messages[0]['content']:
             sources = json.loads(messages[1]['content'])['讲述和板书片段']
             content = json.dumps({'kind': 'guidance', 'source': next(iter(sources))})
-        elif '教学呈现核查员' in messages[0]['content']:
-            content = json.dumps({'turn_fit': {'status': 'aligned'}, 'applicability': 'not_needed', 'reason': 'unsuitable'})
         elif not written:
             content = '这一步要先求导。'
             written.append(content)
@@ -69,10 +71,12 @@ def test_actual_household_gateway_reviews_board_and_speech(tmp_path, title, narr
                 return httpx.Response(400, json={'error': 'review unavailable'})
             assert title in messages[1]['content'] and narration in messages[1]['content']
             assert body['response_format'] == {'type': 'json_object'}
-            sources = json.loads(messages[1]['content'])['讲述和板书片段']
+            assert '教学呈现核查员' in messages[0]['content']
+            sources = json.loads(messages[1]['content'])['passages']
             evidence = next(k for k, text in sources.items() if title in text)
             kinds = {'METHOD_ONLY': 'guidance', 'VERIFIED': 'solution', 'CONFLICT': 'error'}
-            content = json.dumps({'kind': kinds[verdict], 'source': evidence})
+            content = json.dumps({'math': {'kind': kinds[verdict], 'source': evidence},
+                                  'turn_fit': {'status': 'aligned'}, 'applicability': 'not_needed', 'reason': 'unsuitable'})
         elif '教学呈现核查员' in messages[0]['content']:
             content = json.dumps({'turn_fit': {'status': 'aligned'}, 'applicability': 'not_needed', 'reason': 'unsuitable'})
         else:

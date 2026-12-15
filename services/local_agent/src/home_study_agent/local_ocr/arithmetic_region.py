@@ -158,6 +158,8 @@ def reread_arithmetic_region(color, baseline, bbox, recognize, *, budget_seconds
 
     Raw and contrast readings of the *same pixels* support local transcription,
     not independent observations of what a child wrote or whether it is correct.
+    When the caller enforces a timeout for each detector call, None avoids
+    discarding an otherwise successful first reading solely due to CPU load.
     """
     rect = _target(color.shape[:2], baseline, bbox)
     info = {'attempted': False, 'lines': []}
@@ -166,7 +168,7 @@ def reread_arithmetic_region(color, baseline, bbox, recognize, *, budget_seconds
     x,y,right,bottom = rect
     info.update(attempted=True, region_xywh=[x,y,right-x,bottom-y], passes=1)
     crop = color[y:bottom,x:right]
-    start = clock()
+    start = clock() if budget_seconds is not None else None
     raw = _crop_equations(recognize(crop), rect, bbox)
     located = [(i, _form(r.get('text','')), b) for i,r in enumerate(baseline) if (b:=bbox(r))]
     interesting = []
@@ -181,7 +183,7 @@ def reread_arithmetic_region(color, baseline, bbox, recognize, *, budget_seconds
             interesting.append((form,box,row,rivals))
     if not interesting:
         return info, set()
-    if clock()-start > budget_seconds/2:
+    if budget_seconds is not None and clock()-start > budget_seconds/2:
         info['budget_exhausted'] = True
         return info, set()
     info['passes'] = 2

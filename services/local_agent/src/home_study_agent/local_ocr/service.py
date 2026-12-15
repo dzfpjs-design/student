@@ -46,7 +46,12 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 20
+OCR_PIPELINE_VERSION = 21
+
+
+def _incomplete_reread(reading: dict) -> bool:
+    return any(reading.get(reason) for reason in (
+        'budget_exhausted', 'unavailable', 'line_alignment_timed_out', 'line_alignment_unavailable'))
 
 
 class OcrEngineUnavailable(RuntimeError):
@@ -233,8 +238,10 @@ class LocalOcrService:
                 return self._job_dict(old)
             assert_current(db, {**owner, 'image_hash': image_hash})
             cached = db.execute("SELECT result_json FROM ocr_cache WHERE owner_key=? AND image_hash = ?", (owner['owner_key'], image_hash)).fetchone()
-            if cached and json.loads(cached["result_json"]).get("pipeline_version") != OCR_PIPELINE_VERSION:
-                cached = None
+            if cached:
+                reading = json.loads(cached["result_json"])
+                if reading.get("pipeline_version") != OCR_PIPELINE_VERSION or _incomplete_reread(reading.get('local_arithmetic_reread') or {}):
+                    cached = None
             db.execute("""INSERT INTO ocr_job(job_id,request_id,image_hash,preferred_route,status,created_at,
                 child_id,session_id,parent_artifact_id,owner_key,owner_epoch,monitor_generation,pipeline_version)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", (job_id, request_id, image_hash, preferred_route,
@@ -291,7 +298,10 @@ class LocalOcrService:
                 return self._invalidated_result(job)
             serialized = json.dumps(result, ensure_ascii=False)
             db.execute("UPDATE ocr_job SET status = 'completed', result_json = ?, completed_at = ?,run_token=NULL WHERE job_id = ?", (serialized, _utcnow(), job_id))
-            db.execute("INSERT OR REPLACE INTO ocr_cache VALUES (?, ?, ?, ?)", (current['owner_key'], job['image_hash'], serialized, _utcnow()))
+            # Preserve the exact receipt for this request, but let a new
+            # capture of the same pixels retry an interrupted calculation.
+            if not _incomplete_reread(result.get('local_arithmetic_reread') or {}):
+                db.execute("INSERT OR REPLACE INTO ocr_cache VALUES (?, ?, ?, ?)", (current['owner_key'], job['image_hash'], serialized, _utcnow()))
             db.commit()
         return self.get(job_id)
 
@@ -422,10 +432,16 @@ class LocalOcrService:
 
             def read_crop(crop):
                 selected, _, rows, _ = self._recognize_with_fallback(crop, route, cancelled=cancelled)
-                return rows if selected is engine else []
+                if selected is not engine:
+                    raise OcrEngineUnavailable('local_crop_reader_unavailable')
+                return rows
 
             try:
-                local_arithmetic, disputed = reread_arithmetic_region(prepared_color, lines, _line_bbox, read_crop)
+                # Two passes maximum. Each is independently bounded by
+                # _recognize_with_fallback and checks cancellation. A slow
+                # successful raw pass still needs its contrast confirmation.
+                local_arithmetic, disputed = reread_arithmetic_region(
+                    prepared_color, lines, _line_bbox, read_crop, budget_seconds=None)
                 if disputed:
                     lines = [dict(row, local_reread_conflict=True) if i in disputed else row
                              for i, row in enumerate(lines)]
@@ -437,7 +453,7 @@ class LocalOcrService:
             if read_line and engine.name not in self._quarantined_engines:
                 from .arithmetic_focus import locate_mixed_units, reread_focal_transcripts
                 from .arithmetic_region import locate_equation_segments, reread_open_group, reread_compound_operator
-                deadline = monotonic() + min(self.timeout_seconds, 3.0)
+                deadline = monotonic() + self.timeout_seconds
                 pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ocr-line')
 
                 def read_current_line(crop):
@@ -445,6 +461,7 @@ class LocalOcrService:
                         raise OcrJobCancelled('ocr_job_cancelled')
                     remaining = deadline - monotonic()
                     if remaining <= 0:
+                        local_arithmetic['line_alignment_timed_out'] = True
                         return None
                     return pool.submit(read_line, crop).result(timeout=remaining)
 
@@ -516,6 +533,8 @@ class LocalOcrService:
             quality['issues'].append('formula_review_required')
             quality['passed'] = False
         review_reasons = boundary_reasons + (["correction_marks_require_review"] if correction_candidates else [])
+        if _incomplete_reread(local_arithmetic):
+            review_reasons.append('arithmetic_reread_incomplete')
         return {"pipeline_version": OCR_PIPELINE_VERSION, "text_geometry": text_geometry,
                 "written_response_candidates": written_responses, "local_arithmetic_reread": local_arithmetic,
                 "engine": engine.name, "route": route, "engine_attempts": attempts, "quality": quality, "lines": lines,
@@ -794,13 +813,16 @@ def _prepare_page(image: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray]:
     frame_to_prepared = np.eye(3)
     lighting = estimate_page_lighting(gray)
     faint = faint_ink_centers(gray)
+    dark_rows = (faint_ink_centers(gray, underexposed=True)
+                 if 8 < brightness < 45 and shadow_ratio > .35 and (lighting is None or lighting.gain_floor >= 48)
+                 else ())
     crop_would_drop_ink = False
     if page is not None and page_ratio >= .30:
         corners = cv2.approxPolyDP(page, .02 * cv2.arcLength(page, True), True)
         if len(corners) == 4:
-            if lighting is not None or len(faint):
+            if lighting is not None or len(faint) or len(dark_rows):
                 margin = max(4, min(gray.shape) * .01)
-                for centers in ((lighting.ink_centers, faint) if lighting is not None else (faint,)):
+                for centers in (lighting.ink_centers if lighting is not None else (), faint, dark_rows):
                     outside = 0
                     for point in centers:
                         if cv2.pointPolygonTest(corners, tuple(point), True) < -margin:
@@ -814,16 +836,22 @@ def _prepare_page(image: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray]:
             if not crop_would_drop_ink:
                 working, frame_to_prepared = _perspective_crop(image, corners.reshape(4, 2).astype("float32"), return_transform=True)
                 perspective_applied = True
-    if lighting is not None:
+    if len(dark_rows):
+        # Use local contrast only for recognition. Keep the raw colour frame,
+        # coordinates and quality warnings for verification and answer binding.
+        normalized = contrast_view(cv2.cvtColor(working, cv2.COLOR_BGR2GRAY))
+    elif lighting is not None:
         recognition_gray = compensate_lighting(gray, lighting)
         if perspective_applied:
             recognition_gray = cv2.warpPerspective(recognition_gray, frame_to_prepared, (working.shape[1], working.shape[0]))
     else:
         recognition_gray = cv2.cvtColor(working, cv2.COLOR_BGR2GRAY)
-    normalized = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(recognition_gray)
-    return cv2.cvtColor(normalized, cv2.COLOR_GRAY2BGR), {"passed": not issues, "issues": issues,
+    if not len(dark_rows):
+        normalized = cv2.cvtColor(cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(recognition_gray), cv2.COLOR_GRAY2BGR)
+    return normalized, {"passed": not issues, "issues": issues,
             "metrics": {"sharpness": round(sharpness, 1), "brightness": round(brightness, 1), "glare_ratio": round(glare_ratio, 4), "shadow_ratio": round(shadow_ratio, 4), "page_ratio": round(page_ratio, 3), **content_metrics},
-            "transforms": {"perspective_correction": perspective_applied, "illumination_compensated": lighting is not None,
+            "transforms": {"perspective_correction": perspective_applied, "illumination_compensated": lighting is not None or bool(len(dark_rows)),
+                "underexposed_rows": bool(len(dark_rows)),
                 "faint_ink_detected": len(faint) > 0,
                 "crop_skipped_shadow_ink": crop_would_drop_ink, "orientation": "unverified_0_degrees",
                 "frame_to_prepared": frame_to_prepared.tolist(), "prepared_size": [working.shape[1],working.shape[0]]},

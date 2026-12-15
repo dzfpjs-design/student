@@ -19,7 +19,7 @@ def revalidate_tutor_dispatch(*, database, repository, knowledge_base, confirmat
         session_id, child_id, action_id, request_hash, subject, question,
         prompt_id, item_version, parent_turn_id, ocr_confirmation_id,
         question_target, expected_user_prompt, consent_version, expected_attempt,
-        accepting_result=False,check_response_id=None,check_response_binding=None):
+        accepting_result=False,check_response_id=None,check_response_binding=None,retest_intake=None):
     with database.connect() as c:
         c.execute('BEGIN')
         session = c.execute('''SELECT ds.child_id,ds.status,cp.status AS child_status
@@ -62,15 +62,18 @@ def revalidate_tutor_dispatch(*, database, repository, knowledge_base, confirmat
         if original.confirmed_text!=question:
             raise TutorDispatchRevokedError()
     context = repository.tutoring_context(session_id)
+    if retest_intake is not None and retest_intake != (context['task'],context['recalls']):
+        raise TutorDispatchRevokedError()
     names = [child['nickname'] for child in repository.list_children()]
     if native_curriculum:
         current = realtime_native_curriculum.cloud_context(native_curriculum, grade=context['child'].get('grade','未知'),
             region=context['child'].get('curriculum_region','未知'), subject=subject, question=question, names=names)
     else:
-        references = [] if independent else knowledge_base.grounding_context(child_id,subject,question,2)
+        omit_intake = independent or retest_intake is not None
+        references = [] if omit_intake else knowledge_base.grounding_context(child_id,subject,question,2)
         current = build_tutor_cloud_context(grade=context['child'].get('grade','未知'),
             curriculum_region=context['child'].get('curriculum_region','未知'),subject=subject,question=question,
-            task=None if independent else context['task'],recalls=[] if independent else context['recalls'],
+            task=None if omit_intake else context['task'],recalls=[] if omit_intake else context['recalls'],
             known_child_names=names,knowledge_context=references)
     from .reviewed_tutor_projection import is_projected, cloud_context as projected_tutor_context
     if is_projected(question_target):

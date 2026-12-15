@@ -722,6 +722,46 @@ class DocumentMonitoringService:
         return cloud_answers
 
     @staticmethod
+    def _strict_answer_disputed(details, facts, cloud_answers):
+        """A cross and a confident OCR score cannot settle two readings of this same answer."""
+        from .document_page_question_inventory import _box, _line_box, _near
+        from .observed_question_regions import printed_word_key
+
+        key = printed_word_key(facts['question_text'])
+        if key in cloud_answers:
+            remote = cloud_answers[key]
+            if remote is None:  # repeated printed stem, no unique association
+                return True
+            ink = [item['text'] for item in DocumentMonitoringService._answer_evidence(remote)
+                   if item['source'] == 'handwritten']
+            if ink and (len(ink) != 1 or printed_word_key(re.sub(r'^[=＝]\s*', '', ink[0]))
+                        != printed_word_key(facts['answer_text'])):
+                return True
+        crop = _box(facts.get('crop_bbox_xywh'))
+        if not crop:
+            return True
+        for line in details.get('lines') or []:
+            if (isinstance(line, dict) and any(line.get(k) for k in
+                    ('local_reread_conflict', 'notation_reread', 'operator_reread')) and _near(_line_box(line), crop)):
+                return True
+        fallback = details.get('cloud_vision_fallback')
+        review = fallback.get('region_review') if isinstance(fallback, dict) else None
+        if not isinstance(review, dict):
+            return False
+        frame = details.get('monitor_frame_sha256')
+        if not frame or frame != review.get('source_frame_sha256'):
+            return True
+        for row in review.get('rows') or []:
+            if (not isinstance(row, dict) or row.get('role') not in ('work', 'printed')
+                    or not (row.get('status') == 'conflicts' or row.get('local_disputed'))):
+                continue
+            region = row.get('prepared_region')
+            box = _box([region.get(k) for k in ('x', 'y', 'width', 'height')]) if isinstance(region, dict) else None
+            if not box or _near(box, crop):
+                return True
+        return False
+
+    @staticmethod
     def _record_question_observations(connection: Any, artifact: Any, revision_id: str, now: str, *, legacy=False) -> None:
         """Persist complete local question blocks and queue marked ones once.
 
@@ -745,6 +785,8 @@ class DocumentMonitoringService:
         local_engine = pipeline.get("engine") if isinstance(pipeline, dict) else None
         local_route = pipeline.get("route") if isinstance(pipeline, dict) else None
         strict_facts = {}
+        strict_stems = set()
+        ambiguous_stems = set()
         corrections = {}
         orientation = ((pipeline.get('quality') or {}).get('orientation_evidence') or {}) if isinstance(pipeline, dict) else {}
         strict_source = artifact['status'] == 'completed' and orientation.get('ambiguous') is False
@@ -757,6 +799,10 @@ class DocumentMonitoringService:
             if (strict_source and not mark.get("needs_manual_boundary_check", True) and isinstance(facts, dict)
                     and isinstance(facts.get("question_text"), str) and isinstance(facts.get("answer_text"), str)
                     and type(facts.get("confidence")) in (int, float) and .90 <= facts["confidence"] <= 1):
+                stem = DocumentMonitoringService._question_fingerprint(facts['question_text'])
+                if stem in strict_stems:
+                    ambiguous_stems.add(stem)
+                strict_stems.add(stem)
                 strict_facts[key] = facts
         for block in blocks:
             if not isinstance(block, dict):
@@ -801,7 +847,8 @@ class DocumentMonitoringService:
         page_text = DocumentMonitoringService._normalized_text(str(artifact["extracted_text"] or ""))
         # Preserve boundaries within digit strings and case-sensitive symbols.
         # Only join sources on a complete printed stem in this one artifact.
-        cloud_answers = {} if legacy else DocumentMonitoringService._unique_cloud_answers(cloud_blocks, blocks)
+        comparable_answers = DocumentMonitoringService._unique_cloud_answers(cloud_blocks, blocks)
+        cloud_answers = {} if legacy else comparable_answers
         marked = {
             DocumentMonitoringService._normalized_text(item["question_text"])
             for item in MistakeCaptureService._marked_wrong_questions(details)
@@ -898,6 +945,13 @@ class DocumentMonitoringService:
             roles = {item['source'] for item in DocumentMonitoringService._answer_evidence(answer_evidence)}
             answer_evidence.extend(item for item in (cloud_answers.get(printed_word_key(question_text)) or [])
                                    if item['source'] not in roles)
+            disputed = bool(facts and (fingerprint in ambiguous_stems
+                                      or DocumentMonitoringService._strict_answer_disputed(details, facts, comparable_answers)))
+            if disputed:
+                # Keep the mark for review. No guessed answer can become an
+                # automatic score, graph link, or an independent retest.
+                answer_evidence = [item for item in answer_evidence
+                                   if isinstance(item, dict) and item.get('source') == 'grading_mark']
             DocumentMonitoringService._record_answer_evidence(
                 connection, occurrence_id=occurrence_id, question_id=question_id,
                 artifact=artifact, revision_id=revision_id,
@@ -938,6 +992,7 @@ class DocumentMonitoringService:
                        ) VALUES(?,?,?,'prepared',?,?,?)""",
                     (str(uuid4()), candidate_id, artifact["child_id"],
                      json.dumps({"question_text": question_text, "source": "continuous_document_monitor",
+                                 **({"review_reason": "conflicting_answer_readings"} if disputed else {}),
                                  "correctness": "unverified_mark_for_review"}, ensure_ascii=False),
                      now, f"auto-marked:{revision_id}:{fingerprint[:16]}"),
                 )

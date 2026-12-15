@@ -17,7 +17,7 @@ from .model_gateway import ModelRequest, ModelNotConfiguredError, ModelResponseE
 from .ordinary_learning_text_projection import _known_family_names, _plain, _privacy, TextProjectionBlocked
 from .privacy_operation_receipt import generation
 from .proactive_plan import PlanError, day_context, record_day_result, _now
-from .course_learning_state import MOVES
+from .course_learning_state import MOVES, instruction as focus_instruction
 from .tutor_independent_reply import _current_help_disclosure, _passages
 
 SCOPE = 'proactive_course_practice_v2'
@@ -318,6 +318,8 @@ class ProactivePractice:
         focus_at = {}
         for item in day['teaching_focus']:
             _, instruction, preferred = MOVES[item['action']]
+            if item.get('strategy'):
+                instruction = focus_instruction(item)
             positions = [idx for idx,(goal,_) in enumerate(sequence) if goal['node_id']==item['node_id']]
             if positions:
                 idx = next((p for p in positions if sequence[p][1]==preferred), positions[0])

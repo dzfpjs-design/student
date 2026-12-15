@@ -7,6 +7,7 @@ import { configureDocumentCameraAutofocus, mediaDeviceFailure, mediaDeviceRegist
 import type { DocumentMonitorState, DocumentMonitorStatus, DocumentOcrPreviewPhase, DocumentPageRevision } from './types'
 import { CAMERA_DEVICE_COMMAND, CAMERA_DEVICE_STATUS, CameraFrameClock, type CameraDeviceCommand, type CameraStatusRequest, type DocumentInspectionOutput, requestCameraDevice, waitForCameraFrame } from './cameraDeviceRuntime'
 import { documentCameraReservedForCapture, registerDocumentMonitorHandoff } from './documentCameraHandoff'
+import { DocumentCameraExposure } from './documentCameraExposure'
 import { selectOcrTextCandidate } from './tutorOcrEvidence'
 import { publishVoiceDocumentCapture, releaseVoiceDocumentCapture } from './voiceCaptureContext'
 import { DocumentVisibilityChannel } from './documentVisibilityChannel'
@@ -27,7 +28,7 @@ const BLACK_FRAME_REARM_MS = 5_000
 const LATE_HOMEWORK_LOOKUP_LIMIT_MS = 5 * 60_000
 const BLACK_VIDEO_MESSAGE = '高拍仪画面接近全黑，暂时无法识别。请检查镜头是否被挡住，或打开补光、增加桌面照明。画面恢复后会自动识别。'
 type MonitorDiagnostic = 'frame_state' | 'frame_stalled' | 'ocr_started' | 'ocr_pending' | 'ocr_result' | 'ocr_discarded' | 'ocr_retry_considered' | 'revision_saved' | 'revision_inflight_interrupted' | 'revision_historical' | 'ocr_failed' | 'ocr_unconfirmed' | 'revision_failed' | 'revision_unconfirmed' | 'post_revision_failed'
-function monitorDiagnostic(event: MonitorDiagnostic, details: Record<string, unknown> = {}, level: 'info' | 'warn' = 'info'): void {
+function monitorDiagnostic(event: MonitorDiagnostic | 'exposure', details: Record<string, unknown> = {}, level: 'info' | 'warn' = 'info'): void {
   try { void window.desktop?.recordRendererDiagnostic?.({ event: `document.monitor.${event}`, level, details })?.catch(() => undefined) }
   catch { /* Diagnostics must never interrupt the camera or OCR. */ }
 }
@@ -127,6 +128,7 @@ export function ContinuousDocumentMonitor({
 }): React.JSX.Element {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
+  const exposureRef = useRef<DocumentCameraExposure | null>(null)
   const firstFrameTimerRef = useRef<number | null>(null)
   const firstFramePollRef = useRef<number | null>(null)
   const firstVideoFrameRef = useRef<number | null>(null)
@@ -224,6 +226,7 @@ export function ContinuousDocumentMonitor({
   useLayoutEffect(() => {
     analysisActiveRef.current = analysisActive
     if (!analysisActive) {
+      void exposureRef.current?.suspend()
       lateHomeworkRead.current?.abort()
       blackFramesRef.current = null
       if (blackRecoveryRef.current) blackRecoveryRef.current.stableSince = null
@@ -394,7 +397,13 @@ export function ContinuousDocumentMonitor({
     }
     const stream = streamRef.current
     streamRef.current = null
-    stream?.getTracks().forEach((track) => track.stop())
+    const restoring = exposureRef.current?.close()
+    exposureRef.current = null
+    const stop = () => stream?.getTracks().forEach((track) => track.stop())
+    if (restoring) {
+      const stopped = restoring.then(stop, stop)
+      releasePendingRef.current = Promise.all([releasePendingRef.current, stopped]).then(([released]) => released)
+    } else stop()
     const leases = leaseRef.current ? [leaseRef.current] : []
     leaseRef.current = null
     trialPolicyRef.current = undefined
@@ -812,6 +821,9 @@ export function ContinuousDocumentMonitor({
       }
       streamRef.current = stream
       leaseRef.current = lease.lease_id
+      exposureRef.current = new DocumentCameraExposure(track, exposure_status => {
+        monitorDiagnostic('exposure', { exposure_status }, exposure_status.endsWith('failed') ? 'warn' : 'info')
+      })
       // A missing endpoint or stale epoch disables only this optional local
       // observation channel. It never interrupts camera or OCR operation.
       const serverGeneration = monitorGenerationRef.current
@@ -979,6 +991,12 @@ export function ContinuousDocumentMonitor({
   useLayoutEffect(() => () => { runningRef.current = false; void release('document_monitor_unmounted') }, [release, sessionId])
 
   useEffect(() => {
+    const onExit = () => { runningRef.current = false; void release('document_monitor_unmounted') }
+    window.addEventListener('pagehide', onExit)
+    return () => window.removeEventListener('pagehide', onExit)
+  }, [release])
+
+  useEffect(() => {
     const query = (event: Event): void => {
       const detail = (event as CustomEvent<CameraStatusRequest>).detail
       if (detail?.sessionId === sessionId && detail.device === 'document_camera') detail.resolve(deviceFrameClock.current.read('document_camera', videoRef.current, streamRef.current, runningRef.current, status === 'unavailable' ? 'DOCUMENT_CAMERA_UNAVAILABLE' : null))
@@ -1120,6 +1138,7 @@ export function ContinuousDocumentMonitor({
       const previousBlack = blackFramesRef.current
       const blackRecovery = blackRecoveryRef.current
       const now = performance.now()
+      exposureRef.current?.observe(features, decision.motionScore, now)
       if (features.brightness <= 8 && features.contrast <= 4) {
         if (blackRecovery) blackRecovery.stableSince = null
         const firstAt = previousBlack && now - previousBlack.lastAt <= BLACK_FRAME_MAX_GAP_MS ? previousBlack.firstAt : now
