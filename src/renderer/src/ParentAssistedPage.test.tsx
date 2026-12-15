@@ -49,6 +49,8 @@ it('reads the per-child photo grant, persists the selected recipient and restore
 const child = { child_id: 'grade-four', nickname: '果果', grade: '四年级', curriculum_region: '南京', status: 'active' }
 const now = '2026-11-30T11:00:07Z'
 const frame = (id: string, text: string, anchor = 'paper') => ({ preview_id: id, anchor_id: anchor, created_at: now, text, question_count: 1 })
+const warning = { artifact_id: 'quality-only', created_at: now, question_count: null, review_only: true,
+  text: '几何练习 · 第一部分\n' + '请根据题图写出算式。'.repeat(65) + '\n  末行  3 × 4 = 12' }
 const receipt = {
   unread_ink_regions: [{zone:'下部'}],
   cloud_only_candidates: [{source_id:'photo',reading:'14+15=30',prepared_region:{x:22,y:60,width:120,height:19}}],
@@ -185,6 +187,85 @@ it('confirms the paper, selects complementary frames, retries the same action an
   expect(attempts).toHaveLength(2)
 })
 
+it('expands the complete saved OCR locally without selecting, uploading or submitting a warning page', async () => {
+  const calls: string[] = []
+  const submitted: Record<string, unknown>[] = []
+  async function request<T>(path: string, options?: RequestInit): Promise<T> {
+    calls.push(path)
+    if (path.endsWith('/worksheet-photo-review')) return {child_id: child.child_id, enabled:false, available:false, version:'0'} as T
+    if (path.endsWith('/assisted-page-previews?include_published=true')) return {sessions:[
+      {session_id:'session-1',started_at:now}, {session_id:'other', started_at:'2026-11-28T12:00:00Z'},
+    ]} as T
+    if (path.includes('session_id=session-1')) return {items:[warning,
+      {...frame('clean', '清晰的预览题干'), printed_pair:{previous_preview_id:warning.artifact_id,question_count:2,recovered_numbers:[1]}},
+    ]} as T
+    if (path.includes('session_id=other')) return {items:[{...warning,artifact_id:'empty',text:null}]} as T
+    if (options?.method === 'POST') { submitted.push(JSON.parse(String(options.body))); return receipt as T }
+    if (path.endsWith('/sheet-1')) return receipt as T
+    return {items:[]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  const card = await screen.findByRole('article',{name:/仅供核对的纸页/})
+  expect(card).toHaveTextContent('画质警告')
+  expect(card).toHaveTextContent('不能作为完整题目入本或安排复测')
+  expect(within(card).queryByRole('checkbox')).toBeNull()
+  expect(card).not.toHaveTextContent('末行')
+  const requests = calls.length
+  const view = within(card).getByRole('button',{name:/查看识别全文/})
+  expect(view).toHaveAttribute('type','button')
+  expect(view).toHaveAttribute('aria-expanded','false')
+  fireEvent.click(view)
+  expect(view).toHaveAttribute('aria-expanded','true')
+  expect(document.getElementById(view.getAttribute('aria-controls')!)?.textContent).toBe(warning.text)
+  expect(screen.getByRole('button',{name:'录入错题本并安排复测'})).toBeDisabled()
+  fireEvent.click(within(card).getByRole('button',{name:/收起识别全文/}))
+  expect(card).not.toHaveTextContent('末行')
+  expect(calls).toHaveLength(requests)
+  fireEvent.click(view)
+  fireEvent.change(screen.getByLabelText('选择作业日期'),{target:{value:'other'}})
+  expect(await screen.findByText(/这一页没有可读文字/)).toBeVisible()
+  expect(screen.queryByText(/末行/)).toBeNull()
+  expect(screen.queryByRole('button',{name:/查看识别全文/})).toBeNull()
+  expect(submitted).toHaveLength(0)
+  fireEvent.change(screen.getByLabelText('选择作业日期'),{target:{value:'session-1'}})
+  fireEvent.click(await screen.findByRole('checkbox', {name:/清晰的预览题干/}))
+  expect(screen.getByRole('button',{name:'清除已选 1 条'})).toBeVisible()
+  fireEvent.click(screen.getByRole('checkbox',{name:/确认来自同一张纸/}))
+  fireEvent.click(screen.getByRole('checkbox',{name:/孩子在家长讲解后完成/}))
+  click('录入错题本并安排复测')
+  await screen.findByRole('article',{name:'错题本入本结果'})
+  expect(submitted).toHaveLength(1)
+  expect(submitted[0].preview_ids).toEqual(['clean'])
+  expect(submitted[0]).not.toHaveProperty('artifact_id')
+  expect(JSON.stringify(submitted)).not.toMatch(/quality-only|几何练习|末行/)
+  expect(calls.some(path => path.includes('/cloud-review'))).toBe(false)
+})
+
+it('clears a stale formal selection when a refreshed page is marked review only', async () => {
+  let changed = false
+  const mutations: string[] = []
+  async function request<T>(path: string, options?: RequestInit): Promise<T> {
+    if (options?.method === 'POST') mutations.push(path)
+    if (path.endsWith('/assisted-page-previews?include_published=true')) return {sessions:[{session_id:'session-1',started_at:now}]} as T
+    if (path.includes('session_id=')) return {items:[changed ? warning :
+      {artifact_id:warning.artifact_id,created_at:now,text:'前次显示的整页'}]} as T
+    return {items:[]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('checkbox',{name:/前次显示的整页/}))
+  fireEvent.click(screen.getByRole('checkbox',{name:/确认来自同一张纸/}))
+  fireEvent.click(screen.getByRole('checkbox',{name:/孩子在家长讲解后完成/}))
+  expect(screen.getByRole('button',{name:'录入错题本并安排复测'})).toBeEnabled()
+  changed = true
+  click('刷新纸面记录')
+  expect(await screen.findByText(/已取消选择/)).toBeVisible()
+  expect(screen.getByRole('checkbox',{name:/确认来自同一张纸/})).not.toBeChecked()
+  expect(screen.getByRole('button',{name:'录入错题本并安排复测'})).toBeDisabled()
+  expect(mutations).toEqual([])
+})
+
 it('records a saved page from a session without previews and reads its receipt', async () => {
   let submitted: Record<string, unknown> | undefined
   async function request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -266,7 +347,7 @@ it('compares a new session capture with an old fragment and reads the amended pa
       return {...paper,recognized_count:2} as T
     }
     if (path.endsWith('/assisted-page-previews')) return {sessions:[{session_id:'new-session',started_at:newer.created_at}]} as T
-    if (path.includes('session_id=new-session')) return {items:[newer],has_more:false} as T
+    if (path.includes('session_id=new-session')) return {items:[{...warning,created_at:newer.created_at},newer],has_more:false} as T
     if (path.endsWith('include_published=true')) return {sessions:[]} as T
     if (path.endsWith('/sheet-1')) return {...paper,partial_questions:partial ? paper.partial_questions : [],recognized_count:partial ? 1 : 2} as T
     return {items:[paper]} as T
@@ -276,6 +357,7 @@ it('compares a new session capture with an old fragment and reads the amended pa
   fireEvent.click(await screen.findByRole('button',{name:/已入 1 道/}))
   fireEvent.click(await screen.findByRole('button',{name:'用新拍的题首补全这道题'}))
   fireEvent.change(await screen.findByLabelText('选择补拍画面'),{target:{value:'newer'}})
+  expect(screen.queryByRole('option',{name:/几何练习/})).toBeNull()
   expect(screen.getByText('补拍题号及需要比对的文字')).toBeTruthy()
   expect(screen.getByRole('button',{name:'核对并补全题干'})).toBeDisabled()
   fireEvent.click(screen.getByRole('checkbox',{name:/我已对照原卷/}))

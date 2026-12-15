@@ -155,6 +155,46 @@ def test_disputed_number_after_supplement_is_held_without_a_false_mastery_or_an_
             assert c.execute('SELECT COUNT(*) FROM mistake_learning_original_review').fetchone()[0] == 0
 
 
+def test_published_warning_keeps_full_text_after_restart_without_granting_intake(tmp_path):
+    from test_visual_capture_producer import configure, capture, revise
+    from home_study_agent.parent_assisted_pages import ParentAssistedPages
+    settings = Settings(data_dir=tmp_path, database_path=tmp_path/'app.db',
+                        maintenance_enabled=False, session_token=LOCAL['X-HSC-Session'])
+    listing = BASE+'/assisted-page-previews'
+    text = ('分栏练习，部分线条被遮住。\n' * 48) + '请根据图形核对最后一行。'
+    with TestClient(create_app(settings), client=('127.0.0.1', 4170)) as client:
+        client.headers.update(LOCAL)
+        configure(client)
+        route, db, _ = start_homework(client)
+        sid = route.split('/')[3]
+        headers = unlock(client, setup=True)
+        artifact, _ = capture(client, sid, key='warning-sheet')
+        aid = artifact['artifact_id']
+        with db.connect() as c:
+            c.execute("UPDATE capture_artifact SET status='quality_warning',extracted_text=? WHERE artifact_id=?", (text, aid))
+            c.commit()
+        params = {'include_published': True, 'session_id': sid}
+        assert client.get(listing, params=params, headers=headers).json()['items'] == []
+        assert revise(client, sid, artifact).is_success
+        assert client.get(listing, params={'session_id':sid}, headers=headers).json()['items'] == []
+        assert not client.get(listing, params=params).is_success
+        assert sid in [s['session_id'] for s in client.get(listing, params={'include_published':True},
+                                                           headers=headers).json()['sessions']]
+        shown = client.get(listing, params=params, headers=headers).json()['items']
+        assert len(shown) == 1 and shown[0]['review_only'] is True
+        assert shown[0]['text'] == text and shown[0]['artifact_id'] == aid
+        assert 'preview_id' not in shown[0] and shown[0]['question_count'] is None
+        data = {'session_id':sid,'artifact_id':aid,'expected_count':1,'helper':'mother',
+                'whole_page_assisted':True,'client_action_id':'do-not-register-warning'}
+        assert client.post(BASE+'/assisted-pages', json=data, headers=headers).status_code == 404
+        with db.connect() as c:
+            assert ParentAssistedPages._matching_formal(c,CHILD,sid,[]) is None
+            assert not c.execute('SELECT 1 FROM parent_assisted_page').fetchone()
+    with TestClient(create_app(settings), client=('127.0.0.1',4170)) as client:
+        headers = unlock(client, setup=False)
+        assert client.get(listing, params=params, headers=headers).json()['items'] == shown
+
+
 def test_formal_artifact_reads_its_own_completed_job_and_requires_same_image_for_preview_join(tmp_path, monkeypatch):
     from test_visual_capture_producer import configure, capture, revise
     settings = Settings(data_dir=tmp_path, database_path=tmp_path/'app.db',

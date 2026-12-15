@@ -13,16 +13,22 @@ class AssistedPageError(ValueError):
 
 
 # Only published page revisions can appear as standalone sources in the parent desk.
+# Only the parent's explicit listing may show a quality warning. Source
+# resolution and preview matching still require a completed artifact.
 _FORMAL_PAGES = """WITH formal AS (
     SELECT a.artifact_id, a.child_id, a.session_id, a.created_at, a.extracted_text,
+           a.status='quality_warning' AS review_only,
            json_extract(a.details_json,'$.local_pipeline.image_sha256') AS image_hash,
            json_extract(a.details_json,'$.monitor_generation') AS generation,
            a.client_action_id, json_extract(a.details_json,'$.monitor_capture_phase') AS phase,
            json_extract(a.details_json,'$.monitor_frame_sha256') AS monitor_frame
     FROM document_page_revision r JOIN capture_artifact a
       ON a.artifact_id=r.artifact_id AND a.child_id=r.child_id AND a.session_id=r.session_id
-    WHERE a.child_id=:child AND a.status='completed' AND a.artifact_type='document_ocr'
-      AND json_valid(a.details_json)
+    WHERE a.child_id=:child AND a.artifact_type='document_ocr' AND json_valid(a.details_json)
+      AND (a.status='completed' OR (:show_warnings AND a.status='quality_warning'
+           AND length(trim(a.extracted_text))>0
+           AND json_extract(a.details_json,'$.monitor_frame_sha256') =
+               json_extract(a.details_json,'$.local_pipeline.image_sha256')))
       AND coalesce(json_extract(a.details_json,'$.monitor_capture_kind'),'single_frame')='single_frame'
       AND length(json_extract(a.details_json,'$.local_pipeline.image_sha256'))=64) """
 
@@ -114,7 +120,8 @@ class ParentAssistedPages:
             # belong to the same read snapshot, including during a revocation.
             c.execute('BEGIN')
             _child(c, child)
-            params = {'child': child, 'offset': offset, 'session': session, 'include_published': include_published}
+            params = {'child': child, 'offset': offset, 'session': session, 'include_published': include_published,
+                      'show_warnings': include_published}
             if not session:
                 rows = c.execute(_FORMAL_PAGES + """SELECT s.session_id,s.started_at,s.status FROM daily_session s
                     WHERE s.child_id=:child AND (EXISTS (SELECT 1 FROM document_ocr_preview p
@@ -126,12 +133,13 @@ class ParentAssistedPages:
             rows = c.execute(_FORMAL_PAGES + """
                 SELECT p.preview_id AS id,p.created_at,p.text,p.question_count,p.page_draft_json,
                        p.frame_sha256,p.preview_id,NULL AS artifact_id,
-                       p.phase,p.client_action_id,p.monitor_generation
+                       p.phase,p.client_action_id,p.monitor_generation,0 AS review_only
                 FROM document_ocr_preview p WHERE p.child_id=:child AND p.session_id=:session
                 UNION ALL
-                SELECT f.artifact_id,f.created_at,substr(f.extracted_text,1,500),NULL,NULL,
-                       CASE WHEN f.monitor_frame=f.image_hash THEN f.image_hash END,NULL,f.artifact_id,
-                       f.phase,f.client_action_id,f.generation
+                SELECT f.artifact_id,f.created_at,
+                       CASE WHEN f.review_only THEN f.extracted_text ELSE substr(f.extracted_text,1,500) END,NULL,NULL,
+                       CASE WHEN NOT f.review_only AND f.monitor_frame=f.image_hash THEN f.image_hash END,NULL,f.artifact_id,
+                       f.phase,f.client_action_id,f.generation,f.review_only
                 FROM formal f WHERE :include_published AND f.session_id=:session
                 ORDER BY created_at DESC,id LIMIT 21 OFFSET :offset""", params).fetchall()
             items = []
@@ -139,6 +147,8 @@ class ParentAssistedPages:
                 item = {k: row[k] for k in ('created_at', 'text', 'question_count')}
                 if row['artifact_id']:
                     item['artifact_id'] = row['artifact_id']
+                    if row['review_only']:
+                        item['review_only'] = True
                 else:
                     item.update(preview_id=row['preview_id'], anchor_id=_anchor(row))
                 items.append(item)
@@ -152,7 +162,7 @@ class ParentAssistedPages:
             JOIN document_ocr_preview p ON p.session_id=f.session_id AND p.child_id=f.child_id
             AND p.frame_sha256=f.image_hash AND p.monitor_generation=f.generation
             WHERE f.session_id=:session AND p.preview_id IN (SELECT value FROM json_each(:ids))
-            LIMIT 2""", {'child': child, 'session': session, 'ids': _json(ids)}).fetchall()
+            LIMIT 2""", {'child': child, 'session': session, 'ids': _json(ids), 'show_warnings': False}).fetchall()
         return rows[0][0] if len(rows) == 1 else None
 
     @staticmethod

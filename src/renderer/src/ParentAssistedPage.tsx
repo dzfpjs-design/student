@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { requestParentLocal } from './api'
 import { GeometryReview } from './GeometryReview'
 import { bookSubjects } from './MistakeBookBrowse'
@@ -9,8 +9,12 @@ type Session = { session_id: string; started_at: string; status: string }
 type Preview = { preview_id: string; anchor_id: string; created_at: string; text: string; question_count: number
   printed_pair?: {previous_preview_id: string; question_count: number; recovered_numbers: number[]} }
 type FormalPage = { artifact_id: string; created_at: string; text: string | null }
-type PaperRecord = (Preview | FormalPage) & { geometry?: unknown }
+type SelectablePaper = (Preview | FormalPage) & { geometry?: unknown; review_only?: false }
+type WarningPage = FormalPage & { question_count: null; review_only: true }
+type PaperRecord = SelectablePaper | WarningPage
 const recordId = (record: PaperRecord) => 'artifact_id' in record ? record.artifact_id : record.preview_id
+const isPreview = (record: PaperRecord): record is Preview =>
+  !record.review_only && !('artifact_id' in record) && typeof record.preview_id === 'string' && !!record.preview_id
 type Helper = 'mother' | 'father' | 'guardian'
 type CloudReading = { status: 'agrees' | 'conflicts' | 'partial' | 'unreadable'; reading: string }
 type ReviewFocus = { component: 'unit' | 'closing_parenthesis' | 'operator'; stroke_observation?: 'same_line_closing_parenthesis' | 'shorter_than_same_line_digit' | 'separate_lower_mark'; supported_unit?: string; pixel_reading?: {text: string}; frame_region?: {x: number; y: number; width: number; height: number} }
@@ -198,9 +202,9 @@ function PrintedRecapture({ page, partialId, request, refresh }: { page: Page; p
   const list = `${base}/assisted-page-previews`
   const sessions = useRead<{sessions: Session[]}>(request,open ? list : '')
   const selectedSession = session || sessions.data?.sessions[0]?.session_id || ''
-  const captures = useRead<{items: Preview[]; has_more: boolean}>(request,open && selectedSession ?
+  const captures = useRead<{items: PaperRecord[]; has_more: boolean}>(request,open && selectedSession ?
     `${list}?session_id=${encodeURIComponent(selectedSession)}&offset=${offset}` : '')
-  const options = captures.data?.items.filter(f => !page.preview_ids?.includes(f.preview_id) && Date.parse(f.created_at) >= Date.parse(page.created_at)) ?? []
+  const options = captures.data?.items.filter(isPreview).filter(f => !page.preview_ids?.includes(f.preview_id) && Date.parse(f.created_at) >= Date.parse(page.created_at)) ?? []
   const chosen = options.find(f => f.preview_id === preview)
   function change() { setPreview(''); setConfirmed(false); setFeedback('') }
   async function submit() {
@@ -413,6 +417,32 @@ async function actionId(childId: string, payload: object): Promise<string> {
   return [h.slice(0, 8), h.slice(8, 12), h.slice(12, 16), h.slice(16, 20), h.slice(20)].join('-')
 }
 
+function ReadOnlyPaper({ frame }: { frame: WarningPage }) {
+  const id = useId()
+  const [expanded, setExpanded] = useState(false)
+  const text = frame.text ?? ''
+  const excerpt = text.trim()
+  const stamp = time(frame.created_at)
+  return <article className="assisted-page-frame" aria-label={`仅供核对的纸页 · ${stamp}`}>
+    <div style={{ minWidth: 0, width: '100%' }}>
+      <strong>{stamp} · 已保存整页</strong>
+      <span className="assisted-page-source" style={{ color: '#874610' }}>画质警告 · 仅供核对</span>
+      <small>识别文字可能有遗漏或误读，不能作为完整题目入本或安排复测。</small>
+      {excerpt ? <>
+        {!expanded && <span className="assisted-page-excerpt">{excerpt.slice(0, 64)}{excerpt.length > 64 && '…'}</span>}
+        <div className="assisted-page-actions">
+          <button type="button" className="secondary-button" aria-expanded={expanded} aria-controls={id}
+            aria-label={`${expanded ? '收起' : '查看'}识别全文 · ${stamp}`}
+            onClick={() => setExpanded(value => !value)}>{expanded ? '收起识别全文' : '查看识别全文'}</button>
+        </div>
+        <div id={id} hidden={!expanded} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginTop: '.5rem' }}>
+          {expanded && text}
+        </div>
+      </> : <p>这一页没有可读文字，请对照原卷或重新拍摄。</p>}
+    </div>
+  </article>
+}
+
 function PageForm({ child, session, base, request, onSaved, photoScope }: {
   photoScope: string
   child: ChildProfile; session: string; base: string; request: Request; onSaved: (page: string) => void
@@ -420,7 +450,7 @@ function PageForm({ child, session, base, request, onSaved, photoScope }: {
   const [offsets, setOffsets] = useState([0])
   const offset = offsets[offsets.length - 1]
   const frames = useRead<{ items: PaperRecord[]; has_more: boolean }>(request, `${base}/assisted-page-previews?session_id=${encodeURIComponent(session)}&offset=${offset}&include_published=true`, photoScope)
-  const [selected, setSelected] = useState<PaperRecord[]>([])
+  const [selected, setSelected] = useState<SelectablePaper[]>([])
   const [subject, setSubject] = useState('')
   const [helper, setHelper] = useState<Helper>('guardian')
   const [count, setCount] = useState('')
@@ -435,9 +465,21 @@ function PageForm({ child, session, base, request, onSaved, photoScope }: {
   const wanted = numbered(numbers)
   const countValid = !count || (/^[1-9]\d{0,2}$/.test(count) && Number(count) <= 100 && (wanted?.length ?? 0) <= Number(count))
   const anchor = (p: Preview) => p.anchor_id || p.preview_id
-  function toggle(frame: PaperRecord) {
+  const items = frames.data?.items ?? []
+  const reviewIds = new Set(items.filter(p => p.review_only).map(recordId))
+  const selectionInvalid = selected.some(p => reviewIds.has(recordId(p)))
+  const ready = !!frames.data && !selectionInvalid && !!selected.length && samePage && confirmed && countValid && !!wanted
+  useLayoutEffect(() => {
+    if (!selectionInvalid) return
+    setSelected([])
+    setSamePage(false)
+    setConfirmed(false)
+    setError('此前选中的纸页有画质警告，已取消选择。请改选清晰的记录。')
+  }, [selectionInvalid])
+  function toggle(frame: SelectablePaper) {
+    if (reviewIds.has(recordId(frame))) return
     const partner = 'preview_id' in frame && frame.printed_pair &&
-      items.find(p=>'preview_id' in p && p.preview_id === frame.printed_pair?.previous_preview_id && p.preview_id !== frame.preview_id)
+      items.filter(isPreview).find(p => !reviewIds.has(p.preview_id) && p.preview_id === frame.printed_pair?.previous_preview_id && p.preview_id !== frame.preview_id)
     setSelected(old => {
       if (!old.length && partner) return [frame, partner]
       return old.some(p => recordId(p) === recordId(frame)) ? old.filter(p => recordId(p) !== recordId(frame)) : [...old, frame]
@@ -447,7 +489,7 @@ function PageForm({ child, session, base, request, onSaved, photoScope }: {
     setError('')
   }
   async function save() {
-    if (pending.current || !confirmed || !samePage || !selected.length || !wanted || !countValid) return
+    if (pending.current || !ready || !wanted) return
     pending.current = true
     setSaving(true)
     setError('')
@@ -475,11 +517,12 @@ function PageForm({ child, session, base, request, onSaved, photoScope }: {
       if (mounted.current) setSaving(false)
     }
   }
-  const items = frames.data?.items ?? []
   return <form onSubmit={e => { e.preventDefault(); void save() }}>
     <fieldset disabled={saving}><legend>选择同一面的纸面记录</legend>
       {frames.failed ? <Retry onClick={frames.retry}>该次作业的采集记录读取失败。</Retry> : !frames.data ? <p role="status">正在读取纸面文字…</p> :
         items.length ? <div className="assisted-page-frames">{items.map(frame => {
+          if (frame.review_only) return <ReadOnlyPaper key={frame.artifact_id} frame={frame}/>
+          if (reviewIds.has(recordId(frame))) return null
           const first = selected[0]
           const checked = selected.some(p => recordId(p) === recordId(frame))
           const formal = 'artifact_id' in frame
@@ -487,7 +530,7 @@ function PageForm({ child, session, base, request, onSaved, photoScope }: {
           const otherAnchor = first && 'preview_id' in first && !formal && anchor(frame) !== anchor(first)
           return <label key={recordId(frame)} className="assisted-page-frame"><input type="checkbox" checked={checked}
             disabled={!checked && (selected.length >= 32 || Boolean(standalone))} onChange={() => toggle(frame)} /><span><strong>{time(frame.created_at)}</strong> · {formal ? '已保存的纸页（单独选用）' : `初识 ${frame.question_count} 道`}
-            {!formal && frame.printed_pair && <small className="assisted-page-source">
+            {!formal && frame.printed_pair && !reviewIds.has(frame.printed_pair.previous_preview_id) && <small className="assisted-page-source">
               相邻画面题文对齐，合看有 {frame.printed_pair.question_count} 道完整题干。{!selected.length && '先选这条会一起选中前一张，可取消。'}
             </small>}
             {otherAnchor && ' · 请与已选记录核对是否同一面'}<span className="assisted-page-excerpt">{frame.text?.trim() || '此记录暂无可读文字'}</span>
@@ -511,7 +554,7 @@ function PageForm({ child, session, base, request, onSaved, photoScope }: {
       {(!countValid || !wanted) && <p role="alert">请输入 1 至 100 的整题数和题号。题号用顿号分隔，题号个数不能超过全页题数。</p>}
       <label className="assisted-page-attest"><input type="checkbox" checked={samePage} disabled={!selected.length} onChange={e => setSamePage(e.target.checked)}/>我已比对所选 {selected.length} 条采集记录，确认来自同一张纸的同一面。</label>
       <label className="assisted-page-attest"><input type="checkbox" checked={confirmed} disabled={!selected.length} onChange={e => setConfirmed(e.target.checked)}/>孩子在{helpers[helper]}讲解后完成本页，需要独立复测。</label>
-      <button type="submit" className="primary-button" disabled={saving || !selected.length || !samePage || !confirmed || !countValid || !wanted}>{saving ? '正在保存…' : '录入错题本并安排复测'}</button>
+      <button type="submit" className="primary-button" disabled={saving || !ready}>{saving ? '正在保存…' : '录入错题本并安排复测'}</button>
       {error && <p role="alert">{error}</p>}
     </fieldset>
   </form>
