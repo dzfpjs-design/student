@@ -544,6 +544,7 @@ describe('DocumentCameraCapture device lifecycle', () => {
     fireEvent.click(screen.getByRole('button', { name: '拍摄' }))
     expect(track.enabled).toBe(false)
     expect(screen.queryByText(/纸面偏暗/)).toBeNull()
+    expect(screen.getByAltText('待识别的作业图片').style.filter).toContain('brightness')
     expect(stop).not.toHaveBeenCalled()
     expect(release).not.toHaveBeenCalled()
     expect(documentCameraReservedForCapture()).toBe(true)

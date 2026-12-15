@@ -63,6 +63,8 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
   const exposureGraceRef = useRef<number | null>(null)
   const shadowFilterId = 'paper-shadow-' + useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const [paperReading, setPaperReading] = useState<PaperReading>()
+  const latestReading = useRef<PaperReading | undefined>(undefined)
+  const [capturedReading, setCapturedReading] = useState<PaperReading>()
   const deviceFrameClock = useRef(new CameraFrameClock())
   const leaseRef = useRef<string | null>(null)
   const cameraReservation = useRef<ReturnType<typeof reserveDocumentCameraForCapture>>(null)
@@ -150,6 +152,7 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
     const restoring = exposureRef.current?.close()
     exposureRef.current = null
     exposureGraceRef.current = null
+    latestReading.current = undefined
     setPaperReading(undefined)
     const reservation = cameraReservation.current
     cameraReservation.current = null
@@ -297,7 +300,11 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
       confirmedFrameLeaseRef.current = null
       exposureRef.current = new DocumentCameraExposure(track, (exposure_status, details) => {
         recordDocumentDiagnostic('document.capture.exposure', exposure_status.endsWith('failed') ? 'warn' : 'info', { exposure_status, ...details })
-      }, value => { if (isCurrent()) setPaperReading(value) })
+      }, value => {
+        if (!isCurrent()) return
+        latestReading.current = value
+        setPaperReading(value)
+      })
       track.addEventListener('ended', () => {
         if (streamRef.current !== stream) return
         release('device_disconnected')
@@ -411,6 +418,9 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
     }
     reviseCapture()
     captureSourceRef.current = { kind: 'camera', leaseId: leaseRef.current }
+    // Auto-capture can run in an earlier interval closure. Freeze the current
+    // display adjustment before releasing the track, never bake it into JPEG.
+    setCapturedReading(latestReading.current)
     setCaptured(image)
     recordDocumentDiagnostic('document.capture.frame_captured', 'info', { width: canvas.width, height: canvas.height })
     setRotation(0); setCrop(EMPTY_CROP); setMessage('已拍摄。请检查是否完整、清楚，再识别文字。')
@@ -728,6 +738,7 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
     const version = reviseCapture()
     captureSourceRef.current = null
     release('capture_replaced')
+    setCapturedReading(undefined)
     setCaptured(null); setRotation(0); setCrop(EMPTY_CROP); setMessage('正在载入图片。')
     try {
       const source = await fileToDataUrl(file)
@@ -763,7 +774,7 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
         {deviceLabel && <span className="bound-device-label">{deviceLabel}</span>}
         {open && <><button className="primary-button" onClick={() => capture()}><ScanText size={17} />拍摄</button><button className="icon-button" title="关闭高拍仪" onClick={() => release('child_closed')}><X size={18} /></button></>}
       </div>
-      {open && <PaperShadowFilter id={shadowFilterId}/>}
+      {(open || captured) && <PaperShadowFilter id={shadowFilterId} reading={open ? paperReading : capturedReading}/>}
       {open && <video className="document-preview" style={{ filter: paperPreviewFilter(paperReading, shadowFilterId) }} ref={(element) => { videoRef.current = element }} onCanPlay={() => {
         const video = videoRef.current
         if (!parentPort && leaseRef.current && confirmedFrameLeaseRef.current !== leaseRef.current
@@ -780,7 +791,7 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
       }} muted playsInline />}
       {open && paperReading && <span className="bound-device-label">{paperExposureHint(paperReading)}</span>}
       {captured && <div className="capture-review">
-        <div className="captured-frame"><img src={captured} alt="待识别的作业图片" style={{ transform: `rotate(${rotation}deg)`, clipPath: `inset(${crop.top}% ${crop.right}% ${crop.bottom}% ${crop.left}%)` }} /></div>
+        <div className="captured-frame"><img src={captured} alt="待识别的作业图片" style={{ filter: paperPreviewFilter(capturedReading, shadowFilterId), transform: `rotate(${rotation}deg)`, clipPath: `inset(${crop.top}% ${crop.right}% ${crop.bottom}% ${crop.left}%)` }} /></div>
         <div className="capture-edit-tools">
           <button className="icon-button" title="顺时针旋转90度" onClick={() => { reviseCapture(); setRotation((value) => (value + 90) % 360) }}><RotateCw size={18} /></button>
           <button className="secondary-button" onClick={() => void suggestCrop()}><Crop size={17} />建议裁切</button>

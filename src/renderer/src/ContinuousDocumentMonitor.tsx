@@ -1453,7 +1453,7 @@ export function ContinuousDocumentMonitor({
     </div>
     <div className="continuous-document-body">
       <div className="device-live-video-frame">
-        <PaperShadowFilter id={shadowFilterId}/>
+        <PaperShadowFilter id={shadowFilterId} reading={paperReading}/>
         <video
           ref={videoRef}
           autoPlay

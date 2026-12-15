@@ -39,21 +39,29 @@ function reading(meter: DocumentPaperMeter, scene: number): PaperReading {
   // the darker part of the printed area can afford to lose some light.
   let light: PaperLight = 'balanced'
   if (paperLuma >= 195 && low >= 155 && (clipping >= .20 || paperLuma >= 235 && clipping >= .15)) light = 'clipped'
-  else if (clipping >= .15 || low < 130 && high > 190) light = 'uneven'
+  else if (clipping >= .15 || low < 155 && high > 190 && high - low >= 56) light = 'uneven'
   else if (paperLuma < 150) light = scene > 175 || clipping >= .08 || high >= 195 ? 'uneven' : 'dim'
   return { paper_light: light, paper_luma: Math.round(paperLuma), paper_low: Math.round(low), paper_high: Math.round(high),
     paper_clipping: Math.round(clipping * 100), paper_sharpness: Math.round(sharpness * 100) }
 }
 
+// Bright paper in one part of the frame must not turn off display correction
+// for the dimmer printed area. Keep the correction steady across small swings
+// in the fraction of clipped pixels. No change to the physical camera here.
+export function paperShadowLift(value?: PaperReading): number {
+  if (!value || value.paper_light !== 'uneven' || value.paper_low >= 155) return 0
+  return Math.min(1, Math.max(.72, (170 - value.paper_low) / 40))
+}
+
 export function paperExposureHint(value: PaperReading): string {
   const light = { dim: '纸面偏暗，已自动提亮预览', clipped: '部分纸面偏亮，请避免灯光直射',
-    uneven: value.paper_low < 148 ? '纸面明暗不均，已提亮预览暗部' : '部分纸面偏亮，请避免灯光直射', balanced: '纸面亮度合适' }[value.paper_light]
+    uneven: paperShadowLift(value) ? '纸面明暗不均，已提亮预览暗部' : '部分纸面偏亮，请避免灯光直射', balanced: '纸面亮度合适' }[value.paper_light]
   return value.paper_sharpness < 40 ? light + '，笔画可能模糊，请检查镜头和纸面距离' : light
 }
 
 /** Display only. Never feed display gain back to metering, page matching or evidence. */
 export function paperPreviewFilter(value?: PaperReading, shadowFilterId?: string): string | undefined {
-  if (shadowFilterId && value?.paper_light === 'uneven' && value.paper_low < 148) return 'url(#' + shadowFilterId + ')'
+  if (shadowFilterId && paperShadowLift(value)) return 'url(#' + shadowFilterId + ')'
   if (value?.paper_light !== 'dim') return
   return 'brightness(' + Math.min(1.65, 175 / Math.max(1, value.paper_luma)).toFixed(2) + ')'
 }
@@ -106,7 +114,7 @@ export class DocumentCameraExposure {
     this.direction = direction
     if (!steady || (!current && !fallback) || ++this.samples < 4) return
 
-    if (current && (this.samples === 4 || now - this.lastReport >= 60_000)) {
+    if (current && (this.samples % 4 === 0 || now - this.lastReport >= 60_000)) {
       const changed = !this.lastReading || current.paper_light !== this.lastReading.paper_light
         || (current.paper_sharpness < 40) !== (this.lastReading.paper_sharpness < 40)
         || Math.abs(current.paper_luma - this.lastReading.paper_luma) >= 12
@@ -116,7 +124,8 @@ export class DocumentCameraExposure {
         this.lastReading = current
         this.onReading?.(current)
       }
-      if (changed || now - this.lastReport >= 60_000 || this.attempts && this.samples === 4) {
+      if (now - this.lastReport >= 60_000 || this.samples === 4 && (changed || this.attempts)
+          || changed && now - this.lastReport >= 10_000) {
         this.lastReport = now
         this.report('metered', current)
       }

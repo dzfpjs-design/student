@@ -56,6 +56,17 @@ describe('scope automatic light to each fresh worksheet stream', () => {
     expect(f.apply).not.toHaveBeenCalled()
   })
 
+  it('updates the display after gradual shadow movement without waiting a minute or chasing it with hardware', async () => {
+    const f = fixture()
+    const frame = paper(176,.75,.12)
+    Object.assign(frame.paperMeter!, {lowLuma: 144, highLuma: 238})
+    await f.feed(frame)
+    Object.assign(frame.paperMeter!, {lowLuma: 119})
+    await f.feed(frame,2000)
+    expect(f.read).toHaveBeenLastCalledWith(expect.objectContaining({paper_low:119}))
+    expect(f.apply).not.toHaveBeenCalled()
+    expect(f.report).toHaveBeenCalledTimes(1)
+  })
   it('protects darker cells while reducing saturated whites on otherwise bright print by a half step', async () => {
     const f = fixture()
     const mixed = paper(196, .81, .25)

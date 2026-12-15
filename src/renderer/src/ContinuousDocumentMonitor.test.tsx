@@ -434,6 +434,32 @@ describe('continuous document monitor device lifecycle', () => {
       expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
     })
 
+    it.each([
+      [179, 133, 237, .11], [173, 137, 238, .13], [199, 104, 236, .11], [177, 144, 242, .21]
+    ])('keeps dark print legible under mixed light (%i, %i, %i) without changing the raw camera', async (paperLuma, lowLuma, highLuma, clipping) => {
+      const camera = exposureCamera()
+      features = { ...features, brightness:101, paperMeter:{ paperLuma, lowLuma, highLuma, clipping, sharpness:.72 } }
+      const view = await mount()
+      await advance(3500)
+      const video = view.getByLabelText('高拍仪实时画面')
+      const filter = view.container.querySelector('filter')!
+      expect(video.style.filter).toBe('url(#' + filter.id + ')')
+      expect(view.getByText(/已提亮预览暗部/)).toBeTruthy()
+      const values = filter.querySelector('feFuncR')!.getAttribute('tableValues')!.trim().split(/\s+/).map(Number)
+      const display = (v:number) => {
+        const position = v * (values.length - 1) / 255, left = Math.floor(position)
+        return 255 * (values[left] + (values[Math.ceil(position)] - values[left]) * (position - left))
+      }
+      expect(display(0)).toBe(0)
+      expect(display(32)).toBeLessThan(38)
+      expect(display(lowLuma) - lowLuma).toBeGreaterThan(40)
+      expect(display(paperLuma)).toBeGreaterThan(208)
+      expect(display(highLuma)).toBeLessThan(252)
+      expect(display(255)).toBe(255)
+      expect(values.every((v,i) => i === 0 || v > values[i-1])).toBe(true)
+      expect(camera.video.applyConstraints).not.toHaveBeenCalled()
+    })
+
     it('shows an uneven shadow correction without brightening already white strokes or altering camera settings', async () => {
       const camera = exposureCamera()
       features = { ...features, brightness:92, paperMeter:{ paperLuma:196, lowLuma:88, highLuma:254, clipping:.25, sharpness:.81 } }
