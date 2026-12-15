@@ -1,12 +1,13 @@
 /** Measurements on the actual paper behind visible strokes, before gain normalisation. */
 export type DocumentPaperMeter = {
   paperLuma: number // 0–255, median background brightness of text-bearing cells
+  lowLuma?: number // 0–255, lower end of the central 60% of cell backgrounds
+  highLuma?: number // 0–255, upper end of the same trimmed range
   clipping: number // 0–1, fraction of sampled backgrounds near white saturation
   sharpness: number // 0–1, edge steepness relative to local paper and ink contrast
 }
 
-function median(values: number[]): number {
-  values.sort((a, b) => a - b)
+function sortedMedian(values: number[]): number {
   const mid = Math.floor(values.length / 2)
   return values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2
 }
@@ -77,5 +78,16 @@ export function measureDocumentPaper(
     clipping += clipped / (2 * count)
   }
   if (light.length < 3) return
-  return { paperLuma: Math.round(median(light)), clipping: clipping / light.length, sharpness: median(clarity) }
+  light.sort((a, b) => a - b)
+  clarity.sort((a, b) => a - b)
+  // Approximate P20/P80 without inventing intermediate levels at a shadow
+  // boundary. With only 3–4 usable cells keep both extremes for protection.
+  const trim = Math.floor(light.length / 5)
+  return {
+    paperLuma: Math.round(sortedMedian(light)),
+    lowLuma: Math.round(light[trim]),
+    highLuma: Math.round(light[light.length - 1 - trim]),
+    clipping: clipping / light.length,
+    sharpness: sortedMedian(clarity),
+  }
 }

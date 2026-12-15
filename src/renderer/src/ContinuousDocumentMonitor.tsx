@@ -1,5 +1,5 @@
 import { GeometryReview, validGeometry } from './GeometryReview'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useId, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { FileScan, Pause, Play, RotateCw } from 'lucide-react'
 import { ApiError, localApi } from './api'
 import { recoverDocumentOperations } from './documentOperationRecovery'
@@ -8,6 +8,7 @@ import { configureDocumentCameraAutofocus, mediaDeviceFailure, mediaDeviceRegist
 import type { DocumentMonitorState, DocumentMonitorStatus, DocumentOcrPreviewPhase, DocumentPageRevision } from './types'
 import { CAMERA_DEVICE_COMMAND, CAMERA_DEVICE_STATUS, CameraFrameClock, type CameraDeviceCommand, type CameraStatusRequest, type DocumentInspectionOutput, requestCameraDevice, waitForCameraFrame } from './cameraDeviceRuntime'
 import { documentCameraReservedForCapture, registerDocumentMonitorHandoff } from './documentCameraHandoff'
+import { PaperShadowFilter } from './PaperShadowFilter'
 import { DocumentCameraExposure, paperExposureHint, paperPreviewFilter, type PaperReading } from './documentCameraExposure'
 import { selectOcrTextCandidate } from './tutorOcrEvidence'
 import { publishVoiceDocumentCapture, releaseVoiceDocumentCapture } from './voiceCaptureContext'
@@ -136,6 +137,7 @@ export function ContinuousDocumentMonitor({
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const exposureRef = useRef<DocumentCameraExposure | null>(null)
+  const shadowFilterId = 'paper-shadow-' + useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const [paperReading, setPaperReading] = useState<PaperReading>()
   const firstFrameTimerRef = useRef<number | null>(null)
   const firstFramePollRef = useRef<number | null>(null)
@@ -1444,6 +1446,7 @@ export function ContinuousDocumentMonitor({
     </div>
     <div className="continuous-document-body">
       <div className="device-live-video-frame">
+        <PaperShadowFilter id={shadowFilterId}/>
         <video
           ref={videoRef}
           autoPlay
@@ -1452,7 +1455,7 @@ export function ContinuousDocumentMonitor({
           aria-label="高拍仪实时画面"
           data-auto-orientation={previewOrientation}
           style={{
-            filter: status === 'active' && analysisActive && !showBlackVideo ? paperPreviewFilter(paperReading) : undefined,
+            filter: status === 'active' && analysisActive && !showBlackVideo ? paperPreviewFilter(paperReading, shadowFilterId) : undefined,
             transform: `rotate(${previewOrientation}deg) scale(${previewOrientation === 90 || previewOrientation === 270 ? 0.5625 : 1})`,
           }}
         />

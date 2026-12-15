@@ -8,11 +8,11 @@ type Setting = {
 export type ExposureEvent = 'unsupported' | 'adjusted' | 'ignored' | 'failed' | 'restored' | 'restore_failed' | 'manual_override' | 'metered'
 export type PaperLight = 'dim' | 'balanced' | 'clipped' | 'uneven'
 export type PaperReading = {
-  paper_light: PaperLight; paper_luma: number; paper_clipping: number; paper_sharpness: number
+  paper_light: PaperLight; paper_luma: number; paper_low: number; paper_high: number; paper_clipping: number; paper_sharpness: number
 }
 type Details = Partial<PaperReading> & { exposure_axis?: Axis; exposure_reason?: 'timeout' | 'apply' | 'readback' | 'softened' | 'overshoot' }
 
-function controls(track: MediaStreamTrack, direction: number): Setting | undefined {
+function controls(track: MediaStreamTrack, direction: number, fine: boolean): Setting | undefined {
   if (!track.applyConstraints || !track.getCapabilities || !track.getSettings || !track.getConstraints) return
   const capabilities = track.getCapabilities() as Record<string, { min?: number; max?: number; step?: number }>
   const settings = track.getSettings() as Record<string, unknown>
@@ -23,9 +23,9 @@ function controls(track: MediaStreamTrack, direction: number): Setting | undefin
     const original = settings[axis]
     if (typeof original !== 'number' || min === undefined || max === undefined || ![min, max, original].every(Number.isFinite)
         || original < min || original > max || max <= min || axis in constraints || constraints.advanced?.some(set => axis in set)) continue
-    const unit = axis === 'exposureCompensation' ? 1 : (max - min) / 8
+    const unit = (axis === 'exposureCompensation' ? 1 : (max - min) / 8) * (fine ? .5 : 1)
     const increment = step && step > 0 ? Math.max(1, Math.floor(unit / step)) * step : unit
-    if (!(increment > 0 && increment <= unit * 2 && original + direction * increment <= max && original + direction * increment >= min)) continue
+    if (!(increment > 0 && increment <= unit * (fine ? 1.25 : 2) && original + direction * increment <= max && original + direction * increment >= min)) continue
     return { axis, original, current: original, increment, minimum: min, maximum: max, constraints }
   }
 }
@@ -34,20 +34,26 @@ function reading(meter: DocumentPaperMeter, scene: number): PaperReading {
   const { paperLuma, clipping, sharpness } = meter
   // A dark strip of print in an otherwise very bright field may be a cast
   // shadow. Raising global gain there would wash out the rest of the sheet.
-  const light = paperLuma >= 235 && clipping >= .15 ? 'clipped'
-    : paperLuma < 150 ? scene > 175 || clipping >= .08 ? 'uneven' : 'dim' : 'balanced'
-  return { paper_light: light, paper_luma: Math.round(paperLuma),
+  const low = meter.lowLuma ?? paperLuma, high = meter.highLuma ?? paperLuma
+  // Clipping is a local highlight measurement. Only lower the camera if
+  // the darker part of the printed area can afford to lose some light.
+  let light: PaperLight = 'balanced'
+  if (paperLuma >= 195 && low >= 155 && (clipping >= .20 || paperLuma >= 235 && clipping >= .15)) light = 'clipped'
+  else if (clipping >= .15 || low < 130 && high > 190) light = 'uneven'
+  else if (paperLuma < 150) light = scene > 175 || clipping >= .08 || high >= 195 ? 'uneven' : 'dim'
+  return { paper_light: light, paper_luma: Math.round(paperLuma), paper_low: Math.round(low), paper_high: Math.round(high),
     paper_clipping: Math.round(clipping * 100), paper_sharpness: Math.round(sharpness * 100) }
 }
 
 export function paperExposureHint(value: PaperReading): string {
-  const light = { dim: '纸面偏暗，已自动提亮预览', clipped: '纸面有反光，请避免灯光直射',
-    uneven: '纸面明暗不均，请避开阴影', balanced: '纸面亮度合适' }[value.paper_light]
+  const light = { dim: '纸面偏暗，已自动提亮预览', clipped: '部分纸面偏亮，请避免灯光直射',
+    uneven: value.paper_low < 148 ? '纸面明暗不均，已提亮预览暗部' : '部分纸面偏亮，请避免灯光直射', balanced: '纸面亮度合适' }[value.paper_light]
   return value.paper_sharpness < 40 ? light + '，笔画可能模糊，请检查镜头和纸面距离' : light
 }
 
 /** Display only. Never feed display gain back to metering, page matching or evidence. */
-export function paperPreviewFilter(value?: PaperReading): string | undefined {
+export function paperPreviewFilter(value?: PaperReading, shadowFilterId?: string): string | undefined {
+  if (shadowFilterId && value?.paper_light === 'uneven' && value.paper_low < 148) return 'url(#' + shadowFilterId + ')'
   if (value?.paper_light !== 'dim') return
   return 'brightness(' + Math.min(1.65, 175 / Math.max(1, value.paper_luma)).toFixed(2) + ')'
 }
@@ -71,6 +77,7 @@ export class DocumentCameraExposure {
   private closed = false
   private expired = false
   private disabled = false
+  private blockedDirection = 0
 
   constructor(private readonly track: MediaStreamTrack,
     private readonly report: (event: ExposureEvent, details: Details) => void,
@@ -103,6 +110,8 @@ export class DocumentCameraExposure {
       const changed = !this.lastReading || current.paper_light !== this.lastReading.paper_light
         || (current.paper_sharpness < 40) !== (this.lastReading.paper_sharpness < 40)
         || Math.abs(current.paper_luma - this.lastReading.paper_luma) >= 12
+        || Math.abs(current.paper_low - this.lastReading.paper_low) >= 15
+        || Math.abs(current.paper_clipping - this.lastReading.paper_clipping) >= 10
       if (changed || now - this.lastReport >= 60_000) {
         this.lastReading = current
         this.onReading?.(current)
@@ -117,13 +126,23 @@ export class DocumentCameraExposure {
     if (setting) {
       const softened = current && this.baseline && this.baseline.paper_sharpness >= 50
         && current.paper_sharpness < 40 && this.baseline.paper_sharpness - current.paper_sharpness >= 18
-      if (softened || direction * (setting.current - setting.original) < 0) {
+      const tooDark = setting.current < setting.original && current && current.paper_low < 115
+      const tooBright = setting.current > setting.original && current && current.paper_clipping >= 20
+      if (softened || tooDark || tooBright || direction * (setting.current - setting.original) < 0) {
+        this.blockedDirection = Math.sign(setting.current - setting.original)
         this.nextAt = now + 30_000
         this.startRestore(softened ? 'softened' : 'overshoot')
         return
       }
     }
-    if (!direction || this.attempts >= 2) return
+    if (!direction) {
+      if (current?.paper_light === 'balanced' && this.samples >= 12) this.blockedDirection = 0
+      return
+    }
+    if (this.blockedDirection === direction || this.attempts >= 2) return
+    // A modest highlight correction is a single half-step. Avoid chasing
+    // reflected light in adjacent cells as the writer moves a hand.
+    if (direction < 0 && current && current.paper_luma < 235 && this.attempts > 0) return
     this.samples = 0
     this.nextAt = now + 3500
     this.attempts++
@@ -155,7 +174,7 @@ export class DocumentCameraExposure {
 
   private async adjust(direction: number): Promise<void> {
     try {
-      const setting = this.setting ?? controls(this.track, direction)
+      const setting = this.setting ?? controls(this.track, direction, direction < 0 && (this.baseline?.paper_luma ?? 255) < 235)
       if (!setting) {
         this.report('unsupported', {})
         this.disabled = true
@@ -190,6 +209,7 @@ export class DocumentCameraExposure {
 
   suspend(): Promise<void> | undefined {
     this.nextAt = 0
+    this.blockedDirection = 0
     this.lastFrame = -Infinity
     this.previous = undefined
     this.lastReading = undefined

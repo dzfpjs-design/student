@@ -18,7 +18,8 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from ..document_lighting import compensate_lighting, estimate_page_lighting
+from ..document_lighting import (compensate_lighting, dark_surround_evidence, estimate_page_lighting,
+                                 possible_hand_region_ratio)
 
 from .resource_budget import CpuResourceQueue
 from .formula_recognition import FormulaRecognitionProvider
@@ -46,7 +47,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 21
+OCR_PIPELINE_VERSION = 22
 
 
 def _incomplete_reread(reading: dict) -> bool:
@@ -718,8 +719,9 @@ class LocalOcrService:
             return not row or row['status'] in {'cancelled', 'quarantined'} or token is not None and row['run_token'] != token
 
 
-def _page_content_quality(gray: np.ndarray) -> tuple[list[str], dict]:
+def _page_content_quality(gray: np.ndarray, *, stroke_groups=None) -> tuple[list[str], dict]:
     """Pixel-only warning evidence, never an assertion that all text survived."""
+    original = gray
     scale = min(1.0, 960 / max(gray.shape))
     if scale < 1:
         gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
@@ -790,6 +792,13 @@ def _page_content_quality(gray: np.ndarray) -> tuple[list[str], dict]:
         return ['glare'], metrics
     if gaps:
         return ['content_integrity_uncertain'], metrics
+    # Share the same bounded, unenhanced evidence with direct captures.
+    if (gray < 50).mean() > .35:
+        if stroke_groups is None:
+            lighting = estimate_page_lighting(original)
+            stroke_groups = (lighting.ink_centers if lighting is not None else (), faint_ink_centers(original))
+        metrics.update(dark_surround_evidence(
+            gray, page, background, ink, (*stroke_groups, faint_ink_centers(original, underexposed=True)), scale))
     return [], metrics
 
 
@@ -803,16 +812,18 @@ def _prepare_page(image: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray]:
     contours, _ = cv2.findContours(binary, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     page = max(contours, key=cv2.contourArea, default=None)
     page_ratio = (cv2.contourArea(page) / (image.shape[0] * image.shape[1])) if page is not None else 0.0
-    issues, content_metrics = _page_content_quality(gray)
+    lighting = estimate_page_lighting(gray)
+    faint = faint_ink_centers(gray)
+    issues, content_metrics = _page_content_quality(
+        gray, stroke_groups=(lighting.ink_centers if lighting is not None else (), faint))
     if sharpness < 18: issues.append("blurred")
     if brightness < 45: issues.append("too_dark")
-    if shadow_ratio > .35: issues.append("heavy_shadow")
+    if shadow_ratio > .35 and not content_metrics.get('dark_surround_proven'):
+        issues.append("heavy_shadow")
     if page_ratio < .30: issues.append("page_not_detected")
     working = image
     perspective_applied = False
     frame_to_prepared = np.eye(3)
-    lighting = estimate_page_lighting(gray)
-    faint = faint_ink_centers(gray)
     dark_rows = (faint_ink_centers(gray, underexposed=True)
                  if 8 < brightness < 45 and shadow_ratio > .35 and (lighting is None or lighting.gain_floor >= 48)
                  else ())
@@ -836,6 +847,12 @@ def _prepare_page(image: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray]:
             if not crop_would_drop_ink:
                 working, frame_to_prepared = _perspective_crop(image, corners.reshape(4, 2).astype("float32"), return_transform=True)
                 perspective_applied = True
+    if content_metrics.get('dark_surround_proven') and (
+            not perspective_applied or possible_hand_region_ratio(image) >= .035):
+        # Native-resolution boundary and occlusion veto reduced-scale evidence.
+        content_metrics['dark_surround_proven'] = False
+        if shadow_ratio > .35:
+            issues.append("heavy_shadow")
     if len(dark_rows):
         # Use local contrast only for recognition. Keep the raw colour frame,
         # coordinates and quality warnings for verification and answer binding.

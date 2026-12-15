@@ -434,6 +434,24 @@ describe('continuous document monitor device lifecycle', () => {
       expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
     })
 
+    it('shows an uneven shadow correction without brightening already white strokes or altering camera settings', async () => {
+      const camera = exposureCamera()
+      features = { ...features, brightness:92, paperMeter:{ paperLuma:196, lowLuma:88, highLuma:254, clipping:.25, sharpness:.81 } }
+      const view = await mount()
+      await advance(3500)
+      const video = view.getByLabelText('高拍仪实时画面')
+      const curve = view.container.querySelector('filter')!
+      expect(video.style.filter).toBe('url(#' + curve.id + ')')
+      const transfer = curve.firstElementChild!
+      expect(transfer.localName).toBe('feComponentTransfer')
+      expect(Array.from(transfer.children, node => node.localName)).toEqual(['feFuncR','feFuncG','feFuncB'])
+      expect(view.getByText(/已提亮预览暗部/)).toBeTruthy()
+      expect(camera.video.applyConstraints).not.toHaveBeenCalled()
+      features = { ...features, paperMeter:{paperLuma:190, lowLuma:160, highLuma:213, clipping:0, sharpness:.7} }
+      await advance(2600)
+      expect(video.style.filter).toBe('')
+    })
+
     it('uses the second exposure to retry an empty preview of the same shaded worksheet', async () => {
       const preview = prepareWarmPreview().mockImplementationOnce(async (...args) => ({
         ...warmPreview, text: '', question_count: 0, client_action_id: args[3]

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useId, useEffect, useRef, useState } from 'react'
 import { Camera, Crop, FileScan, RotateCw, ScanText, X } from 'lucide-react'
 import { ApiError, localApi } from './api'
 import { DocumentFrameMonitor, documentFrameDiagnosticBands, extractDocumentFrameFeatures } from './documentFrameMonitor'
+import { PaperShadowFilter } from './PaperShadowFilter'
 import { DocumentCameraExposure, paperExposureHint, paperPreviewFilter, type PaperReading } from './documentCameraExposure'
 import { configureDocumentCameraAutofocus, mediaDeviceFailure, mediaDeviceRegistration, openDocumentCameraStream, resolveBoundVideoDevice } from './mediaDevices'
 import type { OcrArtifact } from './types'
@@ -60,6 +61,7 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
   const streamRef = useRef<MediaStream | null>(null)
   const exposureRef = useRef<DocumentCameraExposure | null>(null)
   const exposureGraceRef = useRef<number | null>(null)
+  const shadowFilterId = 'paper-shadow-' + useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const [paperReading, setPaperReading] = useState<PaperReading>()
   const deviceFrameClock = useRef(new CameraFrameClock())
   const leaseRef = useRef<string | null>(null)
@@ -761,7 +763,8 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
         {deviceLabel && <span className="bound-device-label">{deviceLabel}</span>}
         {open && <><button className="primary-button" onClick={() => capture()}><ScanText size={17} />拍摄</button><button className="icon-button" title="关闭高拍仪" onClick={() => release('child_closed')}><X size={18} /></button></>}
       </div>
-      {open && <video className="document-preview" style={{ filter: paperPreviewFilter(paperReading) }} ref={(element) => { videoRef.current = element }} onCanPlay={() => {
+      {open && <PaperShadowFilter id={shadowFilterId}/>}
+      {open && <video className="document-preview" style={{ filter: paperPreviewFilter(paperReading, shadowFilterId) }} ref={(element) => { videoRef.current = element }} onCanPlay={() => {
         const video = videoRef.current
         if (!parentPort && leaseRef.current && confirmedFrameLeaseRef.current !== leaseRef.current
           && streamRef.current?.getVideoTracks().some(track => track.readyState === 'live')

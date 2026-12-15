@@ -21,6 +21,7 @@ from .cloud_asr import CloudAsrError, CloudAsrGateway, CloudAsrNoSpeechError, Cl
 from .cloud_privacy import sanitize_cloud_text
 from .config import Settings
 from .local_ocr.service import RapidOcrEngine
+from .document_lighting import possible_hand_region_ratio
 from .repository import UnknownSessionError, utc_now
 
 if TYPE_CHECKING:
@@ -878,6 +879,8 @@ class LocalMediaAI:
         bright_ratio = float((gray > 250).mean())
         possible_hand_ratio = LocalMediaAI._possible_hand_region_ratio(image)
         issues, content_metrics = _page_content_quality(gray)
+        if possible_hand_ratio >= .035 and content_metrics.get('dark_surround_proven'):
+            content_metrics['dark_surround_proven'] = False
         messages = [{
             'glare': '文字区域有疑似反光缺损，请调整灯光并核对原稿。',
             'content_unverifiable': '未能确认清晰笔画，请检查页面并重新采集。',
@@ -894,7 +897,8 @@ class LocalMediaAI:
                 issue in {'glare', 'low_contrast'} for issue in issues):
             issues.append("overexposed")
             messages.append("画面过亮或有大面积过曝，请调整灯光角度。")
-        if dark_ratio > 0.38 and brightness >= 45:
+        if (dark_ratio > 0.38 and brightness >= 45
+                and not content_metrics.get('dark_surround_proven')):
             issues.append("heavy_shadow")
             messages.append("画面阴影较重，请移开遮挡或调整灯光。")
         if possible_hand_ratio >= 0.035:
@@ -912,7 +916,7 @@ class LocalMediaAI:
                 "possible_hand_region_ratio": round(possible_hand_ratio, 4),
                 **content_metrics,
             },
-            "version": "document_quality_v3",
+            "version": "document_quality_v4",
         }
 
     @staticmethod
@@ -935,35 +939,7 @@ class LocalMediaAI:
 
     @staticmethod
     def _possible_hand_region_ratio(image: np.ndarray) -> float:
-        height, width = image.shape[:2]
-        ycrcb = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
-        skin_mask = cv2.inRange(
-            ycrcb,
-            np.array((35, 133, 77), dtype=np.uint8),
-            np.array((245, 180, 135), dtype=np.uint8),
-        )
-        kernel_size = max(3, round(min(height, width) * 0.008))
-        if kernel_size % 2 == 0:
-            kernel_size += 1
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
-        skin_mask = cv2.morphologyEx(skin_mask, cv2.MORPH_OPEN, kernel)
-        component_count, _, stats, _ = cv2.connectedComponentsWithStats(skin_mask, 8)
-        image_area = float(height * width)
-        largest_candidate = 0.0
-        inner_left, inner_top = width * 0.08, height * 0.08
-        inner_right, inner_bottom = width * 0.92, height * 0.92
-        for index in range(1, component_count):
-            x, y, component_width, component_height, area = stats[index]
-            area_ratio = float(area) / image_area
-            if area_ratio < 0.02 or area_ratio > 0.35:
-                continue
-            if x + component_width < inner_left or x > inner_right or y + component_height < inner_top or y > inner_bottom:
-                continue
-            fill_ratio = float(area) / max(1.0, float(component_width * component_height))
-            if fill_ratio < 0.28:
-                continue
-            largest_candidate = max(largest_candidate, area_ratio)
-        return largest_candidate
+        return possible_hand_region_ratio(image)
 
     @staticmethod
     def _content_near_edge(boxes, width: int, height: int) -> bool:

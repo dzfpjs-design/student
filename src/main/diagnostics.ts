@@ -221,7 +221,7 @@ for(const value of ['deadline','read_failed'])ENUMS.reason.add(value)
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const PREVIEW_BOUNDARY_NUMBERS: Record<string, number> = { strong_cells: 48, quadrants: 4, mean_residual: 255,
-  paper_luma: 255, paper_clipping: 100, paper_sharpness: 100,
+  paper_luma: 255, paper_low: 255, paper_high: 255, paper_clipping: 100, paper_sharpness: 100,
   exposure_offset_abs: 255, missing_elapsed_ms: 300_000, scene_elapsed_ms: 300_000 }
 
 function knownError(value: unknown): string | undefined {

@@ -55,6 +55,27 @@ describe('scope automatic light to each fresh worksheet stream', () => {
     await f.feed(paper(98), 8000, 5, 15)
     expect(f.apply).not.toHaveBeenCalled()
   })
+
+  it('protects darker cells while reducing saturated whites on otherwise bright print by a half step', async () => {
+    const f = fixture()
+    const mixed = paper(196, .81, .25)
+    Object.assign(mixed.paperMeter!, {lowLuma: 88, highLuma: 254})
+    await f.feed(mixed)
+    expect(f.value()).toBe(48)
+    const read = f.read.mock.calls.at(-1)![0]
+    expect(read).toMatchObject({paper_light:'uneven',paper_low:88,paper_high:254})
+    expect(paperPreviewFilter(read, 'tone')).toBe('url(#tone)')
+    const bright = paper(228, .84, .31)
+    Object.assign(bright.paperMeter!, {lowLuma: 169, highLuma: 254})
+    await f.feed(bright, 2100)
+    expect(f.value()).toBe(42)
+    await f.feed(bright, 8000, 8)
+    expect(f.value()).toBe(42)
+    await f.feed(mixed, 13000)
+    expect(f.value()).toBe(48)
+    await f.feed(bright, 49000, 10)
+    expect(f.value()).toBe(48)
+  })
   it.each([paper(245,.8,.24),paper(140,.26)])('backs off gain on clipped or softer ink and allows a pause', async next => {
     const f = fixture()
     await f.feed(paper(100))
