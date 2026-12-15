@@ -50,6 +50,8 @@ const child = { child_id: 'grade-four', nickname: '果果', grade: '四年级', 
 const now = '2026-11-30T11:00:07Z'
 const frame = (id: string, text: string, anchor = 'paper') => ({ preview_id: id, anchor_id: anchor, created_at: now, text, question_count: 1 })
 const warning = { artifact_id: 'quality-only', created_at: now, question_count: null, review_only: true,
+  unread_boundary_ink: true,
+  boundary_sign_review: [{whole:'26+74=48', crop:'-26+74=48'}],
   text: '几何练习 · 第一部分\n' + '请根据题图写出算式。'.repeat(65) + '\n  末行  3 × 4 = 12' }
 const receipt = {
   unread_ink_regions: [{zone:'下部'}],
@@ -208,6 +210,8 @@ it('expands the complete saved OCR locally without selecting, uploading or submi
   click('核对纸面作业')
   const card = await screen.findByRole('article',{name:/仅供核对的纸页/})
   expect(card).toHaveTextContent('画质警告')
+  expect(card).toHaveTextContent('页边有未核实的笔迹')
+  expect(card).toHaveTextContent('整页识别 26+74=48 · 局部复读 -26+74=48')
   expect(card).toHaveTextContent('不能作为完整题目入本或安排复测')
   expect(within(card).queryByRole('checkbox')).toBeNull()
   expect(card).not.toHaveTextContent('末行')

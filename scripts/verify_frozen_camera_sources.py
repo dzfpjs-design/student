@@ -16,10 +16,11 @@ CAMERA_MODULES = (
     'document_preview_recovery', 'document_visual_registration', 'document_voice_source',
     'document_voice_question', 'agent_orchestrator', 'realtime_capability_tools', 'realtime_native_context',
     'local_media_ai', 'local_ocr.text_geometry', 'paper_writing_projection', 'paper_ocr_metadata',
-    'worksheet_review_sections', 'worksheet_geometry',
+    'worksheet_review_sections', 'worksheet_geometry', 'parent_worksheet_reading',
     'document_answer_regions', 'document_page_question_inventory', 'observed_question_regions',
     'document_printed_history', 'parent_assisted_pages', 'parent_paper_vision', 'parent_handwriting_reviews', 'parent_assisted_page_http', 'tutor_ocr_confirmation',
-    'local_ocr.service', 'local_ocr.arithmetic_ink', 'local_ocr.arithmetic_region', 'local_ocr.arithmetic_focus',
+    'local_ocr.service', 'local_ocr.workflow', 'local_ocr.arithmetic_ink', 'local_ocr.arithmetic_region', 'local_ocr.arithmetic_focus',
+    'local_ocr.resource_budget', 'local_ocr.runtime_adapter',
     'local_ocr.written_responses', 'local_ocr.faint_ink',
 )
 

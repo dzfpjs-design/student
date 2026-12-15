@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from ..document_lighting import (compensate_lighting, dark_surround_evidence, estimate_page_lighting,
-                                 exterior_ink_lighting, possible_hand_region_ratio)
+                                 exterior_ink_lighting, possible_hand_region_ratio, recover_boundary_contrast)
 
 from .resource_budget import CpuResourceQueue
 from .formula_recognition import FormulaRecognitionProvider
@@ -47,7 +47,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 23
+OCR_PIPELINE_VERSION = 24
 
 
 def _incomplete_reread(reading: dict) -> bool:
@@ -427,6 +427,12 @@ class LocalOcrService:
             if orientation_ambiguous else f"auto_{orientation_degrees}_degrees"
         )
         quality["orientation_trials"] = orientation_trials
+        # Containment in the detector polygon does not prove that the recognizer
+        # transcribed a thin mark before a number. Retain the whole-page reading.
+        boundary_leads = _boundary_equations(prepared, lines, quality)
+        sign_review = []
+        for index, *_ in boundary_leads:
+            lines[index] = dict(lines[index], local_reread_conflict=True)
         local_arithmetic = {'attempted': False, 'lines': []}
         if not orientation_ambiguous and engine.name == RapidOcrEngine.name:
             lines = reread_division_ink(prepared_color, lines)
@@ -467,6 +473,11 @@ class LocalOcrService:
                     return pool.submit(read_line, crop).result(timeout=remaining)
 
                 try:
+                    for index, crops in boundary_leads[:3]:
+                        original = ''.join(lines[index]['text'].split())
+                        reads = [read_current_line(crop) for crop in crops]
+                        if all(r and r[1] >= .82 and ''.join(r[0].split()) == '-' + original for r in reads):
+                            sign_review.append({'whole': original, 'crop': ''.join(reads[0][0].split())})
                     locate_equation_segments(prepared_color, local_arithmetic['lines'], read_current_line)
                     reread_open_group(prepared_color, lines, read_current_line)
                     reread_compound_operator(prepared_color, lines, read_current_line)
@@ -498,7 +509,7 @@ class LocalOcrService:
             boxes = [np.asarray(record['frame_polygon'], np.float32)
                      for record in (text_geometry or {}).get('lines', [])
                      if lines[record['line_index']]['confidence'] >= .78]
-            quality['metrics']['unread_boundary_ink'] = any(
+            quality['metrics']['unread_boundary_ink'] = bool(boundary_leads) or any(
                 not any(cv2.pointPolygonTest(box, tuple(point), False) >= 0 for box in boxes)
                 for point in boundary_points)
         review_fragment = None
@@ -547,6 +558,7 @@ class LocalOcrService:
         if _incomplete_reread(local_arithmetic):
             review_reasons.append('arithmetic_reread_incomplete')
         return {"pipeline_version": OCR_PIPELINE_VERSION, "text_geometry": text_geometry,
+                **({"boundary_sign_review": sign_review} if sign_review else {}),
                 "written_response_candidates": written_responses, "local_arithmetic_reread": local_arithmetic,
                 "engine": engine.name, "route": route, "engine_attempts": attempts, "quality": quality, "lines": lines,
                 "question_blocks": questions, "wrong_question_candidates": wrong_question_candidates, "confidence": confidence,
@@ -816,6 +828,55 @@ def _page_content_quality(gray: np.ndarray, *, stroke_groups=None) -> tuple[list
     return [], metrics
 
 
+def _boundary_equations(image, lines, quality):
+    """Locate isolated horizontal ink at the leading edge of an unsigned expression.
+
+    Only re-read marks already found in the sensor image. Never infer a sign
+    from the value of a calculation, or substitute the crop for the original.
+    """
+    centers = quality['metrics'].get('boundary_ink_points')
+    if not centers:
+        return []
+    from .text_geometry import horizontal_mirror, rotation
+    transform = quality['transforms']
+    size = transform['prepared_size']
+    mirror = horizontal_mirror(size[0]) if transform['mirror_horizontal'] else np.eye(3)
+    matrix = rotation(transform['orientation_degrees'], *size) @ mirror @ np.asarray(transform['frame_to_prepared'])
+    points = cv2.perspectiveTransform(np.asarray(centers, np.float32).reshape(-1, 1, 2), matrix)[:, 0, :]
+    found = []
+    for i, line in enumerate(lines):
+        compact = ''.join(line['text'].split())
+        box = _line_bbox(line)
+        if not box or not re.fullmatch(r'\d[\d.,]*[+×÷*/=−-][\d.,+×÷*/=−()-]{1,60}', compact):
+            continue
+        x, y, w, h = box
+        if h < 12 or h > 640 or w < h or w > h * 25:
+            continue
+        for px, py in points:
+            if not (x - .65*h <= px <= x + .35*h and y + .22*h <= py <= y + .78*h):
+                continue
+            cx, cy = round(float(px)), round(float(py))
+            if not (0 <= cx < image.shape[1] and 0 <= cy < image.shape[0]):
+                continue
+            reach = max(5, round(h * .5))
+            patch = image[max(0, cy-reach):cy+reach+1, max(0, cx-reach):cx+reach+1]
+            if patch.size == 0:
+                continue
+            dark = (cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY) < 140).astype(np.uint8)
+            _, labels, stats, _ = cv2.connectedComponentsWithStats(dark)
+            label = labels[min(cy, reach), min(cx, reach)]
+            if not label:
+                continue
+            _, _, width, height, _ = stats[label]
+            if width < max(3 * height, .14*h) or width > .85*h or height > .19*h:
+                continue
+            crops = [image[max(0, cy-round(h*radius)):cy+round(h*radius),
+                           max(0, cx-round(h*margin)):x+w] for radius, margin in ((.38, .65), (.45, .42))]
+            found.append((i, crops))
+            break
+    return found
+
+
 def _prepare_page(image: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray]:
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
@@ -845,6 +906,7 @@ def _prepare_page(image: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray]:
     if page is not None and page_ratio >= .30:
         corners = cv2.approxPolyDP(page, .02 * cv2.arcLength(page, True), True)
         if len(corners) == 4:
+            outside = 0
             if lighting is not None or len(faint) or len(dark_rows):
                 margin = max(4, min(gray.shape) * .01)
                 for centers in (lighting.ink_centers if lighting is not None else (), faint, dark_rows):
@@ -852,16 +914,18 @@ def _prepare_page(image: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray]:
                     for point in centers:
                         if cv2.pointPolygonTest(corners, tuple(point), True) < -margin:
                             outside += 1
-                            if outside >= 3:
+                            if outside > 8:
                                 break
                     if outside >= 3:
                         crop_would_drop_ink = True
                         break
-            if not crop_would_drop_ink:
+            # Dense exterior text has its own illumination estimate. Sparse
+            # rows can conceal a fine mark lost at the analysis resolution.
+            if outside <= 8:
                 boundary_lighting = exterior_ink_lighting(gray, corners)
                 if boundary_lighting is not None:
                     crop_would_drop_ink = True
-                    if len(boundary_lighting.ink_centers) <= 2:
+                    if len(boundary_lighting.ink_centers) <= 16:
                         content_metrics['boundary_ink_points'] = boundary_lighting.ink_centers.tolist()
                     if lighting is None:
                         lighting = boundary_lighting
@@ -882,6 +946,8 @@ def _prepare_page(image: np.ndarray) -> tuple[np.ndarray, dict, np.ndarray]:
         normalized = contrast_view(cv2.cvtColor(working, cv2.COLOR_BGR2GRAY))
     elif lighting is not None:
         recognition_gray = compensate_lighting(gray, lighting)
+        if content_metrics.get('boundary_ink_points'):
+            recover_boundary_contrast(gray, recognition_gray, content_metrics['boundary_ink_points'])
         if perspective_applied:
             recognition_gray = cv2.warpPerspective(recognition_gray, frame_to_prepared, (working.shape[1], working.shape[0]))
     else:

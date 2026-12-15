@@ -1274,23 +1274,51 @@ class AgentOrchestrator:
         # A numbered pointer alone never authorizes fetching today's latest
         # OCR, a previous Tutor question, or a page captured after speech onset.
         # An answer, field, or other live exercise keeps its existing owner.
-        from .document_voice_question import unbound_request
+        from .document_voice_question import spoken_continuation, unbound_request
         numbered_request = unbound_request(received_transcript) if voice_capture else None
-        page_clarification = bool(numbered_request and session['state'] in {'homework_capture', 'plan_review', 'study'}
+        page_voice_available = bool(voice_capture and session['state'] in {'homework_capture', 'plan_review', 'study'}
             and not voice_capture.get('local_recovery_only') and not voice_capture.get('activity_reference')
-            and not voice_capture.get('pending_evaluation_turn_id')
-            and not local_question and not selected_prompt and not pending_input_field
+            and not voice_capture.get('pending_evaluation_turn_id') and not voice_capture.get('task_choice_reference')
+            and not selected_prompt and not pending_input_field
             and not active_exam and not active_vocabulary and not mistake_focus
             and not input_return_focus and not activity_speech_pending and not tutor_playback_binding
             and not control_targets.get('native_writing') and not control_targets.get('tutor_check')
             and not control_targets.get('learning_help') and not control_targets.get('pending_evaluation')
             and not pure_speech_echo and not speech_echo_removed
             and action.get('type') in {'none', 'ask_tutor', 'control_document_monitor', 'request_capture'}
-            and not action.get('local_only') and not self.agent_runtime.pending_child_reply(session_id))
+            and not action.get('local_only') and (not local_question or background_document)
+            and not self.agent_runtime.pending_child_reply(session_id))
+        page_clarification = page_voice_available and bool(numbered_request) and not local_question
+        oral_problem = None
+        if (page_voice_available and not numbered_request and not text_overlap_candidate
+                and not classify_child_safety(received_transcript)):
+            with self.database.connect() as c:
+                c.execute('BEGIN')
+                oral_problem = spoken_continuation(c, session_id, session['child_id'], session['state'],
+                                                   voice_capture, received_transcript)
+        if oral_problem:
+            cloud_planning_available = cloud_text_allowed = False
+            if oral_problem['complete']:
+                intent = 'tutor_question'
+                response = f"我们来看看你刚才读的{oral_problem['label']}。"
+                question = oral_problem['question']
+                subject = self._subject_from_text(question)
+                if subject == '其他' and oral_problem['measured_problem']:
+                    subject = '数学'
+                action = {'type': 'ask_tutor', 'question': f"{oral_problem['label']}（口述）\n{question}",
+                          'subject': subject, 'hint_level': self._tutor_hint_level(question)}
+            else:
+                page_clarification = True
+                numbered_request = (f"前面的数字我先不用。请把{oral_problem['label']}改好的条件和要求一起读一遍。"
+                                    if oral_problem.get('restart') else
+                                    f"我记下了{oral_problem['label']}的开头。接下来要求什么？")
         if page_clarification:
             cloud_planning_available = cloud_text_allowed = False
             intent, response, action = ('pending_question_clarification', numbered_request, {
                 'type': 'none', 'source': 'numbered_page_clarification', 'local_only': True,
+                'numbered_page_phase': session['state'],
+                **({'numbered_page_prompt': oral_problem['prompt'], 'awaiting_spoken_goal': not oral_problem.get('restart')}
+                   if oral_problem else {}),
                 'cloud_transmission_allowed': False, 'mastery_update_allowed': False,
                 'independent_evidence': False})
         foreground_question = bool(diagnostic_input_binding
@@ -1335,7 +1363,7 @@ class AgentOrchestrator:
                                         for kind in ('content', 'games'))
         if (self.settings.agent_runtime_enabled
                 and not selected_prompt
-                and not explicit_exam_start and not page_clarification
+                and not explicit_exam_start and not page_clarification and not oral_problem
                 # A retained question is context, not the owner of a current
                 # reflection self-report or explicit reflection close command.
                 # These already have registered, stage-local save capabilities.
@@ -2126,6 +2154,9 @@ class AgentOrchestrator:
             planned_decision = self._deterministic_action_plan(owner=self.capability_registry.owner_for_action_type('none', session['state']),
                                                                action=action, response=response)
             planned_context_manifest = {'learning_input_arrival_id': (input_revision_arrival or {}).get('arrival_id')}
+        if oral_problem and oral_problem['complete'] and action.get('type') == 'ask_tutor':
+            action.update(source='numbered_page_dictation', independent_evidence=False,
+                          mastery_update_allowed=False, numbered_page_parent=oral_problem['clarification_id'])
         if speech_echo_removed:
             action["speech_echo_filter"] = {
                 "removed_characters": speech_echo_removed_chars,
@@ -3174,6 +3205,8 @@ class AgentOrchestrator:
                     else 'tutor' if control.startswith('tutor.') else 'pet_listening' if control.startswith('pet_audio.') else None)
         action = {'type': action_type, **arguments, 'source': 'content_free_voice_control',
                   'local_only': True, 'cloud_transmission_allowed': False}
+        if control == 'document.review':
+            action['numbered_page_phase'] = state
         if control.startswith('native_writing.'):
             action.update(request_quote=transcript,native_writing_target=binding.get('native_writing'))
         pending = binding.get('pending_evaluation')

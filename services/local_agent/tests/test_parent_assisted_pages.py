@@ -161,7 +161,7 @@ def test_published_warning_keeps_full_text_after_restart_without_granting_intake
     settings = Settings(data_dir=tmp_path, database_path=tmp_path/'app.db',
                         maintenance_enabled=False, session_token=LOCAL['X-HSC-Session'])
     listing = BASE+'/assisted-page-previews'
-    text = ('分栏练习，部分线条被遮住。\n' * 48) + '请根据图形核对最后一行。'
+    text = ('分栏练习，部分线条被遮住。\n' * 48) + '26 + 74 = 48'
     with TestClient(create_app(settings), client=('127.0.0.1', 4170)) as client:
         client.headers.update(LOCAL)
         configure(client)
@@ -171,7 +171,11 @@ def test_published_warning_keeps_full_text_after_restart_without_granting_intake
         artifact, _ = capture(client, sid, key='warning-sheet')
         aid = artifact['artifact_id']
         with db.connect() as c:
-            c.execute("UPDATE capture_artifact SET status='quality_warning',extracted_text=? WHERE artifact_id=?", (text, aid))
+            c.execute("""UPDATE capture_artifact SET status='quality_warning',extracted_text=?,
+                details_json=json_set(details_json,'$.local_pipeline.quality.metrics.unread_boundary_ink',json('true'),
+                    '$.local_pipeline.boundary_sign_review',json('[{"whole":"26+74=48","crop":"-26+74=48"},
+                    {"whole":"38+1=39","crop":"-38+1=39"},{"whole":"26+74=48","crop":"-26+74=96"}]'))
+                WHERE artifact_id=?""", (text, aid))
             c.commit()
         params = {'include_published': True, 'session_id': sid}
         assert client.get(listing, params=params, headers=headers).json()['items'] == []
@@ -182,6 +186,8 @@ def test_published_warning_keeps_full_text_after_restart_without_granting_intake
                                                            headers=headers).json()['sessions']]
         shown = client.get(listing, params=params, headers=headers).json()['items']
         assert len(shown) == 1 and shown[0]['review_only'] is True
+        assert shown[0]['unread_boundary_ink'] is True
+        assert shown[0]['boundary_sign_review'] == [{'whole':'26+74=48','crop':'-26+74=48'}]
         assert shown[0]['text'] == text and shown[0]['artifact_id'] == aid
         assert 'preview_id' not in shown[0] and shown[0]['question_count'] is None
         data = {'session_id':sid,'artifact_id':aid,'expected_count':1,'helper':'mother',

@@ -52,7 +52,11 @@ class CpuScheduledMediaAdapter:
             return scheduled['task']
         if scheduled.get('job', {}).get('status') in {'cancelled', 'quarantined'}:
             raise OcrSourceInvalid('OCR_SOURCE_INVALIDATED')
-        if scheduled.get('job', {}).get('status') == 'failed' and scheduled['task']['status'] == 'failed':
+        # The CPU reservation may expire before OCR's source/run-token guard.
+        # A protected early retry did not run OCR and must not poison the task.
+        status = scheduled.get('job', {}).get('status')
+        if scheduled['task']['status'] == 'failed' and (
+                status == 'failed' or status == 'running' and scheduled['task'].get('reason') == 'OcrJobBusy'):
             self.queue.retry(scheduled['task']['task_id'])
         return self.queue.claim(scheduled["task"]["task_id"], snapshot)
 

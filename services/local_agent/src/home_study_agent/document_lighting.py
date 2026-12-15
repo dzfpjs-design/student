@@ -190,8 +190,15 @@ def exterior_ink_lighting(gray: np.ndarray, corners: np.ndarray) -> PageLighting
     # Exclude the paper edge and its compression halo, as in the quality check.
     outside = cv2.dilate(quad, np.ones((7, 7), np.uint8)) == 0
     centers = _exterior_ink_centers(sample, outside)
-    if not len(centers) and scale < 1 and outside.any():
-        centers = _fine_ink_centers(gray, outside, factors)
+    # A 1 px line can disappear in the median filter even at native scale.
+    # One coarser mark elsewhere is no evidence that the fine ones survived.
+    if len(centers) <= 8 and outside.any():
+        fine = _fine_ink_centers(gray, outside, factors)
+        if len(fine):
+            if len(centers):
+                distinct = np.linalg.norm(fine[:, None, :] - centers, axis=2).min(axis=1) > 5
+                fine = fine[distinct]
+            centers = np.concatenate((centers, fine))
     if not len(centers):
         return None
     field = cv2.morphologyEx(sample, cv2.MORPH_CLOSE, np.ones((17, 17), np.uint8))
@@ -202,7 +209,7 @@ def exterior_ink_lighting(gray: np.ndarray, corners: np.ndarray) -> PageLighting
         # survives median filtering. Never amplify a clipped black exterior.
         contrast = cv2.subtract(field, cv2.medianBlur(sample, 3))
         floor = np.full_like(sample, 48)
-        for x, y in np.rint(centers).astype(int):
+        for x, y in np.minimum(np.rint(centers).astype(int), np.array(sample.shape[::-1]) - 1):
             roi = np.s_[max(0, y-12):y+13, max(0, x-12):x+13]
             if (20 <= field[y, x] < 48
                     and np.count_nonzero(outside[roi] & (contrast[roi] >= 14)) >= 12):
@@ -211,6 +218,42 @@ def exterior_ink_lighting(gray: np.ndarray, corners: np.ndarray) -> PageLighting
             floor = cv2.GaussianBlur(floor, (0, 0), 5)
             return PageLighting(np.maximum(field, floor), centers / factors, 30)
     return PageLighting(field, centers / factors)
+
+
+def recover_boundary_contrast(gray: np.ndarray, recognition: np.ndarray, centers) -> None:
+    """Refine only the recognition copy near a shadow crossing.
+
+    Smoothing the full-page lighting map across a hard shadow can darken
+    the paper right around a thin stroke. Estimate the two sides directly
+    at sensor scale, with a soft transition back to the existing image.
+    No dilation or erosion is applied to the recorded pen strokes.
+    """
+    radius = min(240, max(28, round(max(gray.shape) * .055)))
+    size = min(71, max(17, radius // 4) | 1)
+    kernel = np.ones((size, size), np.uint8)
+    for x, y in np.rint(centers).astype(int):
+        left, top = max(0, x - radius), max(0, y - radius)
+        roi = np.s_[top:y + radius + 1, left:x + radius + 1]
+        patch = gray[roi]
+        field = cv2.morphologyEx(patch, cv2.MORPH_CLOSE, kernel)
+        level = int(field[y - top, x - left])
+        if not 20 <= level <= 145 or np.count_nonzero(field >= level + 50) < patch.size * .15:
+            continue
+        contrast = cv2.subtract(field, cv2.GaussianBlur(patch, (3, 3), 0))
+        if np.count_nonzero((field <= level + 15) & (contrast >= 8)) < 9:
+            continue
+        dx = np.abs(np.arange(left, left + patch.shape[1], dtype=np.float32) - x)
+        dy = np.abs(np.arange(top, top + patch.shape[0], dtype=np.float32) - y)
+        weight = np.clip(2 - np.maximum(dx, dy[:, None]) * (2 / radius), 0, 1)
+        local = cv2.divide(patch, np.maximum(field, 20), scale=222)
+        if max(gray.shape) > 2 * 960:
+            # Fine ink in a large JPEG can vanish when the OCR engine
+            # resamples it. Boost existing contrast at the edges of strong
+            # strokes. Do not fill in a gap or replace paper-coloured pixels.
+            near_ink = cv2.dilate((local < 130).astype(np.uint8), np.ones((3, 3), np.uint8))
+            mask = (near_ink > 0) & (local < 222) & (field >= 20) & (field <= level + 15)
+            local[mask] = np.rint(222 * (local[mask].astype(np.float32) / 222) ** 3).astype(np.uint8)
+        recognition[roi] = np.rint(recognition[roi] * (1 - weight) + local * weight).astype(np.uint8)
 
 
 def dark_surround_evidence(gray: np.ndarray, page, background: np.ndarray, ink: np.ndarray,

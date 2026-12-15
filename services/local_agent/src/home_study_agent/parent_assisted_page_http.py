@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from .parent_assisted_pages import AssistedPageError, ParentAssistedPages
 from .parent_auth import ParentSessionRequiredError
+from .parent_worksheet_reading import WorksheetReadings
 
 
 class AssistedPageInput(BaseModel):
@@ -43,8 +44,20 @@ class HandwritingReviewInput(BaseModel):
     question_mistake_id: Optional[str] = Field(default=None, min_length=1, max_length=160)
 
 
+class WorksheetReadingInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    session_id: str = Field(min_length=1, max_length=160)
+    revision_id: str = Field(min_length=1, max_length=160)
+    source_key: str = Field(pattern=r'^[0-9a-f]{64}$')
+    expected_version: StrictInt = Field(ge=0, le=2147483647)
+    client_action_id: str = Field(min_length=8, max_length=200)
+    action: Literal['save', 'revoke']
+    text: Optional[str] = Field(default=None, min_length=1, max_length=1500)
+
+
 def create_router(database, parent_auth, require_local_session):
     pages = ParentAssistedPages(database)
+    readings = WorksheetReadings(database)
 
     def guard(request: Request):
         require_local_session(request)
@@ -72,6 +85,15 @@ def create_router(database, parent_auth, require_local_session):
             raise HTTPException(status, detail={'code': code}) from None
 
     router = APIRouter(prefix='/v1/parent/children/{child_id}/mistake-learning', dependencies=[Depends(authorize)])
+
+    @router.get('/worksheet-readings')
+    def list_readings(request: Request, child_id: str, session_id: str = Query(min_length=1, max_length=160),
+                      before: Optional[str] = Query(default=None, min_length=1, max_length=160)):
+        return call(readings.read, child_id, session_id, before, lambda: guard(request))
+
+    @router.post('/worksheet-readings')
+    def update_reading(request: Request, child_id: str, payload: WorksheetReadingInput):
+        return call(readings.edit, child_id, payload.model_dump(), lambda: guard(request))
 
     @router.get('/assisted-page-previews')
     def previews(request: Request, child_id: str, session_id: Optional[str] = None, offset: int = Query(default=0, ge=0),

@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { requestParentLocal } from './api'
 import { GeometryReview } from './GeometryReview'
+import { ParentWorksheetReadings } from './ParentWorksheetReadings'
 import { bookSubjects } from './MistakeBookBrowse'
 import type { ChildProfile } from './types'
 
@@ -11,7 +12,10 @@ type Preview = { preview_id: string; anchor_id: string; created_at: string; text
 type FormalPage = { artifact_id: string; created_at: string; text: string | null }
 type SelectablePaper = (Preview | FormalPage) & { geometry?: unknown; review_only?: false }
 type PaperSection = { figure: string; lines: string[]; parts: { number: number; lines: string[] }[]; numeric_conflict_with?: string }
-type WarningPage = FormalPage & { question_count: null; review_only: true; paper_sections?: PaperSection[] }
+type WarningPage = FormalPage & {
+  question_count: null; review_only: true; paper_sections?: PaperSection[]; unread_boundary_ink?: boolean
+  boundary_sign_review?: { whole: string; crop: string }[]
+}
 type PaperRecord = SelectablePaper | WarningPage
 const recordId = (record: PaperRecord) => 'artifact_id' in record ? record.artifact_id : record.preview_id
 const isPreview = (record: PaperRecord): record is Preview =>
@@ -531,6 +535,12 @@ function ReadOnlyPaper({ frame, index, location }: {
     <div style={{ minWidth: 0, width: '100%' }}>
       <strong id={`${id}-stamp`}>{stamp} · 已保存整页</strong>
       <span className="assisted-page-source" style={{ color: '#874610' }}>画质警告 · 仅供核对</span>
+      {frame.unread_boundary_ink && <strong style={{ color: '#874610' }}>页边有未核实的笔迹，请对照原卷检查正负号、数字和单位。</strong>}
+      {frame.boundary_sign_review?.map((pair, i) =>
+        <div key={i} style={{ overflowWrap: 'anywhere' }}>
+          <span>整页识别 <b>{pair.whole}</b></span>{' · '}
+          <span>局部复读 <b>{pair.crop}</b></span>
+        </div>)}
       {sections.length > 0 ? <>
         <small>只含识别文字，分组可能有误，不能入本或安排复测。</small>
         <div><strong>按图号选读</strong> <small>图号不代表题号。图形请看原卷，答案未经核实。</small></div>
@@ -726,8 +736,10 @@ type WorksheetPhotoSetting = {
   model: string | null; recipient: string | null; version: string
 }
 
-function WorksheetPhotoReview({child, request, open, today}: {
-  child: ChildProfile; request: Request; open: boolean; today?: Session
+type ReadingLock = { session?: string; setSession: (session?: string) => void }
+
+function WorksheetPhotoReview({child, request, open, today, readingLock}: {
+  child: ChildProfile; request: Request; open: boolean; today?: Session; readingLock: ReadingLock
 }) {
   const path = `/v1/parent/children/${encodeURIComponent(child.child_id)}/worksheet-photo-review`
   const [revision, setRevision] = useState(0)
@@ -787,13 +799,13 @@ function WorksheetPhotoReview({child, request, open, today}: {
         </> : <p role="status">正在读取照片复读设置…</p>}
       {message && <p role="status">{message}</p>}
     </section>
-    {open && <PageDesk child={child} request={request} today={today}
+    {open && <PageDesk child={child} request={request} today={today} readingLock={readingLock}
       photoScope={enabled ? `${state.recipient}:${state.version}` : ''}/>}
   </>
 }
 
-function PageDesk({ child, request, today, photoScope }: {
-  child: ChildProfile; request: Request; today?: Session; photoScope: string
+function PageDesk({ child, request, today, photoScope, readingLock }: {
+  child: ChildProfile; request: Request; today?: Session; photoScope: string; readingLock: ReadingLock
 }) {
   const base = `/v1/parent/children/${encodeURIComponent(child.child_id)}/mistake-learning`
   const [revision, refresh] = useState(0)
@@ -813,7 +825,10 @@ function PageDesk({ child, request, today, photoScope }: {
   const receipt = useRead<Page>(request, page ? `${base}/assisted-pages/${encodeURIComponent(page)}` : '', revision)
   const available = [...(sessions.data?.sessions ?? [])]
   if (today && !available.some(s => s.session_id === today.session_id)) available.unshift(today)
-  const selectedSession = available.find(s => s.session_id === session)?.session_id ?? available[0]?.session_id ?? ''
+  const selectedSession = readingLock.session ?? available.find(s => s.session_id === session)?.session_id ?? available[0]?.session_id ?? ''
+  useLayoutEffect(() => {
+    if (readingLock.session) setSession(readingLock.session)
+  }, [readingLock.session])
   const receiptInScope = receipt.data?.child_id === child.child_id && receipt.data?.page_id === page
   useLayoutEffect(() => {
     const destination = returnToLine.current
@@ -827,8 +842,10 @@ function PageDesk({ child, request, today, photoScope }: {
   }, [page, receiptInScope, receipt.data])
   return <div className="assisted-page-desk" ref={desk}>
     {sessions.failed && <Retry onClick={sessions.retry}>作业日期列表读取失败。</Retry>}
-    {selectedSession ? <><label>选择作业日期<select value={selectedSession} onChange={e => setSession(e.target.value)}>
+    {selectedSession ? <><label>选择作业日期<select value={selectedSession} disabled={!!readingLock.session} onChange={e => setSession(e.target.value)}>
       {available.map(s => <option key={s.session_id} value={s.session_id}>{time(s.started_at)}{s.status === 'active' ? ' · 进行中' : ''}</option>)}</select></label>
+      <ParentWorksheetReadings key={JSON.stringify([child.child_id, selectedSession])} onLockedSession={readingLock.setSession}
+        session={selectedSession} childId={child.child_id} base={base} request={request} actionId={actionId}/>
       <PageForm photoScope={photoScope} key={selectedSession} child={child} base={base} session={selectedSession} request={request} onSaved={id => { returnToLine.current = null; setPage(id); refresh(n => n + 1) }}/></>
     : sessions.data ? <p>还没有可录入的纸面作业。</p> : !sessions.failed && <p role="status">正在读取作业日期…</p>}
     <h4>已提交的纸面作业</h4>
@@ -844,8 +861,11 @@ function PageDesk({ child, request, today, photoScope }: {
 
 export function ParentAssistedPage({ child, today, request = requestParentLocal }: { child: ChildProfile; today?: Session; request?: Request }) {
   const [open, setOpen] = useState(false)
+  const [lockedSession, setLockedSession] = useState<string>()
   return <section className="parent-panel assisted-page-panel" aria-label="纸面作业入错题本">
-    <h2>纸面作业入错题本</h2><button className="secondary-button" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? '收起纸面作业' : '核对纸面作业'}</button>
-    <WorksheetPhotoReview key={child.child_id} child={child} today={today} request={request} open={open}/>
+    <h2>纸面作业入错题本</h2><button className="secondary-button" type="button" aria-expanded={open} disabled={!!lockedSession}
+      onClick={() => setOpen(!open)}>{open ? '收起纸面作业' : '核对纸面作业'}</button>
+    <WorksheetPhotoReview key={child.child_id} child={child} today={today} request={request} open={open}
+      readingLock={{session:lockedSession, setSession:setLockedSession}}/>
   </section>
 }

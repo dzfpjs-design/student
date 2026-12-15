@@ -1,4 +1,4 @@
-import { numberedPageVoiceRequest } from './numberedPageVoice'
+import { numberedPageVoiceRequest, type OralPagePrompt } from './numberedPageVoice'
 import { ChildReviewCourse, courseVoiceCommand, type CourseVoiceCommand } from './ReviewCourse'
 import type { PaperCapture } from './reviewCourseApi'
 import { AgentReplyText, createAgentReplyStore } from './AgentReplyText'
@@ -1292,6 +1292,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
   const tutorialRecoveryEpoch = useRef(0)
   const tutorialRecoveryRead = useRef<{ key: string; epoch: number; promise: Promise<VoiceInteractionRecovery> } | null>(null)
   const voiceHandoffRef = useRef<VoiceInteractionHandoff | null>(null)
+  const oralPagePrompt = useRef<OralPagePrompt | null>(null)
   const voiceHandoffEpoch = useRef(0)
   const voiceHandoffReadUnconfirmed = useRef(true)
   const tutorialActive = onboardingSupported && onboarding?.phase !== 'idle'
@@ -3131,6 +3132,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
     const receiptCheck = !prepared && isAgentRequestCheck(utterance)
     const resumeCheck = !prepared && shouldResumeRealtimeInput(utterance, workspace.session.session_id, workspace.session.child_id)
     if (!utterance && !prepared) return
+    oralPagePrompt.current = null
     if (!prepared) continuationDriver.interrupt()
     if (prepared && !prepared.current()) return
     if (isLocalPrivacyStop(utterance)) { preemptPrivacyStop(); return }
@@ -4857,6 +4859,12 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
             && !(action.type === 'control_document_monitor' && action.defer_document_review === true && ['inspect', 'review'].includes(action.command ?? ''))) {
           afterSpeech = scheduleContinuation(turn.agent_turn_id)
         }
+        if (documentQuestionNeedsClarification && shouldSpeak && !speechSuppressedRef.current) {
+          const ref = turn.action.voice_input_binding?.question_reference
+          oralPagePrompt.current = {session: workspace.session.session_id, child: workspace.session.child_id,
+            phase: workspace.session.state, revision: ref?.kind === 'document' ? ref.binding.revision_id : undefined,
+            awaitingGoal: turn.action.awaiting_spoken_goal === true, at: Date.now()}
+        }
         setReply(response)
         if (shouldSpeak && !speechSuppressedRef.current&&(!native||speechPolicy.localOnly)) speakReply(response, afterSpeech, speechPolicy)
         else afterSpeech?.()
@@ -5578,6 +5586,8 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
           onWake={receiveWake}
           onTurn={handleQwenRealtimeTurn} onInputCompleted={handleQwenRealtimeInputCompleted} onStatus={receiveRuntimeStatus}
           onWorkspaceInput={(transcript,capture,voiceInputId)=>{
+            const previousPrompt = oralPagePrompt.current
+            oralPagePrompt.current = null
             if(speechSuppressedRef.current||!mountedRef.current)return false
             const command=learningSurfaceVisible && !tutorialOwnsSpeech && !capture.reference.mistake_learning && !voiceHandoffRef.current ? courseVoiceCommand(transcript,wakeSettings?.wakeWord) : null
             if(command && onCourseVoice?.(command))return true
@@ -5585,7 +5595,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
                 {transcript,voiceInputId,capturedAt:capture.capturedAt})===true)return true
             if (learningSurfaceVisible && !tutorialOwnsSpeech && !voiceHandoffRef.current && voiceInputId
                 && ['homework_capture', 'plan_review', 'study'].includes(workspace.session.state)
-                && numberedPageVoiceRequest(transcript, capture)) {
+                && numberedPageVoiceRequest(transcript, capture, workspace.session.state, previousPrompt)) {
               // Claim before the native response is created. Reuse the admitted
               // input ID and original binding rather than registering a new turn.
               void submit(transcript, undefined, voiceInputId, undefined, false, null, capture.reference)

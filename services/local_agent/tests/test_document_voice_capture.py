@@ -427,6 +427,12 @@ def test_frozen_subquestion_returns_only_a_locator_hint_and_completes_without_a_
     with j['db'].connect() as c:
         assert c.execute('SELECT count(*) FROM diagnostic_attempt').fetchone()[0] == 0
         assert c.execute('SELECT count(*) FROM tutor_turn').fetchone()[0] == 0
+    if not blocked:
+        stem = '题目是长方形长12厘米，宽8厘米，周长是多少？'
+        oral = _native_spoken(j, stem, 'supplement', reference=j['reference'])
+        assert oral['action']['type'] == 'ask_tutor', (oral['intent'], oral['action'].get('source'))
+        assert '第7题第2问' in oral['action']['question'] and stem in oral['action']['question']
+        assert not oral['action'].get('ocr_confirmation_id') and 'Calculate' not in oral['action']['question']
 
 
 def test_valid_voice_answer_keeps_original_diagnostic_even_with_a_visible_worksheet(page_context):
@@ -479,3 +485,148 @@ def test_native_manual_numbered_request_is_not_orphaned_or_exported_again_on_rec
     assert not j['gateway'].requests
     recovered = context()
     assert not recovered['pending_inputs'] and not recovered['recent_dialogue']
+
+def _native_spoken(j, text, key, reference=None, *, shift_ms=0):
+    from home_study_agent.realtime_native_input import record_native_input
+    from home_study_agent.voice_capture_binding import VoiceCaptureBindingService
+    sid, client = j['sid'], j['client']
+    with j['db'].connect() as c:
+        c.execute("UPDATE privacy_preference SET cloud_audio_allowed=1,cloud_model_text_allowed=1 WHERE singleton_id=1")
+        c.commit()
+    captures = VoiceCaptureBindingService(j['db'], page_source_store=client.app.state.media_ai)
+    ref = {'child_id': CHILD}
+    if reference:
+        ref.update(question_reference=reference)
+    voice = record_native_input(captures, sid, dict(version=1, local_input_id=key, transcript=text,
+        captured_at_ms=int(datetime.now(timezone.utc).timestamp()*1000) + shift_ms, capture_reference=ref),
+        authorize=lambda *a: True)
+    payload = dict(transcript=text, voice_input_id=voice['voice_input_id'], client_action_id='oral-'+key, cloud_text_allowed=True)
+    response = client.post(f'/v1/sessions/{sid}/agent-turn', json=payload)
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    assert client.post(f'/v1/sessions/{sid}/agent-turn', json=payload).json()['agent_turn_id'] == turn['agent_turn_id']
+    return turn
+
+
+def _ask_seventh(j):
+    first = _native_spoken(j, '帮我讲第七题第二问', 'locator')
+    assert first['action']['source'] == 'numbered_page_clarification'
+    complete = j['client'].put(f"/v1/agent-turns/{first['agent_turn_id']}/outcome",
+        json=dict(final_response=first['response_text'], tool_status='completed'))
+    assert complete.status_code == 200, complete.text
+
+
+def test_following_spoken_stem_routes_to_tutor_once_with_number_without_grading_or_ocr(page_context):
+    from home_study_agent.realtime_native_context import load_native_context
+    from home_study_agent.realtime_capability_tools import RealtimeCapabilityTools
+    j = page_context
+    j['gateway'].configured = True
+    _ask_seventh(j)
+    question = '小明走了1000米，用了5分钟，平均每分钟走多少米？'
+    oral = _native_spoken(j, question, 'full-stem')
+    action = oral['action']
+    assert action['type'] == 'ask_tutor', (oral['intent'], action.get('source'))
+    assert '第7题第2问' in action['question'] and question in action['question']
+    assert action['hint_level'] == 1
+    assert 'Calculate' not in action['question']
+    assert not action.get('ocr_confirmation_id') and not action.get('tutor_followup_binding')
+    assert action['independent_evidence'] is False and action['mastery_update_allowed'] is False
+    runtime = RealtimeCapabilityTools(j['db'], page_source_store=j['client'].app.state.media_ai)
+    assert not load_native_context(runtime, j['sid'], authorize=lambda *a: True)['pending_inputs']
+    with j['db'].connect() as c:
+        assert c.execute('SELECT count(*) FROM diagnostic_attempt').fetchone()[0] == 0
+        assert c.execute("SELECT count(*) FROM agent_turn WHERE transcript=?", (question,)).fetchone()[0] == 1
+    j['gateway'].output = {'blackboard': {'title': '求每分钟的路程', 'segments': [
+        {'narration': '先找到总路程和时间。', 'blocks': [{'kind': 'text', 'text': '总路程和时间'}]},
+        {'narration': '要平均分成几份？', 'blocks': [{'kind': 'question', 'text': '要分成几份？'}]},
+        {'narration': '直接写出结果是200。', 'blocks': [{'kind': 'text', 'text': '结果是200。'}]}]}}
+    path = f"/v1/sessions/{j['sid']}/tutor"
+    body = dict(subject=action['subject'], question=action['question'], hint_level=action['hint_level'],
+                client_action_id='oral-tutor-complete')
+    result = j['client'].post(path, json=body)
+    assert result.status_code == 200, result.text
+    assert j['client'].post(path, json=body).json()['turn_id'] == result.json()['turn_id']
+    assert '几份' in result.json()['answer']
+    assert '结果是200' not in result.json()['answer']
+    with j['db'].connect() as c:
+        assert c.execute("SELECT question FROM tutor_turn WHERE turn_id=?", (result.json()['turn_id'],)).fetchone()[0] == action['question']
+
+
+@pytest.mark.parametrize('first,last', [
+    ('题目是果园里有八棵苹果树和四棵梨树。', '第二问是苹果树比梨树多多少棵？'),
+    ('小明走了1000米，用了5分钟。', '求速度。'),
+    ('小明走了1000米，用了5分钟。', '速度。'),
+    ('小明走了1000米，用了5分钟。', '要求速度'),
+    ('小明走了1000米，用了5分钟。', '是求速度'),
+    ('题目是小明走了一千米，用了五分钟。', '应该除什么？'),
+    ('小明走了一千米，用了五分钟。', '平均每分钟走多少米？'),
+])
+def test_partial_spoken_stem_keeps_only_childs_own_conditions_and_number(page_context,first,last):
+    j = page_context
+    _ask_seventh(j)
+    clarified = _native_spoken(j, first, 'conditions')
+    assert clarified['action'].get('source') == 'numbered_page_clarification'
+    assert '第7题第2问' in clarified['response_text']
+    done = j['client'].put(f"/v1/agent-turns/{clarified['agent_turn_id']}/outcome",
+        json=dict(final_response=clarified['response_text'], tool_status='completed'))
+    assert done.status_code == 200, done.text
+    turn = _native_spoken(j, last, 'end')
+    assert turn['action']['type'] == 'ask_tutor'
+    assert all(s in turn['action']['question'] for s in ('第7题第2问', first, last))
+    assert '。，' not in turn['action']['question']
+
+
+def test_corrected_quantities_require_new_stem_without_reusing_old_conditions(page_context):
+    j = page_context
+    _ask_seventh(j)
+    for key, text in [('first', '小明走了1000米用了5分钟。'), ('repair', '我说错了，是1200米，求速度。')]:
+        reply = _native_spoken(j, text, key)
+        assert reply['action']['source'] == 'numbered_page_clarification'
+        assert reply['action']['awaiting_spoken_goal'] == (key == 'first')
+        assert reply['action']['type'] == 'none'
+        done = j['client'].put(f"/v1/agent-turns/{reply['agent_turn_id']}/outcome",
+            json=dict(final_response=reply['response_text'], tool_status='completed'))
+        assert done.status_code == 200, done.text
+    corrected = '小明走了1200米用了6分钟求速度'
+    action = _native_spoken(j, corrected, 'corrected')['action']
+    assert action['type'] == 'ask_tutor' and action['subject'] == '数学'
+    assert '第7题第2问' in action['question'] and corrected in action['question']
+    assert '1000米' not in action['question'] and '5分钟' not in action['question']
+
+
+def test_ordinary_bedtime_question_does_not_take_previous_conditions(page_context):
+    j = page_context
+    _ask_seventh(j)
+    reply = _native_spoken(j, '小明走了1000米用了5分钟。', 'facts')
+    done = j['client'].put(f"/v1/agent-turns/{reply['agent_turn_id']}/outcome",
+        json=dict(final_response=reply['response_text'], tool_status='completed'))
+    assert done.status_code == 200, done.text
+    action = _native_spoken(j, '今天几时睡觉？', 'bedtime')['action']
+    assert action.get('source') != 'numbered_page_dictation'
+    assert '1000米' not in action.get('question', '')
+
+
+@pytest.mark.parametrize('change', ['page','phase','expired','other_question','command','unrelated'])
+def test_clarified_number_never_crosses_a_changed_owner_or_expired_turn(page_context,change):
+    j = page_context
+    _ask_seventh(j)
+    speech = '题目是长方形长12厘米宽6厘米，周长是多少？'
+    reference = None
+    if change == 'page':
+        reference = j['reference']
+    if change == 'command':
+        speech = '请打开错题本。'
+    if change == 'unrelated':
+        speech = '今天我们换个问题，为什么月亮有圆缺？'
+    if change == 'other_question':
+        speech = '第八题是长方形长12厘米宽6厘米，周长是多少？'
+    if change in ('phase','expired'):
+        with j['db'].connect() as c:
+            if change == 'phase':
+                c.execute("UPDATE daily_session SET state='plan_review' WHERE session_id=?", (j['sid'],))
+            else:
+                c.execute("UPDATE agent_turn SET completed_at='2001-05-01T00:00:00+00:00' WHERE session_id=?", (j['sid'],))
+            c.commit()
+    action = _native_spoken(j, speech, 'other', reference=reference)['action']
+    assert action.get('source') != 'numbered_page_dictation'
+    assert '第7题第2问' not in action.get('question','')

@@ -1,5 +1,6 @@
 """Parent-reported assistance and local, independently reviewable question cards."""
 import json
+import re
 from uuid import uuid4
 
 from .document_text_continuity import attach_text_continuity, stored_observation
@@ -41,7 +42,7 @@ def _json(value):
 def _add_review_sections(c, child, session, items):
     # Fetch geometry only for the displayed warnings in this read transaction.
     # Avoid copying all the session's OCR receipts into the pagination sort.
-    wanted = {r['artifact_id']: r for r in items if r.get('review_only') and '图' in r['text']}
+    wanted = {r['artifact_id']: r for r in items if r.get('review_only')}
     if not wanted:
         return
     rows = c.execute("""SELECT a.artifact_id,a.details_json
@@ -52,6 +53,21 @@ def _add_review_sections(c, child, session, items):
     for row in rows:
         item = wanted[row['artifact_id']]
         details = json.loads(row['details_json'])
+        pipeline = details.get('local_pipeline') if isinstance(details, dict) else None
+        quality = pipeline.get('quality') if isinstance(pipeline, dict) else None
+        metrics = quality.get('metrics') if isinstance(quality, dict) else None
+        if isinstance(metrics, dict) and metrics.get('unread_boundary_ink') is True:
+            item['unread_boundary_ink'] = True
+            pairs = pipeline.get('boundary_sign_review')
+            if isinstance(pairs, list):
+                originals = {''.join(s.split()) for s in (item['text'] or '').splitlines()}
+                for pair in pairs[:3]:
+                    whole = pair.get('whole') if isinstance(pair, dict) else None
+                    if (isinstance(whole, str) and whole in originals and len(whole) <= 80
+                            and re.fullmatch(r'\d[\d.,+×÷*/=−()-]+', whole) and pair.get('crop') == '-' + whole):
+                        item.setdefault('boundary_sign_review', []).append({'whole': whole, 'crop': pair['crop']})
+        if '图' not in (item['text'] or ''):
+            continue
         sections = review_sections(details, item['text'])
         if sections:
             item['paper_sections'] = sections

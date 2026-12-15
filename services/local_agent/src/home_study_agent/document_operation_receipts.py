@@ -99,6 +99,9 @@ class DocumentOperationReceipts:
         return dict(session_id=session_id, client_action_id=action_id, operation=operation, status='prepared')
 
     def pending(self, session_id):
+        # Current unresolved actions must be visible to be superseded. Older
+        # unresolved actions can never be acknowledged; sort saved receipts
+        # ahead of them so a backlog cannot hide a committed page forever.
         with self.database.connect() as c:
             c.execute('BEGIN')
             rows = c.execute(f"""WITH pending AS (
@@ -109,7 +112,7 @@ class DocumentOperationReceipts:
                     {_JOIN_MONITOR} LEFT JOIN document_operation_receipt r ON r.client_action_id=d.client_action_id
                     WHERE d.session_id=? AND d.acknowledged=0 AND (d.superseded_by IS NULL OR r.client_action_id IS NOT NULL)
                 ) SELECT client_action_id,operation,historical FROM pending
-                ORDER BY historical,saved,
+                ORDER BY historical,CASE WHEN historical THEN NOT saved ELSE saved END,
                     ROW_NUMBER() OVER(PARTITION BY operation ORDER BY historical,saved,prepared_at DESC,client_action_id),
                     client_action_id LIMIT 128""",
                 (session_id,)).fetchall()

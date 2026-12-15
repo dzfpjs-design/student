@@ -92,6 +92,7 @@ class LocalOcrWorkflow:
             "queue": {"task_id": scheduled["task"]["task_id"], "behavior_fps_cap": scheduled["behavior_fps_cap"]},
             "image_sha256": pipeline_job['image_hash'],
             "text_geometry": pipeline.get('text_geometry'),
+            **({'boundary_sign_review': pipeline['boundary_sign_review']} if pipeline.get('boundary_sign_review') else {}),
         }
 
     def _attach_pipeline(self, artifact, pipeline_job, scheduled):

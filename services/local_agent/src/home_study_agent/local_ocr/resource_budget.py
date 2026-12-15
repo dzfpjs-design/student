@@ -5,10 +5,27 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 from typing import Iterator
 from uuid import uuid4
+
+
+def _process_epoch():
+    if os.name != 'nt':
+        return uuid4().int & ((1 << 63) - 1)
+    # FILETIME for the current process, compatible with the existing Windows
+    # process identity check. A reboot may recycle yesterday's PID.
+    import ctypes
+    times = [ctypes.c_uint64() for _ in range(4)]
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    if kernel.GetProcessTimes(ctypes.c_void_p(-1), *(ctypes.byref(t) for t in times)):
+        return times[0].value
+    return None
+
+
+_WORKER_EPOCH = _process_epoch()
 
 
 MINIMUM_PC = {
@@ -42,12 +59,15 @@ class CpuResourceQueue:
 
     def __init__(self, path: Path):
         self.path = Path(path)
+        self._restart_watch = {}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
             db.executescript("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS cpu_task(task_id TEXT PRIMARY KEY, task_type TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT, reason TEXT);
             CREATE INDEX IF NOT EXISTS idx_cpu_task_status ON cpu_task(status, task_type, created_at);
+            CREATE TABLE IF NOT EXISTS cpu_reservation_owner(
+                task_id TEXT PRIMARY KEY, started_at TEXT NOT NULL, worker_pid INTEGER NOT NULL, worker_epoch INTEGER);
             """)
 
     def enqueue(self, task_type: str, payload: dict | None = None, task_id: str | None = None) -> dict:
@@ -66,10 +86,15 @@ class CpuResourceQueue:
         """Reserve only a safe next task. OCR overload degrades behavior to 0.25 FPS."""
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._check_restart_watch(db)
             running = [dict(row) for row in db.execute("SELECT task_type FROM cpu_task WHERE status = 'running'")]
             used_threads = sum(TASK_BUDGETS[row["task_type"]]["threads"] for row in running)
             used_memory = sum(TASK_BUDGETS[row["task_type"]]["memory_mb"] for row in running)
-            queued = db.execute("SELECT * FROM cpu_task WHERE status = 'queued' ORDER BY CASE task_type WHEN 'behavior' THEN 3 WHEN 'asr' THEN 2 ELSE 1 END DESC, created_at").fetchall()
+            # After a restart the queue has no image bytes. An orphaned OCR
+            # can only be resumed by claiming its own task with the same source.
+            queued = db.execute("""SELECT * FROM cpu_task WHERE status = 'queued'
+                AND (task_type != 'ocr' OR reason IS NOT 'worker_restart_recovered')
+                ORDER BY CASE task_type WHEN 'behavior' THEN 3 WHEN 'asr' THEN 2 ELSE 1 END DESC, created_at""").fetchall()
             for candidate in queued:
                 budget = TASK_BUDGETS[candidate["task_type"]]
                 if snapshot.memory_mb + budget["memory_mb"] > SYSTEM_MEMORY_LIMIT_MB:
@@ -78,7 +103,7 @@ class CpuResourceQueue:
                     continue
                 if snapshot.cpu_percent > STEADY_SYSTEM_CPU_LIMIT_PERCENT and candidate["task_type"] == "ocr":
                     continue
-                db.execute("UPDATE cpu_task SET status = 'running', started_at = ? WHERE task_id = ?", (_now(), candidate["task_id"]))
+                self._reserve(db, candidate["task_id"])
                 db.commit()
                 result = _task(db.execute("SELECT * FROM cpu_task WHERE task_id = ?", (candidate["task_id"],)).fetchone())
                 result["budget"] = budget
@@ -90,6 +115,7 @@ class CpuResourceQueue:
         """Atomically reserve one known task without consuming another caller's work."""
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._check_restart_watch(db)
             candidate = db.execute("SELECT * FROM cpu_task WHERE task_id=? AND status='queued'", (task_id,)).fetchone()
             if not candidate:
                 db.commit()
@@ -105,10 +131,7 @@ class CpuResourceQueue:
             if not allowed:
                 db.commit()
                 return None
-            updated = db.execute("UPDATE cpu_task SET status='running',started_at=? WHERE task_id=? AND status='queued'", (_now(), task_id))
-            if updated.rowcount != 1:
-                db.commit()
-                return None
+            self._reserve(db, task_id)
             db.commit()
             result = _task(db.execute("SELECT * FROM cpu_task WHERE task_id=?", (task_id,)).fetchone())
             result["budget"] = budget
@@ -125,19 +148,56 @@ class CpuResourceQueue:
                 raise KeyError("Unknown task")
             return _task(row)
 
+    @staticmethod
+    def _reserve(db, task_id):
+        # Both callers already own an immediate transaction and a queued row.
+        started = _now()
+        db.execute("UPDATE cpu_task SET status='running',started_at=?,reason=NULL WHERE task_id=?",
+                   (started, task_id))
+        db.execute("INSERT OR REPLACE INTO cpu_reservation_owner VALUES(?,?,?,?)",
+                   (task_id, started, os.getpid(), _WORKER_EPOCH))
+
     def recover_orphaned(self, now: datetime | None = None, max_running_seconds: int = 45) -> int:
-        """After a service restart, return stale CPU reservations to the queue."""
-        now = now or datetime.now(timezone.utc)
-        cutoff = (now - timedelta(seconds=max_running_seconds)).isoformat()
+        """Only previous startup reservations qualify for delayed recovery."""
         with self._connect() as db:
-            cursor = db.execute("UPDATE cpu_task SET status = 'queued', started_at = NULL, reason = 'worker_restart_recovered' WHERE status = 'running' AND started_at < ?", (cutoff,))
-            db.commit()
-            return cursor.rowcount
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("""SELECT t.task_id,t.started_at,o.worker_pid,o.worker_epoch FROM cpu_task t
+                LEFT JOIN cpu_reservation_owner o ON o.task_id=t.task_id AND o.started_at=t.started_at
+                WHERE t.status='running'""")
+            self._restart_watch = {row['task_id']: (row['started_at'], row['worker_pid'], row['worker_epoch'], max_running_seconds)
+                                   for row in rows}
+            return self._check_restart_watch(db, now)
+
+    def _check_restart_watch(self, db, now=None):
+        # A quick restart may precede the old 45-second cutoff. Legacy owners
+        # have no PID. Recheck *those exact claims* at the next admission,
+        # never all current tasks (a long live OCR must keep its reservation).
+        if not self._restart_watch:
+            return 0
+        now = now or datetime.now(timezone.utc)
+        recovered = 0
+        for task_id, (started, pid, epoch, timeout) in list(self._restart_watch.items()):
+            if timeout > 0:
+                exited = _worker_exited(pid, epoch)
+                if exited is False or (exited is None and started and
+                                       started >= (now - timedelta(seconds=timeout)).isoformat()):
+                    continue
+            count = db.execute("""UPDATE cpu_task SET status='queued',started_at=NULL,reason='worker_restart_recovered'
+                WHERE task_id=? AND status='running' AND started_at IS ?
+                    AND (SELECT worker_epoch FROM cpu_reservation_owner
+                         WHERE task_id=? AND started_at IS ?) IS ?""",
+                (task_id, started, task_id, started, epoch)).rowcount
+            if count:
+                db.execute("DELETE FROM cpu_reservation_owner WHERE task_id=?", (task_id,))
+                recovered += 1
+            self._restart_watch.pop(task_id, None)
+        return recovered
 
     def behavior_fps_cap(self) -> float:
         """OCR reservation lowers only analysis cadence; it never controls camera preview."""
         with self._connect() as db:
-            row = db.execute("SELECT 1 FROM cpu_task WHERE task_type = 'ocr' AND status IN ('queued', 'running') LIMIT 1").fetchone()
+            row = db.execute("""SELECT 1 FROM cpu_task WHERE task_type='ocr' AND status IN ('queued','running')
+                               AND reason IS NOT 'worker_restart_recovered' LIMIT 1""").fetchone()
         return .25 if row else .5
 
     def finish(self, task_id: str, status: str = "completed", reason: str | None = None) -> dict:
@@ -145,6 +205,7 @@ class CpuResourceQueue:
             raise ValueError("Invalid task terminal status")
         with self._connect() as db:
             db.execute("UPDATE cpu_task SET status = ?, completed_at = ?, reason = ? WHERE task_id = ? AND status IN ('queued', 'running')", (status, _now(), reason, task_id))
+            db.execute("DELETE FROM cpu_reservation_owner WHERE task_id=?", (task_id,))
             db.commit()
             row = db.execute("SELECT * FROM cpu_task WHERE task_id = ?", (task_id,)).fetchone()
             if not row:
@@ -185,6 +246,24 @@ class CpuResourceQueue:
                 yield db
         finally:
             db.close()
+
+
+def _worker_exited(pid, epoch) -> bool | None:
+    """A known live process keeps its reservation. Unidentified owners use the historical timeout."""
+    if type(pid) is not int or not 0 < pid < 2**31 or type(epoch) is not int:
+        return None
+    if pid == os.getpid():
+        return _WORKER_EPOCH != epoch if _WORKER_EPOCH is not None else None
+    if os.name == 'nt':
+        from ..smtp_owned_journal import probe_windows_original
+        return {'dead': True, 'alive': False}.get(probe_windows_original(pid, epoch))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return None
+    return False
 
 
 def _task(row: sqlite3.Row) -> dict:
