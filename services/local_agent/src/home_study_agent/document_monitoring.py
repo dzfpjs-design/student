@@ -352,7 +352,10 @@ class DocumentMonitoringService:
         if expected_generation is not None:
             payload["expected_generation"] = expected_generation
         request_hash = self._request_hash(client_action_id, payload)
-        with self.database.connect() as connection:
+        # An HTTP traceback can keep a failed crop statement alive beyond
+        # connection.close(). End the write transaction explicitly before
+        # closing so a retry or clean shutdown can take the writer lock.
+        with self.database.connect(rollback_on_error=True) as connection:
             connection.execute("BEGIN IMMEDIATE")
             monitor = self._active_monitor(connection, session_id)
             if _before_record is not None:

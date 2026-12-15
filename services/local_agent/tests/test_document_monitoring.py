@@ -2,6 +2,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 import json
+import sqlite3
 
 import pytest
 
@@ -95,6 +96,45 @@ def test_revision_preserves_only_grounded_marked_review_count(tmp_path, kind, ex
     assert revision['marked_question_count'] == expected
     assert DocumentMonitoringService(database).status('study')['latest_revision']['marked_question_count'] == expected
     assert 'details_json' not in revision and 'artifact_details' not in revision
+
+
+def test_failed_revision_releases_writer_before_retained_cursor_is_collected(tmp_path, monkeypatch):
+    from home_study_agent.database import StudyConnection
+    database, service = _service(tmp_path)
+    service.start('study', 'begin-page')
+    _artifact(database, 'failed-page', '2. Original question')
+    retained = []
+    closing_transactions = []
+    close = StudyConnection.close
+
+    def inspect_close(connection):
+        if retained and retained[0].connection is connection:
+            closing_transactions.append(connection.in_transaction)
+        return close(connection)
+
+    monkeypatch.setattr(StudyConnection, 'close', inspect_close)
+
+    def fail_during_crop(connection, _revision):
+        # Keep a live SQLite statement just as an exception traceback can.
+        # Waiting for the error to be collected must not be necessary.
+        cursor = connection.execute('SELECT revision_id FROM document_page_revision UNION ALL SELECT NULL')
+        retained.append(cursor)
+        assert cursor.fetchone()[0]
+        raise sqlite3.IntegrityError('failed crop')
+
+    with pytest.raises(sqlite3.IntegrityError, match='failed crop') as original:
+        service.record_revision('study', 'failed-page', 'same', 'retryable', _on_recorded=fail_during_crop)
+    assert closing_transactions == [False]
+    writer = sqlite3.connect(database.path, timeout=0.2)
+    try:
+        writer.execute('BEGIN IMMEDIATE')
+        assert writer.execute('SELECT count(*) FROM document_page_revision').fetchone()[0] == 0
+        writer.rollback()
+    finally:
+        writer.close()
+    result = service.record_revision('study', 'failed-page', 'same', 'retryable')
+    assert retained and original.value and result['revision_id']
+    assert DocumentMonitoringService(database).status('study')['latest_revision']['revision_id'] == result['revision_id']
 
 
 @pytest.mark.parametrize('change', ['text', 'owner', 'json', 'box'])
