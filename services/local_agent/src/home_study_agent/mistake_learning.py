@@ -21,7 +21,7 @@ from .mistake_graph_study import (cloud_targets, independent_practice_proof, ind
 from .mistake_graph_semantic import SEMANTIC_INSTRUCTION, parse_semantic_assessments
 from .model_gateway import ModelRequest
 from .privacy_operation_receipt import generation
-from . import learner_teaching_policy, teaching_notes
+from . import learner_teaching_policy, teaching_notes, teaching_focus
 
 VERSION = 1
 _ACTIVE_ACTIONS = set()
@@ -1448,6 +1448,9 @@ class MistakeLearningService:
                     knowledge_version=None, output_type='diagnosis' if operation != 'coach' else 'tutoring', evidence_refs=(),
                     messages=({'role': 'system', 'content': self._instruction(operation)
                                + (learner_teaching_policy.direction(policy, notebook=True) if policy else '')
+                               + (teaching_focus.direction(teaching_focus.live_focus(context.get('observation_quotes', {}),
+                                                                                    question=context.get('utterance')))
+                                  if operation == 'coach' else '')
                                + (SEMANTIC_INSTRUCTION if semantic_options else '')},
                               {'role': 'user', 'content': clean}), pre_dispatch=pre_dispatch)), timeout=max(.001,deadline-monotonic()))
                 _diagnostic('mistake.learning.model_result', 'mistake_learning_'+operation, 'completed', result=result)
@@ -1743,8 +1746,11 @@ class MistakeLearningService:
     async def _parse_coaching_reply(self, action, child_id, session_id, reply, context, names, dispatch, deadline, source):
         opening = (context['coaching_step'] == 'opening' and context['style'] == 'socratic'
                    and not context.get('teaching_notes'))
+        focus = teaching_focus.live_focus(context.get('observation_quotes', {}), question=context.get('utterance'))
         def parse(content):
             parsed = self._parse('coach', content, source, 1, allow_graph_assessments=bool(context.get('graph_options')))
+            if parsed['phase'] == 'question' and teaching_focus.conflicts(focus, {}, parsed['text']):
+                _fail('MISTAKE_LEARNING_MODEL_OUTPUT_INVALID')
             if opening and parsed['phase']!='question':
                 _fail('MISTAKE_LEARNING_MODEL_OUTPUT_INVALID')
             if parsed['phase']=='independent_practice' and (not context['independent_practice_allowed']
@@ -1761,7 +1767,7 @@ class MistakeLearningService:
                     '上一稿的结构或阶段不符合要求。重写眼前这一轮，只返回规定的JSON字段。问题只写一句、一个问号。'
                     '条件不足时只问或说明卡住这一步，不进入独立练习。')
         revised = await self._coaching_aux(action+':format-repair',child_id,session_id,self._instruction('coach'),
-            context | {'revision_instruction':guidance},names,dispatch(),deadline)
+            context | {'revision_instruction':guidance + teaching_focus.direction(focus)},names,dispatch(),deadline)
         return parse(revised), True
 
     async def _verify_coaching_step(self, action, child_id, session_id, parsed, context, names, dispatch, deadline, source):

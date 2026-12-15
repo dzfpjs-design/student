@@ -12,6 +12,7 @@ export function DocumentPageDraft({ draft }: { draft: DocumentPreviewPageDraft }
     && draft.text_continuity.status === 'candidate' && draft.text_continuity.lines.length
     ? draft.text_continuity : undefined
   const lines = textMatch?.lines ?? draft.lines
+  const pair = textMatch?.printed_pair
   const historical = lines.filter(line => line.status === 'historical').length
   const conflicts = lines.filter(line => line.conflict).length
   const atCapacity = ['source_limit', 'line_limit'].includes(draft.reason)
@@ -19,6 +20,7 @@ export function DocumentPageDraft({ draft }: { draft: DocumentPreviewPageDraft }
   return <section aria-label="累计纸面文字草稿">
     <strong>{atCapacity ? '已保存的纸面草稿' : textMatch ? '按题文位置合看的草稿' : draft.merged ? '累计纸面文字，待核对' : '本次纸面文字，待核对'}</strong>
     <small>{textMatch?.frame_count ?? draft.frame_count} 次采样 · {lines.length} 行文字{historical > 0 ? ` · ${historical} 行来自先前画面` : ''}{conflicts > 0 ? ` · ${conflicts} 行有不同读值` : ''}</small>
+    {pair && <small>相邻两次采样合看有 {pair.question_count} 道完整题干。第 {pair.recovered_numbers.join('、')} 题来自前一张，请核对是否同页。</small>}
     <small>{atCapacity ? '本次新读值未加入这份草稿，仍单独保存。' : textMatch
       ? '几处题干的文字和位置相符。标为「先前画面」的文字可用来核对原来被挡住的行。'
       : draft.merged

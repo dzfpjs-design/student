@@ -3,7 +3,9 @@ from collections import defaultdict
 import json
 import re
 
-from .document_page_question_inventory import _key, _line_box, _printed_number, _strip_head, inventory_page_questions
+from .document_page_question_inventory import (
+    _key, _line_box, _printed_number, _strip_head, _union, _wrapped_rows, inventory_page_questions,
+)
 
 
 def _body(text):
@@ -180,6 +182,47 @@ def _finish_inventory(inventory, resolved, slots, expected_count, expected):
     inventory['complete'] = bool((expected_count or expected) and not inventory['partial_questions'] and not inventory['pending'])
 
 
+def _located_header_box(part, source):
+    """An opening may wrap. Verify every printed row in place, including the overlap."""
+    words = [_key(text) for text in part['observed_text'].splitlines() if _key(text)]
+    if not 1 <= len(words) <= 2 or any(_printed_number(text) is not None for text in words[1:]):
+        return None
+    lines = source['result'].get('lines', [])
+    headings = [line for line in lines if _printed_number(line['text']) == part['number']]
+    if len(headings) != 1:
+        return None
+    boxes = []
+    for word in words:
+        matches = [row for row in lines if _key(row['text']) == word]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        confidence = row.get('confidence')
+        box = _line_box(row)
+        if (not box or type(confidence) not in (float, int) or not .90 <= confidence <= 1
+                or row.get('local_reread_conflict')):
+            return None
+        boxes.append(box)
+    if not _wrapped_rows(boxes):
+        return None
+    x, y, w, h = _union(boxes)
+    if len(boxes) == 2:
+        if boxes[1][1] < y + .75 * boxes[0][3] or abs(boxes[1][0] - boxes[0][0]) > .20 * w:
+            return None
+        # Reject an intervening row or another column inside the proposed crop.
+        for row in lines:
+            if _key(row['text']) in words:
+                continue
+            rect = _line_box(row)
+            if rect and x < rect[0]+rect[2]/2 < x+w and y < rect[1]+rect[3]/2 < y+h:
+                return None
+    rect = part['region']
+    if (rect['x'] <= x and rect['y'] <= y and x+w <= rect['x']+rect['width']
+            and y+h <= rect['y']+rect['height'] and w*h >= .75*rect['width']*rect['height']):
+        return dict(zip(('x','y','width','height'), (x,y,w,h)))
+    return None
+
+
 def _selected_header(question, tail, partials, selected):
     """Every missing character and a distinctive overlap must actually appear on this page."""
     body = _body(question['question_text'])
@@ -203,21 +246,9 @@ def _selected_header(question, tail, partials, selected):
         src = selected.get(part.get('region_source_id'))
         if not src or src['frame_sha256'] == selected[tail['region_source_id']]['frame_sha256']:
             continue
-        # Use one visibly numbered row with the exact polygon reported for this fragment.
-        # An unchecked OCR block or a guessed crop does not authenticate the opening.
-        rect = part['region']
-        rows = [r for r in src['result'].get('lines', []) if _key(r['text']) == _key(part['observed_text'])]
-        if len(rows) != 1:
-            continue
-        confidence = rows[0].get('confidence')
-        if type(confidence) not in (float, int) or not .90 <= confidence <= 1 or rows[0].get('local_reread_conflict'):
-            continue
-        box = _line_box(rows[0])
+        box = _located_header_box(part, src)
         if box:
-            x, y, w, h = box
-            if (rect['x'] <= x and rect['y'] <= y and x+w <= rect['x']+rect['width']
-                    and y+h <= rect['y']+rect['height'] and w*h >= .75*rect['width']*rect['height']):
-                prefixes.append({**part, 'region': dict(zip(('x','y','width','height'),box))})
+            prefixes.append({**part, 'region': box})
     return prefixes or None
 
 
@@ -264,6 +295,7 @@ def recover_missing_printed_questions(connection, child, session, selected_ids, 
                        'source_ids': question['corroborating_preview_ids'], 'page_association': 'unconfirmed'}
             if _located_suffix(tail, question):
                 reading['recapture_overlap'] = _body(tail['observed_text'])[:16]
+                reading['missing_prefix_length'] = len(_body(question['question_text'])) - len(_body(tail['observed_text']))
                 if tail.get('region_source_id') in selected:
                     heads = _selected_header(question, tail, inventory['partial_questions'], selected)
                     if heads:

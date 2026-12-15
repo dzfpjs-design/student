@@ -117,6 +117,7 @@ def _child_call(c, row, call_id):
 
 def _review_calls_valid(c, row, env, model):
     """Check only actual recorded links. Never guess a legacy grader from call order."""
+    from .guided_transfer import VERSION, reviewed_transfer
     from .model_gateway import TUTOR_INDEPENDENT_REPLY
 
     guided = 'guided_practice_result' in env
@@ -124,18 +125,22 @@ def _review_calls_valid(c, row, env, model):
     if 'assessment_request_id' in receipt:
         grader = _child_call(c, row, receipt['assessment_request_id'])
         expected = 'bound_guided_task' if guided else 'bound_independent_task'
+        transfer = bool(guided and grader and grader['prompt_version'] == VERSION)
         if (not grader or grader['purpose'] != TUTOR_INDEPENDENT_REPLY
                 or grader['verification_status'] != 'formative_task_answer_checked' or grader['safety_status'] != 'passed'
-                or grader['prompt_version'] != ('guided_reply_v2' if guided else 'independent_reply_v4')
+                or not transfer and grader['prompt_version'] != ('guided_reply_v2' if guided else 'independent_reply_v4')
                 or receipt.get('status') != 'correct' or receipt.get('confidence') != 'high'
                 or receipt.get('mastery_update_allowed') is not False
                 or receipt.get('source_turn_id') != _mapping(env.get('ordinary_followup_source')).get('turn_id')
                 or (env.get('presentation_origin') and grader['call_id'] != model['call_id'])):
             return False
         audit = _obj(grader['context_manifest_json'])
-        if (audit.get('object_types') != [expected, 'sanitized_current_reply']
+        categories = [expected, 'sanitized_current_reply'] + (['guided_transfer_goal'] if transfer else [])
+        if (audit.get('object_types') != categories
                 or audit.get('raw_audio_or_video') is not False):
             return False
+        if transfer and grader['call_id'] == model['call_id'] and not env.get('presentation_origin'):
+            return reviewed_transfer(c, row, model, env)
 
     quality = _mapping(env.get('example_quality'))
     # The fallback keeps the guided result, never the rejected next exercise.
@@ -531,9 +536,11 @@ def _courses(c, child, subject, session_id):
                      _identity(row['question']), result, judged=row['judgement'])
 
 
-def _notebook(c, child_id, subject, tables, session_id):
+def _notebook(c, child, subject, tables, session_id):
     from .mistake_graph_study import independently_sourced_practice, practice_graph_is_stale, practice_graph_target, study_targets
     from .mistake_learning import _source as notebook_source, _hash as graph_hash, graph_version_from_reader
+    from .teaching_context import _source as approved_node
+    child_id = child['child_id']
     version = None
 
     def live_graph(payload):
@@ -551,11 +558,29 @@ def _notebook(c, child_id, subject, tables, session_id):
             return {}
 
     def node_identity(key, title, subject_name):
+        if not isinstance(key, str) or not key or not isinstance(title, str):
+            return None
         if 'kg_node' in tables:
-            mapped = c.execute("""SELECT node_id FROM kg_node WHERE canonical_key=? AND title=? AND status='active'
-                AND review_status='approved' AND json_extract(scope_json,'$.subject')=?""",(key,title,subject_name)).fetchone()
+            mapped = c.execute("""SELECT * FROM kg_node WHERE canonical_key=?""",(key,)).fetchone()
             if mapped:
-                return mapped[0]
+                scope = _obj(mapped['scope_json'])
+                if key.startswith('starter:'):
+                    if not {'knowledge_node', 'knowledge_source'} <= tables:
+                        return None
+                    original = c.execute("""SELECT * FROM knowledge_node WHERE code=? AND grade_band=? AND subject=?
+                            AND title=? AND track='school' AND status='active' AND source_ref=?""",
+                            (key.removeprefix('starter:'), child['grade'], subject_name, title, mapped['source_ref'])).fetchone()
+                    if not original or not approved_node(c, child, original, datetime.now(timezone.utc))[0]:
+                        return None
+                if (mapped['title'] == title and mapped['status'] == 'active' and mapped['node_type'] == 'knowledge_point'
+                        and mapped['review_status'] == 'approved' and scope.get('subject') == subject_name
+                        and mapped['license_boundary'] in ('official_standard', 'project_curated_local')
+                        and scope.get('track') == 'school' and scope.get('child_id') in (None, child_id)
+                        and scope.get('grade') == child['grade']):
+                    return mapped['node_id']
+                return None
+        if key.startswith(('starter:', 'catalog-atom:')):
+            return None
         return key
 
     if {'parent_assisted_page','parent_assisted_page_question','mistake_learning_card'} <= tables:
@@ -575,6 +600,8 @@ def _notebook(c, child_id, subject, tables, session_id):
                     main = next((t for t in study_targets(graph) if t['kind']=='primary'),None)
                     if main:
                         title, node = main['title'], node_identity(main['key'],main['title'],r['subject'])
+                        if not node:
+                            continue
             yield _Event(r['subject'], title, node, r['session_id'], r['created_at'], 'paper:'+r['mistake_id'],
                          _digest([r['source_revision'],r['page_id'],r['provenance'],r['prompt_summary'],graph]),
                          _identity(r['prompt_summary']), 'assisted')
@@ -613,6 +640,8 @@ def _notebook(c, child_id, subject, tables, session_id):
             if target:
                 title = target['title']
                 node = node_identity(validation['graph_target']['key'],title,source['subject'])
+                if not node:
+                    continue
         judgment = _obj(r['feedback_json']).get('judgement', 'uncertain')
         if judgment not in {'correct','incorrect','partial','uncertain'}:
             continue
@@ -798,7 +827,7 @@ def _prerequisites(c, child, skills, tables):
 
 
 def project_learner_state(c, *, child_id, subject=None, session_id=None, since=None, as_of=None,
-                          _formal_projections=None, compare_history=False):
+                          _formal_projections=None, compare_history=False, _course_goals=()):
     """Read one coherent SQLite snapshot, without starting or changing a lesson.
 
     Bounds apply to actual observation times, including a historical report on
@@ -842,7 +871,7 @@ def project_learner_state(c, *, child_id, subject=None, session_id=None, since=N
                 sources.append(_formal(c, child, subject, end, source_session, _formal_projections))
             if {'proactive_plan','proactive_plan_day','proactive_practice_item'} <= tables:
                 sources.append(_courses(c, child, subject, source_session))
-            sources.append(_notebook(c, child_id, subject, tables, source_session))
+            sources.append(_notebook(c, child, subject, tables, source_session))
             for source in sources:
                 for e in source:
                     at = _moment(e.at, stored=True)
@@ -853,24 +882,28 @@ def project_learner_state(c, *, child_id, subject=None, session_id=None, since=N
                         events.append(e)
                     elif compare and at < history_end:
                         events.append(e)
-        # Known textbook labels join only when exactly one authorized node in
-        # this subject has the exact same label. Never merge by model similarity.
-        nodes = defaultdict(set)
+        from .learner_skill_identity import SkillIndex
+        by_subject = defaultdict(list)
         for e in events:
-            if e.node:
-                nodes[e.subject, _identity(e.topic)].add(e.node)
+            by_subject[e.subject].append(e)
         grouped = defaultdict(dict)
-        for e in events:
-            label = _identity(e.topic)
-            matches = nodes[e.subject, label]
-            key = e.node or (next(iter(matches)) if len(matches) == 1 else 'topic:'+label)
-            grouped[e.subject, key][e.ref] = e
+        routed = {}
+        for name, observations in by_subject.items():
+            index = SkillIndex(c, tables, child, name, observations, _course_goals if name == subject else ())
+            for e in observations:
+                key, goal, revision = index.bind(e)
+                if revision:
+                    e.revision = _digest([e.revision, revision])
+                grouped[name, key][e.ref] = e
+                routed[name, key] = goal
         skills = []
-        for group in grouped.values():
+        for group_key, group in grouped.items():
             selected = [e for e in group.values() if e.ref in scoped]
             if not selected:
                 continue
             skill = _summarize(selected)
+            if _course_goals:
+                skill['matched_course_goal'] = routed[group_key]
             # Compare the requested session to earlier work (including a
             # morning session on the same day). Never add it to today's count.
             if compare and len(group) > len(selected) and skill['last_checked']:

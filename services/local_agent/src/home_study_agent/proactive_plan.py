@@ -184,6 +184,15 @@ _COURSE_CONCEPTS = {
 }
 
 
+def authored_terms(grade, subject):
+    """Course identity comes from neutral goals, never textbook search hints."""
+    terms = {atom: f'catalog-atom:{grade}:{subject}:{_slug(atom)}'
+             for sub,gr,track,_,_,_,atoms in CATALOGUES if (sub,gr,track)==(subject,grade,'school') for atom in atoms}
+    for title in _COURSE_CONCEPTS.get((grade,subject), {}):
+        terms.setdefault(title,'course-skill:'+_hash([grade,subject,title]))
+    return terms
+
+
 def _inventory(c, child, grade, subject, semester, edition):
     rows = _topics(c,grade,subject,semester,edition)
     _need(rows,'PLAN_TEXTBOOK_UNAVAILABLE','本机没有这套教材本册的已整理目录，请在家长中心核对教材版本。')
@@ -192,11 +201,8 @@ def _inventory(c, child, grade, subject, semester, edition):
         chapters[row['unit_title'] or row['title']].append(row)
     # This catalogue's neutral teaching labels were independently written by the project.
     # A commercial lesson title may match locally, but is never used as its cloud replacement.
-    terms = {atom: f'catalog-atom:{grade}:{subject}:{_slug(atom)}'
-             for sub,gr,track,_,_,_,atoms in CATALOGUES if (sub,gr,track)==(subject,grade,'school') for atom in atoms}
+    terms = authored_terms(grade, subject)
     aliases = _COURSE_CONCEPTS.get((grade,subject), {})
-    for title in aliases:
-        terms.setdefault(title,'course-skill:'+_hash([grade,subject,title]))
     graph = _table(c,'kg_node')
     graph_ids, blocked_titles = {}, set()
     if graph:

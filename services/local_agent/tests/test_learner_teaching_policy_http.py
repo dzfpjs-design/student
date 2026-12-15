@@ -23,9 +23,11 @@ def follow(client,sid,previous,words,key):
     return client.post(root+'/tutor-followup',json=payload)
 
 
-@pytest.mark.parametrize("case", ['normal', 'retry_demo', 'double_prompt', 'guided_leak', 'reject_task', 'uncertain'])
+@pytest.mark.parametrize("case", ['normal', 'retry_demo', 'double_prompt', 'guided_leak', 'reject_task', 'uncertain',
+                                  'inline', 'repair_transfer', 'reject_transfer', 'invalid_transfer',
+                                  'switch_transfer'])
 def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_path, case):
-    invalid_first_demo, rejected_task = case == 'retry_demo', case == 'reject_task'
+    invalid_first_demo, rejected_task = case == 'retry_demo', case in ('reject_task', 'reject_transfer')
     generators = []
     guided_attempts = []
     guided_reviews = []
@@ -38,19 +40,33 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
         model_name='deepseek-v4.1-flash', unified_deepseek=True, maintenance_enabled=False,
         native_launch_attestation_key=KEY, agent_runtime_enabled=True)
 
-    def respond(req):
+    async def respond(req):
         messages = json.loads(req.content)['messages']
         wires.append(req.content.decode())
         if '你核对的是示范' in messages[0]['content'] or '你核对一次未揭晓' in messages[0]['content']:
             result = {'verdict':'correct','confidence':'medium' if case == 'uncertain' else 'high',
                       'task':'1','answer':'1'}
+            if '你核对的是示范' in messages[0]['content'] and case in (
+                    'inline', 'uncertain', 'repair_transfer', 'reject_transfer', 'invalid_transfer', 'switch_transfer'):
+                goal = json.loads(messages[1]['content'])['新题参考资料']
+                assert '路程如何平均分' in goal['待核目标'] and goal['年级']
+                result['independent_check'] = {
+                    'given': '小月走了800米，用了4分钟。' if case == 'inline' else '小月走了920米，用了4分钟。',
+                    'task': '求每分钟走多少米，只列式。' if case != 'invalid_transfer' else '请先列式，再解释为什么。'}
         elif '独立练习审题员' in messages[0]['content']:
+            if case == 'switch_transfer':
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app),
+                                             base_url='http://testserver', headers={'X-HSC-Session':'synthetic'}) as c:
+                    changed = await c.post('/v1/sessions/' + current + '/switch-child', json={
+                        'target_child_id': 'child-junior-3', 'client_action_id': 'during-transfer-review'})
+                    assert changed.status_code == 200
             goal = json.loads(messages[1]['content'])['本次独立检查的目标']
             assert '路程如何平均分' in goal and '刚才在提示下完成的任务' in goal
             assert '三格加起来' not in json.loads(messages[1]['content'])['问题']
             assert '数学核验器' in messages[0]['content']
             result = {'math': {'kind': 'guidance', 'source': 'N1'},
-                      'task_check': {'outputs':['一个算式'], 'given':'', 'matches_skill':not rejected_task,
+                      'task_check': {'outputs':['一个算式'], 'given':'', 'matches_skill':(
+                          not rejected_task and '920' not in req.content.decode()),
                                      'self_contained':True, 'grade_appropriate':True, 'ref':'N1'}}
         elif '撤掉提示' in messages[0]['content']:
             result = {'teaching_move':'independent_attempt','independent_check':{
@@ -127,10 +143,21 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
         assert resumed['output_envelope']['teaching_move'] == 'guided_attempt'
         assert '先用一个图示' in generators[-1][0]['content']
         assert '四边形面积' not in json.dumps(generators[-1],ensure_ascii=False)
+        before = len(wires)
         practice = follow(client, current, resumed, '三格加起来才是全部路程。', 'guided-correct')
+        if case == 'switch_transfer':
+            assert practice.status_code == 409 and len(wires) - before == 2
+            with client.app.state.repository.database.connect() as c:
+                assert not c.execute("SELECT 1 FROM tutor_turn WHERE answer LIKE '%920米%' OR question LIKE '%三格加起来%'").fetchone()
+                assert not c.execute("SELECT 1 FROM model_call WHERE status NOT IN ('failed', 'completed')").fetchone()
+            return
         assert practice.status_code == 200, practice.text
         practice = practice.json()
         env = practice['output_envelope']
+        assert '920米' not in json.dumps(practice, ensure_ascii=False)
+        if case in ('inline', 'repair_transfer', 'reject_transfer', 'invalid_transfer', 'normal'):
+            assert len(wires) - before == dict(inline=2, repair_transfer=4, reject_transfer=4,
+                                                invalid_transfer=3, normal=3)[case]
         assert 'independent_practice_result' not in env
         if case == 'uncertain':
             assert env['guided_practice_result']['status'] == 'uncertain'
@@ -179,15 +206,17 @@ def test_childs_assisted_step_changes_real_ordinary_lesson_after_restart(tmp_pat
                                ('child-primary-4',)).fetchall()
         goal = check_goal(json.loads(saved[0]))
         assert '只列式' in goal and '解释为什么选择这个除数' in goal and '尚未核对' in goal
-        if case == 'normal':
+        if case in ('normal', 'inline', 'repair_transfer'):
             opening = resumed['output_envelope']
             followup = reply.json()['output_envelope']
             assessment_id = env['guided_practice_result']['assessment_request_id']
-            assert assessment_id != env['request_id']
+            assert (assessment_id == env['request_id']) == (case == 'inline')
             assert followup['independent_practice_result']['assessment_request_id'] == followup['request_id']
             ids = [first['output_envelope']['request_id'],
                    opening['request_id'], opening['example_quality']['review_request_id'], assessment_id,
                    env['request_id'], env['example_quality']['review_request_id'], followup['request_id']]
+            if case == 'inline':
+                ids.pop(3)
             assert len(set(ids)) == len(ids) and not any(i in payload for payload in wires for i in ids)
             with client.app.state.repository.database.connect() as c:
                 def positives():

@@ -34,20 +34,17 @@ def instruction(row):
 
 
 def choices(c, *, child_id, subject, goals, as_of=None):
-    """An exact goal match; never route an entire subject from one result."""
-    eligible = {g['node_id']: g for g in goals if g.get('cloud_eligible')}
+    """Route only a uniquely matched, approved goal from the same read snapshot."""
+    eligible = {g['node_id']: g for g in goals if g.get('cloud_eligible') is True}
     if not eligible or as_of == 'legacy':
         return []
     from .learner_state import project_learner_state
-    state = project_learner_state(c, child_id=child_id, subject=subject, as_of=as_of)
+    state = project_learner_state(c, child_id=child_id, subject=subject, as_of=as_of, _course_goals=goals)
     matched = {}
     for skill in state['skills']:
         if skill['subject'] != subject or skill['state'] == 'observed_only' or not skill.get('evidence_refs'):
             continue
-        ident = skill.get('node_id')
-        if not ident:
-            alternatives = [key for key, g in eligible.items() if g['title'] == skill['topic']]
-            ident = alternatives[0] if len(alternatives) == 1 else None
+        ident = skill.get('matched_course_goal')
         if ident not in eligible:
             continue
         action = skill['next_action']

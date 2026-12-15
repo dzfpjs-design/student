@@ -101,8 +101,12 @@ def parse_assessment(content, tasks, answers):
             or confidence not in ('high', 'medium', 'low')
             or task is None or answer is None):
         return _uncertain('TUTOR_REPLY_REVIEW_INVALID')
-    if status == 'uncertain' or confidence == 'low' or status == 'correct' and confidence != 'high':
+    if status == 'uncertain' or confidence == 'low':
         return _uncertain()
+    from .tutor_rate_expression import rate_expression_check
+    checked_rate = rate_expression_check(tasks, answers)
+    if status in ('incorrect', 'partial') and checked_rate is True:
+        return _uncertain('TUTOR_REPLY_NUMERIC_CONFLICT')
     # A negative judgment must identify the disputed part, not just cite an
     # arbitrary valid sentence number. Never read generated corrections back.
     conflict = result.get('conflict')
@@ -119,7 +123,10 @@ def parse_assessment(content, tasks, answers):
             text = text.replace('除以','÷').replace('乘以','×').replace('等于','=')
             return re.sub(r'[\s，,。！？!?：:]', '', text)
         norm = normalize(expected)
-        if not norm or not normalize(quote) or norm in normalize(''.join(answers.values())):
+        cited = normalize(quote)
+        if (not norm or not cited or norm in normalize(''.join(answers.values()))
+                or re.fullmatch(r'我|你|他|她|我的|我说|我觉得|我认为|答案是?|算式是?|是|选|说|写|[的了呢啊]', cited)
+                or re.fullmatch(r'(?:你可以|请|试着|再)?(?:换个办法|再试试|试试看|想一想|想想|仔细想想|重新算一遍)', norm)):
             return _uncertain()
     elif conflict is not None:
         return _uncertain('TUTOR_REPLY_REVIEW_INVALID')
@@ -129,6 +136,14 @@ def parse_assessment(content, tasks, answers):
         if disclosure:
             return dict(status='assisted', confidence='high', task_quote=task, answer_quote=disclosure,
                         feedback='', reason_code='TUTOR_REPLY_HELP_DISCLOSED')
+        if checked_rate is False:
+            return _uncertain('TUTOR_REPLY_NUMERIC_CONFLICT')
+        if confidence != 'high':
+            if checked_rate is not True:
+                return _uncertain()
+            # Both checks agree, including the unit asked for and order.
+            # Open responses and unbound task fragments cannot use this path.
+            confidence = 'high'
         try:
             _check_numeric_reply(' '.join(answers.values()))
         except (ValueError, ArithmeticError):
@@ -138,18 +153,32 @@ def parse_assessment(content, tasks, answers):
         excerpt = answer.rstrip('。！？!?')
         feedback = (f'这道题答对了。你说的“{excerpt}”符合这一步的要求。'
                     if 2 <= len(excerpt) <= 100 else '这道题答对了，你的作答符合这次练习的要求。')
-    return dict(status=status, confidence=confidence, task_quote=task, answer_quote=answer, feedback=feedback)
+    decision = dict(status=status, confidence=confidence, task_quote=task, answer_quote=answer, feedback=feedback)
+    if status == 'correct' and checked_rate is True:
+        decision['verification_basis'] = 'review_and_unit_rate_v1'
+        decision['review_confidence'] = result['confidence']
+    return decision
 
 
 async def assess(*, gateway, repository, session_id, child_id, task, reply, provider, model,
-                 pre_dispatch, post_result, on_decision=None, guided=False):
+                 pre_dispatch, post_result, on_decision=None, guided=False, transfer_goal=None, guided_question=None):
     if (not isinstance(task, str) or not isinstance(reply, str) or not task.strip() or not reply.strip()
             or len(task) > 2400 or len(reply) > 2000):
         return _uncertain()
-    tasks, answers = _passages(task), _passages(reply)
+    # The worked example and the pupil's problem can contain different
+    # numbers. Only isolate the latter when the displayed final question is
+    # verbatim in the narration and has enough facts to stand on its own.
+    answers = _passages(reply)
+    if (guided and isinstance(guided_question, str) and guided_question and task.endswith(guided_question)
+            and len(guided_question) <= 180):
+        from .tutor_rate_expression import rate_expression_check
+        if rate_expression_check(_passages(guided_question), answers) is not None:
+            task = guided_question
+    tasks = _passages(task)
     if not tasks or not answers:
         return _uncertain()
-    purpose = ('你核对的是示范之后的一次跟练。前半段已由老师讲过，只检查最后留给孩子的那一步。'
+    purpose = ('你核对的是示范之后的一次跟练。只检查最后留给孩子的那一步，示范若在题目里不作为待答要求。'
+            '孩子只报所选的数时，按末句所问的角色理解。不可自行给这个数换一个角色再判错。'
             '孩子按示范完成要求可判correct，但不说明独立掌握。confidence只描述对本步判断的把握，'
             '已经跟着示范完整回答时，不要仅仅因为有示范就调低confidence。'
                if guided else '你核对一次未揭晓答案的独立练习。')
@@ -180,10 +209,15 @@ async def assess(*, gateway, repository, session_id, child_id, task, reply, prov
         {'role': 'user', 'content': json.dumps({'题目': tasks, '本次回答': answers}, ensure_ascii=False)},
     )
     categories = ['bound_guided_task' if guided else 'bound_independent_task', 'sanitized_current_reply']
+    version = 'guided_reply_v2' if guided else 'independent_reply_v4'
+    if guided and transfer_goal:
+        from .guided_transfer import VERSION, extend_request
+        messages = extend_request(messages, transfer_goal)
+        categories.append('guided_transfer_goal')
+        version = VERSION
     manifest = {'object_types': categories, 'raw_audio_or_video': False,
                 'privacy_transform': {'policy_version': POLICY_VERSION, 'data_categories': categories,
                                       'transmitted': True, 'raw_audio_or_video': False}}
-    version = 'guided_reply_v2' if guided else 'independent_reply_v4'
     call_id = repository.start_model_call(session_id, child_id, TUTOR_INDEPENDENT_REPLY, provider, model,
         sum(len(m['content']) for m in messages), version, manifest, 'medium', provider, 'tutor_safety_v2', None)
     request = ModelRequest(request_id=call_id, child_id=child_id, session_id=session_id,
@@ -208,7 +242,11 @@ async def assess(*, gateway, repository, session_id, child_id, task, reply, prov
             error_code=getattr(error, 'code', 'TUTOR_REPLY_REVIEW_UNAVAILABLE'), verification_status='unverified',
             safety_status='degraded')
         return _uncertain()
-    assessment = parse_assessment(result.content, tasks, answers)
+    content = result.content
+    if guided and transfer_goal:
+        from .guided_transfer import assessment_only
+        content = assessment_only(content)
+    assessment = parse_assessment(content, tasks, answers)
     invalid = assessment.get('reason_code') in {'TUTOR_REPLY_REVIEW_INVALID', 'TUTOR_REPLY_NUMERIC_CONFLICT', 'TUTOR_REPLY_HELP_DISCLOSED'}
     repository.finish_model_call(call_id, 'failed' if invalid else 'completed', result.latency_ms, len(result.content),
         result.prompt_tokens, result.completion_tokens, provider=result.provider, model=result.model,

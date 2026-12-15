@@ -1,11 +1,13 @@
 from copy import deepcopy
 import json
+import sqlite3
 
 import pytest
 
 from home_study_agent.document_text_continuity import fit_text_observations
 from test_app import client_for
 from test_document_body_registration import document
+from test_document_page_question_inventory import A, B, source
 from test_document_ocr_preview import start_homework
 from test_document_preview_accumulator import (
     ANCHORS, ANOTHER_PAGE, HIDDEN_LEFT, HIDDEN_RIGHT, NEW_ANSWER, OLD_ANSWER,
@@ -13,12 +15,15 @@ from test_document_preview_accumulator import (
 )
 
 
-@pytest.mark.parametrize('case', ['different_content', 'shared_form', 'numbered_repeat', 'two_replacements',
+@pytest.mark.parametrize('case', ['different_content', 'shared_form', 'numbered_repeat', 'two_replacements', 'one_changed_given',
                                   'strip', 'region_distorted', 'sparse', 'duplicate'])
 def test_no_text_association_without_independent_multiregion_evidence(case):
     a, b = document('old'), document('new')
     if case == 'duplicate':
         b = deepcopy(a)
+    elif case == 'one_changed_given':
+        a['lines'][2]['text'] = '从车站到学校全程一共有450米'
+        b['lines'][2]['text'] = '从车站到学校全程一共有480米'
     elif case == 'different_content':
         for line in b['lines']:
             line['text'] += '新内容'
@@ -39,6 +44,76 @@ def test_no_text_association_without_independent_multiregion_evidence(case):
     else:
         b['lines'] = b['lines'][:5]
     assert fit_text_observations(a, b) is None
+
+
+@pytest.mark.parametrize('case', ['same','changed_prompt','unlinked','conflict','other_child','age','turn','other_image','stale_ocr'])
+def test_adjacent_printed_pair_is_direct_source_bound_and_survives_restart(tmp_path, case):
+    from home_study_agent.local_ocr.text_geometry import build
+    from home_study_agent.document_preview_accumulator import verified_frame
+    from home_study_agent.document_text_continuity import attach_text_continuity
+    from home_study_agent.parent_assisted_pages import _suggest_complementary_previews
+    path = tmp_path/'captures.db'
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE document_ocr_preview(preview_id,child_id,session_id,frame_sha256,geometry_json,page_draft_json,
+            created_at,phase,monitor_generation,lease_id,page_token,client_action_id);
+        CREATE TABLE ocr_job(child_id,session_id,request_id,monitor_generation,image_hash,status,result_json);
+    """)
+    for i, pid in enumerate(('older','newer')):
+        shared = B.replace('60','70') if i and case=='changed_prompt' else B
+        entries = [('question','2. '+shared,False)]
+        if not i:
+            entries.insert(0, ('question','1. '+A,False))
+        else:
+            entries.append(('question','3. 一辆客车每小时行驶70千米，5小时能行驶多少千米？',False))
+            if case=='unlinked':
+                entries.pop(0)
+        src = source(pid,entries)
+        sha = src['frame_sha256']
+        result = src['result']
+        if i:
+            for line, block in zip(result['lines'],result['question_blocks']):
+                block['bbox_xywh'][1] += 140
+                for point in line['box']:
+                    point[1] += 140
+        for line in document(pid)['lines']:
+            points = [[round(x*799), round(y*770+400)] for x,y in line['original_polygon']]
+            result['lines'].append(dict(text=line['text'],confidence=.97,box=points))
+        result.update(engine='rapidocr-onnx',text_geometry=build(result['lines'],frame_sha256=sha,
+            frame_size=[800,1200],prepared_size=[800,1200],frame_to_prepared=[[1,0,0],[0,1,0],[0,0,1]],degrees=0))
+        frame = verified_frame(result,sha)
+        assert frame
+        if i and case=='stale_ocr':
+            result['lines'][-1]['text'] += '变化'
+        draft = dict(reason='anchor_started',merged=False)
+        if i and case=='conflict':
+            draft.update(registration={'status':'conflicting_page'})
+        created = '2026-02-15 17:00:00' if not i else ('2026-02-15 17:05:00' if case=='age' else '2026-02-15 17:00:24')
+        if i and case == 'same':
+            live = deepcopy(draft)
+            attach_text_continuity(db, ('s','c','homework','lease',1), 'paper', pid, frame, live, created,
+                                   current_result=result)
+            live_pair = live['text_continuity']['printed_pair']
+        db.execute("""INSERT INTO document_ocr_preview VALUES (?,'c','s',?,?,?,?,'homework',1,'lease',?,?)""",
+                   (pid,sha,json.dumps(frame),json.dumps(draft),created,'new' if i and case=='turn' else 'paper',pid))
+        db.execute("""INSERT INTO ocr_job VALUES (?,'s',?,1,?,'completed',?)""",
+                   ('x' if i and case=='other_child' else 'c','document-preview:'+pid,
+                    'different' if i and case=='other_image' else sha,json.dumps(src['result'])))
+    db.commit()
+    db.close()
+    reopened = sqlite3.connect(path)
+    reopened.row_factory = sqlite3.Row
+    items = [dict(preview_id='newer'),dict(preview_id='older')]
+    _suggest_complementary_previews(reopened,'c','s',items)
+    assert 'printed_pair' not in items[1]
+    if case=='same':
+        assert items[0]['printed_pair']==dict(previous_preview_id='older',question_count=3,recovered_numbers=[1])
+        assert live_pair == items[0]['printed_pair']
+    else:
+        assert 'printed_pair' not in items[0]
+    assert not reopened.total_changes
+    reopened.close()
 
 
 def test_http_text_reading_preserves_complementary_lines_and_versions_without_visual_receipt(

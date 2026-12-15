@@ -2,6 +2,7 @@
 import json
 from uuid import uuid4
 
+from .document_text_continuity import attach_text_continuity, stored_observation
 from .mistake_learning_intake import _digest, _now, insert_intake_card
 from .parent_paper_vision import add_paper_vision_readings
 from .parent_handwriting_reviews import SCHEMA as HANDWRITING_REVIEW_SCHEMA, add_handwriting_reviews, write_handwriting_review
@@ -46,6 +47,31 @@ def _scope(row):
 def _child(c, child):
     if not c.execute("SELECT 1 FROM child_profile WHERE child_id=? AND status='active'", (child,)).fetchone():
         raise AssistedPageError('ASSISTED_PAGE_NOT_FOUND')
+
+
+def _suggest_complementary_previews(c, child, session, items):
+    """Re-evaluate adjacent scans, including pre-upgrade captures. No transitive selections."""
+    visible = {item['preview_id']: item for item in items if 'preview_id' in item}
+    if len(visible) < 2:
+        return
+    rows = c.execute("""SELECT rowid AS capture_order, preview_id, phase, lease_id, monitor_generation, page_token,
+        frame_sha256, geometry_json, page_draft_json, created_at FROM document_ocr_preview
+        WHERE session_id=? AND child_id=? AND preview_id IN (SELECT value FROM json_each(?))
+        AND geometry_json IS NOT NULL AND page_token IS NOT NULL AND page_draft_json IS NOT NULL""",
+        (session, child, _json(list(visible))))
+    for row in rows:
+        pid = row['preview_id']
+        frame = stored_observation(row['geometry_json'], row['frame_sha256'])
+        draft = json.loads(row['page_draft_json'] or '{}')
+        if not draft:
+            continue
+        draft.pop('text_continuity', None)
+        scope = (session, child, row['phase'], row['lease_id'], row['monitor_generation'])
+        attach_text_continuity(c, scope, row['page_token'], pid, frame, draft, row['created_at'],
+                               before_rowid=row['capture_order'], pair_only=True)
+        pair = draft.get('text_continuity', {}).get('printed_pair')
+        if pair and pair['previous_preview_id'] in visible:
+            visible[pid]['printed_pair'] = pair
 
 
 class ParentAssistedPages:
@@ -107,6 +133,7 @@ class ParentAssistedPages:
                 else:
                     item.update(preview_id=row['preview_id'], anchor_id=_anchor(row))
                 items.append(item)
+            _suggest_complementary_previews(c, child, session, items)
             return {'items': items, 'has_more': len(rows) > 20}
 
     @staticmethod

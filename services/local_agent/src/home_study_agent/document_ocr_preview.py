@@ -393,7 +393,8 @@ class DocumentOcrPreviewService:
                 if (landmarks is None and draft['reason'] in {'insufficient_anchors', 'geometry_unavailable'}
                         and not draft['merged']):
                     draft['registration'] = landmark_diagnostics
-                attach_text_continuity(connection, scope, page_token, preview['preview_id'], frame, draft, preview['created_at'])
+                attach_text_continuity(connection, scope, page_token, preview['preview_id'], frame, draft,
+                                       preview['created_at'], current_result=result)
                 draft['text_continuity_checked'] = True
                 preview['page_draft'] = draft
             connection.execute("""INSERT INTO document_ocr_preview

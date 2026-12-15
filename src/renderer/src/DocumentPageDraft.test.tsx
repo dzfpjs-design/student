@@ -57,7 +57,9 @@ it('shows a complementary observed line for a text-coordinate candidate without 
   const combined = [{...draft.lines[0], text:'上一帧可见的试题行',status:'historical' as const,conflict:false},
     {...draft.lines[1], text:'本次看到的下一行',conflict:false}]
   render(<DocumentPageDraft draft={{...draft,merged:false,text_continuity:{method:'ocr_text_geometry_v1',
-    status:'candidate',frame_count:2,lines:combined}}}/>)
+    status:'candidate',frame_count:2,lines:combined,
+    printed_pair:{previous_preview_id:'old',question_count:4,recovered_numbers:[2]}}}}/>)
+  expect(screen.getByText(/相邻两次采样合看有 4 道完整题干。第 2 题来自前一张/)).toBeTruthy()
   expect(screen.getByText('按题文位置合看的草稿')).toBeTruthy()
   expect(screen.getByText('上一帧可见的试题行')).toBeTruthy()
   expect(screen.getByText('本次看到的下一行')).toBeTruthy()

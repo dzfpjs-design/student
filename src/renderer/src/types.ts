@@ -1456,6 +1456,7 @@ export type DocumentPreviewPageDraft = {
     method: 'ocr_text_geometry_v1'
     status: 'candidate'
     frame_count: number
+    printed_pair?: {previous_preview_id: string; question_count: number; recovered_numbers: number[]}
     lines: DocumentPreviewPageDraft['lines']
     unmapped_lines?: (DocumentPreviewObservation & {
       reason: string

@@ -235,6 +235,7 @@ async def evaluate(*, gateway, repository, session_id: str, child_id: str, quest
         prompt += ('独立判断孩子这一轮需要什么，再检查答复本身。passages是已显示的片段，N是口语，B是板书，T是标题。'
                    '先报turn_fit={"status":"aligned"}；若有明确冲突，改报{"status":"mismatch","ref":"问题片段的实际编号"}。'
                    '冲突包括缺已知条件却设数换题，要求自己试却被代做，刚说清的内容被原样追问，'
+                   '孩子在比较两个步骤时，拿已经会的一步代替她明确指出的困难，'
                    '孩子只卡在某步却把整题做完，或留下两个不同的待答任务。口语和板书表达同一问只算一个任务。'
                    '明确要求完整示范的孩子可以听完整示范。新变式应检验原卡点，不该通过照抄原结果即可回答。')
     if not require_worked_example:
@@ -438,6 +439,9 @@ async def retry(*, gateway, repository, original, model: str, pre_dispatch, post
                     *original.messages[1:], {'role': 'user', 'content': instructions[repair] + correction})
     else:
         messages = (*original.messages, {'role': 'user', 'content': instructions[repair]})
+    if repair_reason == 'quantity_role':
+        messages = (*messages[:-1], {'role': 'user', 'content': messages[-1]['content'] +
+                    '上一稿把要判断的量问反了。只考查孩子原来拿不准的那个量，或让孩子只列式。'})
     manifest = {**original.context_manifest, **({'teaching_repair': repair} if repair else {'example_retry': True})}
     call_id = repository.start_model_call(original.session_id, original.child_id, original.request_type,
         original.provider_preference, model, sum(len(m['content']) for m in messages), original.prompt_version,

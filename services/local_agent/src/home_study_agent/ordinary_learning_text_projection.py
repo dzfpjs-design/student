@@ -309,28 +309,30 @@ def _tutor_version(tutor):
 
 def _tutor_call_matches(c, tutor, model, envelope):
     """Only a positive, task-bound assessment can stand in for a teaching generation."""
+    from .guided_transfer import VERSION, reviewed_transfer
     from .model_gateway import TUTOR_INDEPENDENT_REPLY
     if model['purpose'] == 'tutor_hint_level_' + str(tutor['hint_level']):
         return 'presentation_origin' not in envelope
-    guided = envelope.get('presentation_origin') == 'checked_guided_feedback'
+    transfer = model['prompt_version'] == VERSION and reviewed_transfer(c, tutor, model, envelope)
+    guided = transfer or envelope.get('presentation_origin') == 'checked_guided_feedback'
     if guided and 'independent_practice_result' in envelope:
         return False
     receipt = envelope.get('guided_practice_result' if guided else 'independent_practice_result')
     source = envelope.get('ordinary_followup_source')
-    versions = ('guided_reply_v1', 'guided_reply_v2') if guided else (
+    versions = ('guided_reply_v1', 'guided_reply_v2', VERSION) if guided else (
         'independent_reply_v2', 'independent_reply_v3', 'independent_reply_v4')
     valid = (model['purpose'] == TUTOR_INDEPENDENT_REPLY and model['prompt_version'] in versions
-            and model['verification_status'] == tutor['verification_status'] == 'formative_task_answer_checked'
+            and (transfer or model['verification_status'] == tutor['verification_status'] == 'formative_task_answer_checked')
             and model['safety_status'] == tutor['safety_status'] == 'passed'
             and (guided or envelope.get('presentation_origin') == 'checked_practice_feedback')
-            and not envelope.get('teaching_move') and not envelope.get('needs_lesson_subject')
+            and (transfer or not envelope.get('teaching_move')) and not envelope.get('needs_lesson_subject')
             and isinstance(receipt, dict) and receipt.get('status') == 'correct'
             and receipt.get('confidence') == 'high' and receipt.get('mastery_update_allowed') is False
             and isinstance(source, dict) and isinstance(source.get('turn_id'), str)
             and bool(source['turn_id']) and source['turn_id'] == receipt.get('source_turn_id'))
     result = envelope.get('result')
     if (not valid or not isinstance(result, dict) or not isinstance(result.get('blackboard'), dict)
-            or _questions(tutor) is not None):
+            or (not transfer and _questions(tutor) is not None)):
         return False
     # A checked answer never authorizes another question of its own. A withdrawn
     # or changed task also invalidates the feedback derived from it.

@@ -5,7 +5,8 @@ import type { ChildProfile } from './types'
 
 type Request = typeof requestParentLocal
 type Session = { session_id: string; started_at: string; status: string }
-type Preview = { preview_id: string; anchor_id: string; created_at: string; text: string; question_count: number }
+type Preview = { preview_id: string; anchor_id: string; created_at: string; text: string; question_count: number
+  printed_pair?: {previous_preview_id: string; question_count: number; recovered_numbers: number[]} }
 type FormalPage = { artifact_id: string; created_at: string; text: string | null }
 type PaperRecord = Preview | FormalPage
 const recordId = (record: PaperRecord) => 'artifact_id' in record ? record.artifact_id : record.preview_id
@@ -14,7 +15,8 @@ type CloudReading = { status: 'agrees' | 'conflicts' | 'partial' | 'unreadable';
 type ReviewFocus = { component: 'unit' | 'closing_parenthesis' | 'operator'; stroke_observation?: 'same_line_closing_parenthesis' | 'shorter_than_same_line_digit' | 'separate_lower_mark'; supported_unit?: string; pixel_reading?: {text: string}; frame_region?: {x: number; y: number; width: number; height: number} }
 
 type ParentRow = {text: string; question_mistake_id: string | null; number: number | null; section: string; updated_at: string}
-type RowRevision = {line_key?: string; parent_review_revision?: number; parent_review?: ParentRow | null}
+type RowRevision = {line_key?: string; parent_review_revision?: number; parent_review?: ParentRow | null
+  operator_reread?: { index?: number; original_symbol: string; alternate_symbols: string[]; review_required: boolean }}
 type Page = {
   page_id: string; child_id: string; session_id: string; subject: string; helper: Helper
   expected_count: number | null; recognized_count: number; complete: boolean; created_at: string
@@ -24,7 +26,7 @@ type Page = {
   questions: { mistake_id: string; number: number | null; section: string; question_text: string; corroborating_preview_ids?: string[]; source_ids?: string[]; selected_text_spans?: { source_id: string; role: string }[] }[]
   pending: { reason: string; number?: number | null; section?: string }[]
   partial_questions?: { partial_id: string; observed_text: string; missing: string[]; number?: number | null; region_source_id?: string; cloud_readings?: CloudReading[]
-    possible_printed_reading?: { number: number; question_text: string; source_ids: string[]; page_association: 'unconfirmed'; recapture_overlap?: string } }[]
+    possible_printed_reading?: { number: number; question_text: string; source_ids: string[]; page_association: 'unconfirmed'; recapture_overlap?: string; missing_prefix_length?: number } }[]
   unmatched_cloud_work?: {source_id: string; count: number}[]
   unread_ink_regions?: {zone: string}[]
   cloud_only_candidates?: {source_id: string; reading: string; prepared_region: {x:number; y:number; width:number; height:number}}[]
@@ -36,7 +38,6 @@ type Page = {
     boundary_review?: { preceding_number: number; following_number: number }; region_question?: { number: number; section: string }; alternative_readings?: { text: string }[]
     source_line_readings?: { text: string }[]; region_source_id?: string; review_focus?: ReviewFocus; cloud_readings?: CloudReading[]; source_line_cloud_readings?: CloudReading[]
     notation_reread?: { text: string; original_symbol: string; alternate_symbol: string; review_required: boolean }
-    operator_reread?: { original_symbol: string; alternate_symbols: string[]; review_required: boolean }
   })[]
 }
 const helpers = { mother: '妈妈', father: '爸爸', guardian: '家长' }
@@ -241,6 +242,22 @@ function PrintedRecapture({ page, partialId, request, refresh }: { page: Page; p
     {feedback && <p role="status">{feedback}</p>}</fieldset>}</div>
 }
 
+function operatorOptions(initial: string, review: RowRevision['operator_reread']) {
+  if (!review?.review_required || review.index == null || review.original_symbol !== '÷') return []
+  // OCR counts normalized non-space code points. Never rewrite digits or a second operator.
+  const symbols = Array.from(initial)
+  let offset = 0
+  for (const [i, ch] of symbols.entries()) {
+    if (offset === review.index && ch === review.original_symbol) {
+      const allowed = new Set(['÷', '+', '×', '*', '/', '−', '-'])
+      return [...new Set([ch, ...review.alternate_symbols])].filter(s => allowed.has(s)).map(symbol =>
+        ({ symbol, answer: [...symbols.slice(0, i), symbol, ...symbols.slice(i + 1)].join('') }))
+    }
+    offset += Array.from(ch.normalize('NFKC').replace(/\s/g, '')).length
+  }
+  return []
+}
+
 function ParentRowReview({ row, page, initial, detached, request, refresh, onReviewed }: {
   row: RowRevision; page: Page; initial: string; detached?: boolean; request: Request; refresh: () => void
   onReviewed: (lineKey: string) => void
@@ -276,11 +293,17 @@ function ParentRowReview({ row, page, initial, detached, request, refresh, onRev
     } finally {flight.current=null;if (!controller.signal.aborted) setBusy(false)}
   }
   const saved=row.parent_review
+  const options=operatorOptions(initial, row.operator_reread)
   return <div data-review-line={detached ? row.line_key : undefined}>{saved && <p>家长对照原卷记录　{saved.text} · {saved.number == null ? '题号待核对' : `${saved.section || ''}第 ${saved.number} 题`}</p>}
     {!detached && <button type="button" className="secondary-button" aria-expanded={open} disabled={busy} onClick={()=>setOpen(!open)}>
       {open ? '收起核对' : '对照原卷核对这行'}</button>}
     {open && <fieldset disabled={busy}><legend>按原卷记录，不计入孩子独立作答</legend>
       <label>原卷上的笔迹<input maxLength={300} value={answer} onChange={e=>setAnswer(e.target.value)}/></label>
+      {options.length > 1 && options.some(o=>o.answer === answer) && <div className="assisted-page-actions">
+        <span>对照原卷选择符号，核对整行后再保存。</span>
+        {options.map(o=><button type="button" key={o.symbol} aria-pressed={answer===o.answer}
+          className="secondary-button" onClick={()=>setAnswer(o.answer)}>试填「{o.symbol}」</button>)}
+      </div>}
       <label>这行属于哪道题<select value={question} onChange={e=>setQuestion(e.target.value)}><option value="">暂时无法确定</option>
         {page.questions.filter(q=>q.number!=null).map(q=><option key={q.mistake_id} value={q.mistake_id}>{q.section}第 {q.number} 题　{q.question_text.slice(0,35)}</option>)}
       </select></label><button type="button" disabled={!answer.trim()} onClick={()=>save('save')}>保存家长核对</button></fieldset>}
@@ -317,7 +340,8 @@ function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; reque
     {!!page.partial_questions?.length && <section aria-label="读到的题干片段"><h5>读到的题干片段</h5>
       <ul>{page.partial_questions.map(p => <li key={p.partial_id}>{p.number != null && `第 ${p.number} 题　`}{p.observed_text}
         <small className="assisted-page-source">{p.missing.map(code => missingParts[code] || '待核对原卷').join(' · ')}</small>
-        {p.possible_printed_reading?.recapture_overlap && <p>请补拍原卷第 {p.possible_printed_reading.number} 题的题号和开头，并在同一画面带上「{p.possible_printed_reading.recapture_overlap}」。</p>}
+        {p.possible_printed_reading?.recapture_overlap && <p>{!!p.possible_printed_reading.missing_prefix_length &&
+          `题首可能少了约 ${p.possible_printed_reading.missing_prefix_length} 个字。`}请补拍原卷第 {p.possible_printed_reading.number} 题的题号和开头，并在同一画面带上「{p.possible_printed_reading.recapture_overlap}」。</p>}
         {p.possible_printed_reading?.recapture_overlap && <PrintedRecapture page={page} partialId={p.partial_id} request={request} refresh={refresh}/>}
         <CloudReadings readings={p.cloud_readings}/>{p.possible_printed_reading && <details><summary>其他画面读到了相似题文，点开与原卷核对</summary>
           <p>{p.possible_printed_reading.question_text}</p>
@@ -409,7 +433,12 @@ function PageForm({ child, session, base, request, onSaved }: {
   const countValid = !count || (/^[1-9]\d{0,2}$/.test(count) && Number(count) <= 100 && (wanted?.length ?? 0) <= Number(count))
   const anchor = (p: Preview) => p.anchor_id || p.preview_id
   function toggle(frame: PaperRecord) {
-    setSelected(old => old.some(p => recordId(p) === recordId(frame)) ? old.filter(p => recordId(p) !== recordId(frame)) : [...old, frame])
+    const partner = 'preview_id' in frame && frame.printed_pair &&
+      items.find(p=>'preview_id' in p && p.preview_id === frame.printed_pair?.previous_preview_id && p.preview_id !== frame.preview_id)
+    setSelected(old => {
+      if (!old.length && partner) return [frame, partner]
+      return old.some(p => recordId(p) === recordId(frame)) ? old.filter(p => recordId(p) !== recordId(frame)) : [...old, frame]
+    })
     setSamePage(false)
     setConfirmed(false)
     setError('')
@@ -455,6 +484,9 @@ function PageForm({ child, session, base, request, onSaved }: {
           const otherAnchor = first && 'preview_id' in first && !formal && anchor(frame) !== anchor(first)
           return <label key={recordId(frame)} className="assisted-page-frame"><input type="checkbox" checked={checked}
             disabled={!checked && (selected.length >= 32 || Boolean(standalone))} onChange={() => toggle(frame)} /><span><strong>{time(frame.created_at)}</strong> · {formal ? '已保存的纸页（单独选用）' : `初识 ${frame.question_count} 道`}
+            {!formal && frame.printed_pair && <small className="assisted-page-source">
+              相邻画面题文对齐，合看有 {frame.printed_pair.question_count} 道完整题干。{!selected.length && '先选这条会一起选中前一张，可取消。'}
+            </small>}
             {otherAnchor && ' · 请与已选记录核对是否同一面'}<span className="assisted-page-excerpt">{frame.text?.trim() || '此记录暂无可读文字'}</span></span></label>
         })}</div> : <p>此次作业还没有纸面文字记录。</p>}
       <div className="assisted-page-actions">

@@ -8558,12 +8558,17 @@ def _create_app_without_money_owner(
                             and consulted_notes[0]['note_id'] == followup_source.get('guided_target_note'))
         if interactive_teaching and followup_source and (followup_source.get('independent_task') or guided_reply) and tutor_configured:
             from .tutor_independent_reply import assess as assess_practice_reply
+            transfer_goal = None
+            if (guided_reply and payload.subject == '数学' and resolved_settings.model_provider == 'deepseek'
+                    and not native_curriculum):
+                transfer_goal = {'年级': child.get('grade'), '待核目标': teaching_notes.check_goal(consulted_notes[0])}
             authorize_tutor_dispatch()
             tutor_request_reservations.mark_gateway_submission_started(payload.client_action_id, expected_attempt=claim.attempts)
             practice_reply = await await_decision(assess_practice_reply(
                 gateway=gateway, repository=repository, session_id=session_id, child_id=context['session']['child_id'],
                 task=followup_source['guided_task' if guided_reply else 'independent_task'],
-                reply=cloud_context.sanitized_question, guided=guided_reply,
+                guided_question=teaching_notes.single_question(followup_source['blackboard']) if guided_reply else None,
+                reply=cloud_context.sanitized_question, guided=guided_reply, transfer_goal=transfer_goal,
                 provider=resolved_settings.model_provider, model=resolved_settings.model_name,
                 pre_dispatch=authorize_tutor_dispatch, post_result=authorize_tutor_result, on_decision=retain_decision))
             messages[0]['content'] += ('这是孩子在示范后的跟练，不能把它当作独立掌握。若还卡住，换一种表示只教卡住的那一步。'
@@ -8658,10 +8663,25 @@ def _create_app_without_money_owner(
                 and not practice_correct and not ask_lesson_subject):
             messages[0]['content'] += (
                 '应用题用量的含义解释运算。先分清要求的量、已知的量及单位，再选择关系。'
-                '说平均分时，被分的是总量，除数表示分成几份。说每单位量时用完整单位。'
+                '求每份量时，被分的是总量，除数表示份数。求份数时除数是每份量。'
+                '求每单位量时先指出一份是什么，再把时间等具体量换成份数。份数是个数，不带时间等单位。'
                 '对着孩子说“你”，只留一个问题，等她回答。')
         direct_turn = practice_correct or ask_lesson_subject
-        if direct_turn:
+        from . import teaching_focus
+        previous_focus = (consulted_notes[0] if (resumed_lesson or after_guidance) and len(consulted_notes) == 1 else None)
+        lesson_focus = (teaching_focus.live_focus(note_quotes, previous_focus, cloud_context.sanitized_question)
+                        if interactive_teaching and not direct_turn else '')
+        if lesson_focus:
+            messages[0]['content'] += teaching_focus.direction(lesson_focus)
+        transfer = None
+        if after_guidance:
+            from .guided_transfer import proposal
+            transfer = proposal(decision_request, decision_result, payload.subject, payload.hint_level)
+        if transfer:
+            # This assessment is already settled. Only its independently reviewed
+            # exercise can become the turn. No speculative generation or call row.
+            model_request, result = decision_request, decision_result
+        elif direct_turn:
             model_request, result = decision_request, decision_result
             if result is None:
                 # Keep the failed intent call failed. Only the local clarification
@@ -8727,16 +8747,17 @@ def _create_app_without_money_owner(
                 repository.finish_model_call(call_id, "failed", None, None, error_code=error.code, verification_status="rejected", safety_status="degraded")
                 tutor_request_reservations.interrupt_unknown_outcome(payload.client_action_id, expected_attempt=claim.attempts)
                 raise TutorReservationUnknownOutcomeError()
-            def read_turn_presentation(content, *, require_attempt=False):
-                if scaffold_opening:
-                    from .tutor_blackboard import scaffold_presentation
-                    return scaffold_presentation(content, payload.subject, payload.hint_level)
-                if interactive_teaching:
-                    from .tutor_blackboard import interactive_presentation
-                    return interactive_presentation(content, payload.subject, payload.hint_level, require_attempt=require_attempt)
-                return (*parse_tutor_blackboard_response(content, payload.subject, payload.hint_level), False, True)
+        def read_turn_presentation(content, *, require_attempt=False):
+            if scaffold_opening:
+                from .tutor_blackboard import scaffold_presentation
+                return scaffold_presentation(content, payload.subject, payload.hint_level)
+            if interactive_teaching:
+                from .tutor_blackboard import interactive_presentation
+                return interactive_presentation(content, payload.subject, payload.hint_level, require_attempt=require_attempt)
+            return (*parse_tutor_blackboard_response(content, payload.subject, payload.hint_level), False, True)
 
-            raw_answer, blackboard, independent_attempt, task_present = read_turn_presentation(
+        if not direct_turn:
+            raw_answer, blackboard, independent_attempt, task_present = transfer or read_turn_presentation(
                 result.content, require_attempt=bool(pending_check))
             raw_answer, blackboard = normalize_tutor_presentation(
                 raw_answer, blackboard, payload.hint_level
@@ -8829,7 +8850,8 @@ def _create_app_without_money_owner(
             child.get('grade'), payload.subject, answer + '\n' + presentation_visible_text(blackboard), allowed_terms)
         science_review = interactive_teaching and not direct_turn and payload.subject in SCIENCE_SUBJECTS
         check_quality = not direct_turn and (
-            payload.hint_level == 6 and (not followup_source or interactive_teaching) or science_review)
+            payload.hint_level == 6 and (not followup_source or interactive_teaching) or science_review
+            or (bool(lesson_focus) and review_math))
 
         practice_target = (consulted_notes[0] if len(consulted_notes) == 1 and (resumed_lesson or followup_source)
                            else None)
@@ -8850,11 +8872,14 @@ def _create_app_without_money_owner(
                 student_sources=student_sources, learner_terms=learner_terms,
                 require_worked_example=payload.hint_level == 6 and not (followup_source or practice or scaffold_opening),
                 requires_demonstration=scaffold_opening,
-                pending_check=pending_check or (practice_target['topic'] if scaffold_opening else
+                pending_check=pending_check or (practice_target['topic'] + '。' + teaching_focus.direction(lesson_focus) if scaffold_opening else
                     teaching_notes.check_goal(practice_target) if practice and practice_target else ''),
                 independent_attempt=practice, math_candidate_id=math_candidate_id)
 
         async def review_candidate(spoken, board, provider, *, practice, needs_math, needs_quality, retry_id=None):
+            if teaching_focus.conflicts(lesson_focus, board, spoken):
+                return 'teaching_review_blocked', spoken, board, {
+                    'status': 'needs_refocus', 'reason': 'quantity_role', 'method': 'learner_question'}
             # Both checks must see exactly the same candidate. Curriculum
             # disclosure transforms it, so keep that route sequential.
             quality = None
@@ -8863,7 +8888,7 @@ def _create_app_without_money_owner(
             async def combined_review():
                 nonlocal quality
                 quality = await review_presentation(spoken, board, practice=practice,
-                                                    math_candidate_id=retry_id or call_id)
+                                                    math_candidate_id=retry_id or model_request.request_id)
                 # No speculative verifier call for an already blocked candidate.
                 return quality.get('math_verification', 'teaching_review_blocked')
 
@@ -8909,7 +8934,13 @@ def _create_app_without_money_owner(
         elif ask_lesson_subject:
             verification_status = 'not_applicable_hint'
         repair_mode = None
-        if scaffold_opening and (not task_present or example_quality['status'] in ('needs_refocus', 'unavailable')):
+        if transfer and not (example_quality.get('math_verification') == verification_status == 'same_provider_method_reviewed'
+                and example_quality.get('review_request_id') and example_quality.get('math_ref')
+                and example_quality.get('reason') == 'independent_attempt' and example_quality['status'] == 'not_needed'):
+            # An unlinked or separately redacted check cannot attest to this
+            # exact proposal. Fall back to the existing bounded generation.
+            repair_mode = 'practice_task'
+        elif scaffold_opening and (not task_present or example_quality['status'] in ('needs_refocus', 'unavailable')):
             repair_mode = 'guided_step'
         elif independent_attempt and (not task_present or example_quality['status'] in ('needs_refocus', 'unavailable')):
             repair_mode = 'practice_task'
@@ -8927,9 +8958,17 @@ def _create_app_without_money_owner(
         if repair_mode or example_quality['status'] == 'missing':
             must_replace = bool(repair_mode or example_quality.get('math_verification'))
             from .tutor_example_quality import retry as retry_example_presentation
+            retry_template = model_request
+            if transfer:
+                # Retry the exercise as a normal generation. Do not rescore or
+                # include the rejected candidate in the new prompt.
+                from dataclasses import replace
+                retry_template = replace(model_request, request_type=tutor_request_type,
+                    context_manifest=context_manifest, prompt_version=TUTOR_PROMPT_VERSION,
+                    knowledge_version='local_knowledge_catalog_v1', evidence_refs=evidence_refs, messages=tuple(messages))
             try:
                 retried = await retry_example_presentation(gateway=gateway, repository=repository,
-                    original=model_request, model=resolved_settings.model_name,
+                    original=retry_template, model=resolved_settings.model_name,
                     pre_dispatch=authorize_tutor_dispatch, post_result=authorize_tutor_result, repair=repair_mode,
                     repair_reason=example_quality.get('reason') if task_present else 'structure')
             except asyncio.CancelledError:
@@ -8966,10 +9005,11 @@ def _create_app_without_money_owner(
                     verification_status=retry_verification if accepted else 'rejected',
                     safety_status=retry_safety if accepted else 'blocked', fallback_used=retry_result.fallback_used)
                 if accepted:
-                    repository.finish_model_call(call_id, 'completed', result.latency_ms, len(answer),
-                        result.prompt_tokens, result.completion_tokens, provider=result.provider,
-                        model=result.model, verification_status='rejected',
-                        safety_status='blocked', fallback_used=result.fallback_used)
+                    if call_id:
+                        repository.finish_model_call(call_id, 'completed', result.latency_ms, len(answer),
+                            result.prompt_tokens, result.completion_tokens, provider=result.provider,
+                            model=result.model, verification_status='rejected',
+                            safety_status='blocked', fallback_used=result.fallback_used)
                     model_request, result, call_id = retry_request, retry_result, retry_request.request_id
                     answer, blackboard, verification_status, safety_status = retry_answer, retry_board, retry_verification, retry_safety
                     example_quality = {**retry_quality, 'retry_attempted': True, 'retry_result': retry_quality['status']}
@@ -8980,9 +9020,10 @@ def _create_app_without_money_owner(
                     example_quality['retry_result'] = retry_quality['status']
             if must_replace:
                 authorize_tutor_result()
-                repository.finish_model_call(call_id, 'completed', result.latency_ms, len(answer),
-                    result.prompt_tokens, result.completion_tokens, provider=result.provider, model=result.model,
-                    verification_status='rejected', safety_status='blocked', fallback_used=result.fallback_used)
+                if call_id:
+                    repository.finish_model_call(call_id, 'completed', result.latency_ms, len(answer),
+                        result.prompt_tokens, result.completion_tokens, provider=result.provider, model=result.model,
+                        verification_status='rejected', safety_status='blocked', fallback_used=result.fallback_used)
                 if after_guidance and decision_request and decision_result:
                     # The verified response to the demonstration is still real.
                     # Discard the failed new task, never the child's work.
@@ -9000,7 +9041,7 @@ def _create_app_without_money_owner(
                     tutor_request_reservations.fail(payload.client_action_id, code, expected_attempt=claim.attempts)
                     raise HTTPException(503, detail={'code': code, 'message': '这一步的讲解没核对通过，已保留你的提问，可以重试。'})
         authorize_tutor_result()
-        if not direct_turn:
+        if not direct_turn and call_id:
             repository.finish_model_call(
                 call_id,
                 "completed",
@@ -9087,9 +9128,12 @@ def _create_app_without_money_owner(
         if practice_reply:
             receipt = {'status': practice_reply['status'], 'confidence': practice_reply['confidence'],
                        'source_turn_id': followup_source['turn_id'], 'mastery_update_allowed': False}
+            if practice_reply.get('verification_basis') == 'review_and_unit_rate_v1':
+                receipt.update(verification_basis=practice_reply['verification_basis'],
+                               review_confidence=practice_reply['review_confidence'])
             if correct_reply and decision_request is not None:
-                # When the same turn also opens a fresh exercise its primary
-                # request is the generation, not the previous answer check.
+                # A reviewed transfer can share the assessment request. A
+                # regenerated exercise has its own, distinct request.
                 receipt['assessment_request_id'] = decision_request.request_id
             if practice_correct:
                 with database.connect() as connection:

@@ -111,7 +111,8 @@ def test_shared_print_and_reused_token_never_certify_history(boundary):
     assert not inv['complete'] and inv['recognized_count'] == 2
 
 
-@pytest.mark.parametrize('case', ['numbered_overlap','no_capture','printed_copy','different_number','uncovered_gap',
+@pytest.mark.parametrize('case', ['numbered_overlap','wrapped','wrapped_faint','wrapped_duplicate','wrapped_reversed',
+                                  'no_capture','printed_copy','different_number','uncovered_gap',
                                   'changed_premise','competing_heading','wrong_region','faint','same_image','wrong_section'])
 def test_targeted_header_recapture_requires_all_words_on_the_selected_page(case):
     from home_study_agent.document_page_question_inventory import inventory_page_questions
@@ -128,6 +129,8 @@ def test_targeted_header_recapture_requires_all_words_on_the_selected_page(case)
     if case == 'changed_premise':
         prefix = prefix.replace('九十','八十')
     number = 4 if case == 'different_number' else 3
+    if case.startswith('wrapped'):
+        prefix = prefix[:15] + '\n' + prefix[15:]
     recapture = source('closer', [('question', f'{number}. ' + prefix, False)])
     if case not in ('no_capture', 'printed_copy'):
         # The crop went through the same structured OCR inventory as a new
@@ -136,6 +139,13 @@ def test_targeted_header_recapture_requires_all_words_on_the_selected_page(case)
         assert len(candidates) == 1
         inv['partial_questions'].extend(candidates)
         selected.append(recapture)
+        if case == 'wrapped_faint':
+            recapture['result']['lines'][1]['confidence'] = .82
+        if case == 'wrapped_duplicate':
+            recapture['result']['lines'].append(deepcopy(recapture['result']['lines'][1]))
+        if case == 'wrapped_reversed':
+            a, b = recapture['result']['lines']
+            a['box'], b['box'] = b['box'], a['box']
         if case == 'wrong_region':
             candidates[0]['region']['x'] += 50
         if case == 'faint':
@@ -153,9 +163,10 @@ def test_targeted_header_recapture_requires_all_words_on_the_selected_page(case)
         selected.append(tail_source)
     recover_missing_printed_questions(db, 'c', 's', ['parent'], inv, 3, None, selected_sources=selected,
                                      parent_confirmed=case != 'printed_copy')
-    if case != 'numbered_overlap':
+    if case not in ('numbered_overlap', 'wrapped'):
         assert inv['recognized_count'] == 2 and not inv['complete']
         assert tail['possible_printed_reading']['recapture_overlap'] == TAIL[:16]
+        assert tail['possible_printed_reading']['missing_prefix_length'] == len(STEM) - len(TAIL)
         return
     assert inv['complete'] and inv['recognized_count'] == 3 and not inv['partial_questions']
     q = inv['questions'][-1]

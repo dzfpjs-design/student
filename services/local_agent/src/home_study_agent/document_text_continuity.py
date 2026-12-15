@@ -7,7 +7,7 @@ import re
 import cv2
 import numpy as np
 
-from .document_preview_accumulator import MAX_LINES, _scale, partition_registered_observations
+from .document_preview_accumulator import MAX_LINES, _scale, partition_registered_observations, verified_frame
 from .document_text_overlap import polygon_intersections, text_key
 from .document_visual_registration import (
     _body_corroboration, _body_readings, _incompatible_readings, _registration_support, _similarity_least_squares,
@@ -101,6 +101,19 @@ def fit_text_observations(anchor, frame):
     if worst > .004:
         return None
     aligned = _body_readings(frame, matrix, fixed_scale)
+    # A copied form may differ in just one printed quantity. A single such
+    # replacement is enough to stop a text-only link, even if most of the
+    # worksheet is identical. A trailing answer or a cropped numeric suffix
+    # is a competing reading instead: keep both versions in the draft.
+    def printed_values(rows):
+        by_template = {}
+        for text, _ in rows:
+            if len(re.findall(r'[a-zA-Z\u4e00-\u9fff]', text)) >= 7 and re.search(r'\d[a-zA-Z\u4e00-\u9fff]', text):
+                by_template.setdefault(re.sub(r'\d+', '#', text), set()).add(text)
+        return by_template
+    old_values, new_values = printed_values(previous), printed_values(aligned)
+    if any(old_values[k].isdisjoint(new_values[k]) for k in old_values.keys() & new_values.keys()):
+        return None
     evidence = {}
     if not _body_corroboration(previous, aligned, fixed_scale, evidence) or _incompatible_readings(previous, aligned):
         return None
@@ -259,7 +272,56 @@ def _reading_view(sources):
             'comparisons': comparisons, 'lines': lines, 'unmapped_lines': unmapped}
 
 
-def attach_text_continuity(connection, scope, page_token, preview_id, frame, draft, observed_at, *, before_rowid=None):
+def _complementary_prompts(sources):
+    """Propose a reading of two adjacent frames. Never certify physical identity or assign ink."""
+    from .document_printed_history import _body, _slot, inventory_page_questions
+
+    left, right = [inventory_page_questions([s]) for s in sources]
+    def numbered(inv):
+        return {_slot(q): _body(q['question_text']) for q in inv['questions']
+                if q['number'] is not None and q.get('region')}
+    a, b = numbered(left), numbered(right)
+    shared = a.keys() & b.keys()
+    if (not (a.keys() - b.keys() and b.keys() - a.keys()) or any(a[k] != b[k] for k in shared)
+            or not any(len(a[k]) >= 20 and len(set(a[k])) >= 12
+                       and len(re.findall(r'\d+', a[k])) >= 2 for k in shared)):
+        return None
+    all_stems = {**a, **b}
+    for inv in (left, right):
+        for part in inv['partial_questions']:
+            observed = _body(part['observed_text'])
+            if _slot(part) in all_stems and len(observed) >= 10 and observed not in all_stems[_slot(part)]:
+                return None
+    joint = inventory_page_questions(sources)
+    if (numbered(joint) != all_stems or any(item['reason'] in ('conflicting_question','conflicting_readings')
+                                            for item in joint['pending'])):
+        return None
+    return dict(previous_preview_id=sources[0]['source_id'], question_count=len(all_stems),
+                recovered_numbers=sorted({n for _, n in a.keys() - b.keys()}))
+
+
+def _paired_reading(connection, child, session, sources, current_result):
+    bound = []
+    for pid, frame in sources:
+        result = current_result if pid == sources[-1][0] else None
+        if result is None:
+            row = connection.execute("""SELECT j.result_json FROM document_ocr_preview p JOIN ocr_job j
+                ON j.request_id='document-preview:'||p.client_action_id AND j.child_id=p.child_id
+                AND j.session_id=p.session_id AND j.image_hash=p.frame_sha256
+                AND j.monitor_generation=p.monitor_generation AND j.status='completed'
+                WHERE p.child_id=? AND p.session_id=? AND p.preview_id=? AND p.frame_sha256=?""",
+                (child, session, pid, frame['frame_sha256'])).fetchone()
+            if not row or not row[0]:
+                return None
+            result = json.loads(row[0])
+        if not result.get('question_blocks') or verified_frame(result, frame['frame_sha256']) != frame:
+            return None
+        bound.append(dict(source_id=pid, source_kind='preview', frame_sha256=frame['frame_sha256'], result=result))
+    return _complementary_prompts(bound)
+
+
+def attach_text_continuity(connection, scope, page_token, preview_id, frame, draft, observed_at, *,
+                           before_rowid=None, current_result=None, pair_only=False):
     """Read a bounded contiguous capture window, always inside the same user's page scope."""
     if (not frame or not page_token or draft.get('merged') or draft.get('reason') not in
             {'insufficient_anchors', 'anchor_started'} or (draft.get('registration') or {}).get('status') in _STOP_STATUSES):
@@ -276,9 +338,10 @@ def attach_text_continuity(connection, scope, page_token, preview_id, frame, dra
         json_extract(page_draft_json,'$.reason') AS reason,
         json_extract(page_draft_json,'$.registration.status') AS visual_status FROM document_ocr_preview
         WHERE session_id=? AND child_id=?
-        {before} ORDER BY rowid DESC LIMIT ?""", (*parameters, MAX_PRIOR_FRAMES))
+        {before} ORDER BY rowid DESC LIMIT ?""", (*parameters, 1 if pair_only else MAX_PRIOR_FRAMES))
     sources = [(preview_id, frame)]
     seen_hashes = {frame['frame_sha256']}
+    recent = False
     for row in rows:
         if (row['age_seconds'] is None or not 0 <= row['age_seconds'] <= 300
                 or not row['geometry_json']):
@@ -290,6 +353,8 @@ def attach_text_continuity(connection, scope, page_token, preview_id, frame, dra
         prior = stored_observation(row['geometry_json'], row['frame_sha256'])
         if prior is None:
             break
+        if len(sources) == 1:
+            recent = row['age_seconds'] <= 90
         sources.insert(0, (row['preview_id'], prior))
         seen_hashes.add(row['frame_sha256'])
         # A conflict starts a new reference. It cannot connect to anything earlier.
@@ -298,6 +363,14 @@ def attach_text_continuity(connection, scope, page_token, preview_id, frame, dra
     while len(sources) >= 2:
         view = _reading_view(sources)
         if view:
+            if recent and lease and (len(sources) == 2 or fit_text_observations(sources[-2][1], frame)):
+                try:
+                    pair = _paired_reading(connection, child_id, session_id, sources[-2:], current_result)
+                except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+                    # Older, incomplete OCR payloads cannot invalidate this capture.
+                    pair = None
+                if pair:
+                    view['printed_pair'] = pair
             draft['text_continuity'] = view
             return
         sources.pop(0)

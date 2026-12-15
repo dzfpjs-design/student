@@ -68,6 +68,48 @@ beforeEach(() => vi.stubGlobal('crypto', webcrypto))
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
 
+it('links the adjacent complementary pair only, keeps opt-out and requires paper confirmation', async()=>{
+  async function request<T>(path:string): Promise<T> {
+    if(path.endsWith('/assisted-page-previews?include_published=true')) return {sessions:[{session_id:'s',started_at:now,status:'completed'}]} as T
+    if(path.includes('&offset=0')) return {items:[
+      {...frame('c','后半题目'),printed_pair:{previous_preview_id:'b',question_count:4,recovered_numbers:[2]}},
+      {...frame('b','前半题目'),printed_pair:{previous_preview_id:'a',question_count:3,recovered_numbers:[1]}},
+      frame('a','更早的一帧')
+    ]} as T
+    return {items:[]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('checkbox',{name:/后半题目/}))
+  expect(screen.getByRole('checkbox',{name:/前半题目/})).toBeChecked()
+  expect(screen.getByRole('checkbox',{name:/更早的一帧/})).not.toBeChecked()
+  expect(screen.getByRole('checkbox',{name:/已比对所选 2 条/})).not.toBeChecked()
+  fireEvent.click(screen.getByRole('checkbox',{name:/前半题目/}))
+  expect(screen.getByRole('checkbox',{name:/已比对所选 1 条/})).not.toBeChecked()
+})
+
+it('prefills only the disputed symbol in the original row and never overwrites manual edits', async()=>{
+  const page={...receipt,written_response_candidates:[{text:'８ ÷ 2 ÷ 3',line_key:'d'.repeat(64),binding:'page_only',
+    operator_reread:{original_symbol:'÷',index:3,alternate_symbols:['+','#'],review_required:true}}]}
+  let writes=0
+  async function request<T>(path:string, init?:RequestInit):Promise<T>{
+    if (init?.method==='POST') writes++
+    if (path.endsWith('include_published=true')) return {sessions:[]} as T
+    if (path.endsWith('/sheet-1')) return page as T
+    return {items:[page]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('button',{name:/已入 1 道/}))
+  fireEvent.click(await screen.findByRole('button',{name:'对照原卷核对这行'}))
+  click('试填「+」')
+  expect(screen.getByLabelText('原卷上的笔迹')).toHaveValue('８ ÷ 2 + 3')
+  expect(screen.queryByText('试填「#」')).toBeNull()
+  fireEvent.change(screen.getByLabelText('原卷上的笔迹'),{target:{value:'8-2+3'}})
+  expect(screen.queryByText('试填「÷」')).toBeNull()
+  expect(writes).toBe(0)
+})
+
 it('confirms the paper, selects complementary frames, retries the same action and reads questions back from the parent endpoint', async () => {
   const attempts: Record<string, unknown>[] = []
   let persisted = false

@@ -3,6 +3,7 @@ import json
 from itertools import islice
 import re
 from uuid import uuid4
+from . import teaching_focus
 
 from .ordinary_learning_text_projection import (
     TextProjectionBlocked, _hash, _known_family_names, _plain, _privacy, _tutor_version,
@@ -50,7 +51,7 @@ def observation_quotes(words, known_names=()):
 def observed_from_turn(observed, words, quotes):
     if re.fullmatch(r'@\d+', observed):
         selected = quotes.get(observed)
-        return selected if is_observed_clause(selected, words) else None
+        return teaching_focus.observation(selected, words, quotes) if is_observed_clause(selected, words) else None
     if not is_observed_clause(observed, words):
         return None
     # Older clients and providers can return a literal clause. When there is
@@ -58,7 +59,7 @@ def observed_from_turn(observed, words, quotes):
     # (e.g. "I wrote the equation, but someone told me which way round").
     containing = [sentence for sentence in quotes.values() if is_observed_clause(observed, sentence)]
     if len(containing) == 1:
-        return containing[0]
+        return teaching_focus.observation(containing[0], words, quotes)
     return None if containing else observed
 
 def science_probe(note, *, subject, sources, move):
@@ -94,6 +95,9 @@ def parse_note(obj):
 def check_goal(note, *, guided_board=None):
     """Keep the original difficulty visible even when a later plan drifted."""
     goal = '要验证的卡点：' + note['topic'] + '。可参考的检查方法：' + note['next_check']
+    focus = teaching_focus.difficulty(note.get('observed', ''))
+    if focus in ('divisor', 'dividend'):
+        goal += '。' + teaching_focus.direction(focus)
     if note['move'].startswith(_CHECKED_ACTION):
         goal += '。' + note['move'] + '。若另有尚未核对的关键动作，换题只查那一项。'
     if guided_board:
@@ -106,14 +110,20 @@ def check_goal(note, *, guided_board=None):
 _CHECKED_ACTION = '这次只核对了这一项要求：'
 
 
-def checked_move(board):
-    """Use the single visible task. A topic title can cover several steps."""
+def single_question(board):
     questions = [b.get('text') for segment in board.get('segments', ())
                  for b in segment.get('blocks', ()) if b.get('kind') == 'question']
     if (len(questions) == 1 and isinstance(questions[0], str) and questions[0].strip()
-            and len(_CHECKED_ACTION + questions[0]) <= FIELDS['move']
             and not _PRIVATE.search(questions[0])):
-        return _CHECKED_ACTION + questions[0]
+        return questions[0]
+    return None
+
+
+def checked_move(board):
+    """Use the single visible task. A topic title can cover several steps."""
+    task = single_question(board)
+    if task and len(_CHECKED_ACTION + task) <= FIELDS['move']:
+        return _CHECKED_ACTION + task
     return '仅核对了本次作答，其他步骤仍需独立检查。'
 
 
