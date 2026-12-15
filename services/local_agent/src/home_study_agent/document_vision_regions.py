@@ -80,11 +80,15 @@ def select_rows(result, *, all_targets=False):
                 fragments.add(line)
             elif prompt or _printed_number(line) or any(s in line for s in SUBJECTS):
                 printed.add(line)
+    from .worksheet_geometry import caption, without_figure_numbers
     counts = Counter(line.get('text') for line in lines)
     targets, context, headings = [], [], []
     for i, line in enumerate(lines):
         text = line.get('text') or ''
-        is_equation = bool(re.search(r'\d', text) and re.search(r'[=＝+÷×−]', text))
+        if caption(text):
+            continue
+        math_text = without_figure_numbers(text) if '图' in text else text
+        is_equation = bool(re.search(r'\d', math_text) and re.search(r'[=＝+÷×−]', math_text))
         candidate = work.get(text, {})
         dispute = any(line.get(key) for key in ('local_reread_conflict', 'notation_reread', 'operator_reread','arithmetic_focus'))
         if is_equation and (dispute or candidate.get('reading_conflict') or candidate.get('notation_uncertain')
@@ -596,6 +600,8 @@ def parse(body, sheet, names, *, isolated_gap=False):
         raw = raw.strip()
         fenced = re.fullmatch(r'```(?:json)?\s*(\{.*\})\s*```', raw,re.I|re.S)
         data = json.loads(fenced[1] if fenced else raw)
+        panels = getattr(sheet, 'diagrams', ()) if not isolated_gap else ()
+        geometry = data.pop('geometry', []) if panels and isinstance(data, dict) else []
         if set(data) != {'rows'} or not isinstance(data['rows'],list) or len(data['rows'])>len(sheet.rows):
             raise ValueError()
         by_slot = {}
@@ -666,9 +672,16 @@ def parse(body, sheet, names, *, isolated_gap=False):
             row['question_number'] = None
         row.update(reading=reading,status=status,subject=next(iter(subjects)) if row['role']=='printed' and len(subjects)==1 else None)
         rows.append(row)
-    return dict(schema_version=SCHEMA_VERSION,status='needs_review',review_required=True,evidence_type='ocr_guess',
+    result = dict(schema_version=SCHEMA_VERSION,status='needs_review',review_required=True,evidence_type='ocr_guess',
                 can_judge_correctness=False,can_update_mastery=False,blocks=[], total_tokens=tokens,
                 privacy=dict(gate_version=GATE,original_frame_uploaded=False,raw_image_stored=False,
                              video_uploaded=False,uploaded='selected_line_binary_ink'),
                 region_review=dict(source_frame_sha256=sheet.frame_sha256,source_ocr_sha256=sheet.source_ocr_sha256,rows=rows,
                                    skipped_regions=sheet.skipped_regions,needs_recapture=bool(sheet.skipped_regions) or any(r['local_disputed'] or r['status'] in ('unreadable','partial','conflicts') for r in rows)))
+    if panels:
+        from .worksheet_geometry import interpret
+        review = result['region_review']
+        review['geometry'] = interpret(geometry, panels, rows)
+        if any(g['visibility'] != 'readable' for g in review['geometry']):
+            review['needs_recapture'] = True
+    return result

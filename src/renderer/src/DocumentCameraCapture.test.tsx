@@ -7,6 +7,8 @@ import { mediaDeviceInfoHash } from './mediaDevices'
 import { CAPTURE_RECEIPT_EVENT, type CaptureReceipt } from './deviceCommandReceipt'
 import { CAMERA_DEVICE_STATUS, queryCameraDevices, type CameraStatusRequest } from './cameraDeviceRuntime'
 import { extractDocumentFrameFeatures } from './documentFrameMonitor'
+import { DocumentCameraExposure } from './documentCameraExposure'
+import { documentCameraReservedForCapture } from './documentCameraHandoff'
 import { TextbookLanguageCandidateReview } from './TextbookLanguageCandidateReview'
 import { spawn } from 'node:child_process'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
@@ -520,6 +522,73 @@ describe('DocumentCameraCapture device lifecycle', () => {
     expect(onText).not.toHaveBeenCalled()
     expect(ocr).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('button', { name: '确认并识别' })).toBeEnabled()
+  })
+
+  it('meters only new manual preview frames, then restores before stopping and handing back the camera', async () => {
+    const fixture = await openDimPage('manual')
+    const { video, observed, apply, stop, release, track } = fixture
+    let frame = 1
+    Object.defineProperty(video, 'getVideoPlaybackQuality', { value: () => ({ totalVideoFrames: frame }) })
+    fireEvent.canPlay(video)
+    fireEvent.canPlay(video)
+    await act(async () => { await vi.advanceTimersByTimeAsync(450) })
+    expect(observed).toHaveBeenCalledOnce()
+    for (frame = 2; frame <= 4; frame++) await act(async () => { await vi.advanceTimersByTimeAsync(450) })
+    expect(observed).toHaveBeenCalledTimes(4)
+    expect(apply).toHaveBeenCalledExactlyOnceWith({ advanced: [{ exposureCompensation: 1 }] })
+    expect(video.style.filter).toContain('brightness')
+    expect(screen.getByText(/纸面偏暗/)).toBeInTheDocument()
+    expect(fixture.capture).not.toHaveBeenCalled()
+    let restore!: () => void
+    fixture.delayRestoration(new Promise<void>(resolve => { restore = resolve }))
+    fireEvent.click(screen.getByRole('button', { name: '拍摄' }))
+    expect(track.enabled).toBe(false)
+    expect(screen.queryByText(/纸面偏暗/)).toBeNull()
+    expect(stop).not.toHaveBeenCalled()
+    expect(release).not.toHaveBeenCalled()
+    expect(documentCameraReservedForCapture()).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: '重拍' }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    expect(fixture.getUserMedia).toHaveBeenCalledOnce()
+    expect(release).not.toHaveBeenCalled()
+    await act(async () => { restore(); await vi.advanceTimersByTimeAsync(1) })
+    expect(apply).toHaveBeenLastCalledWith({})
+    expect(stop).toHaveBeenCalledOnce()
+    expect(release).toHaveBeenCalledOnce()
+    expect(release.mock.invocationCallOrder[0]).toBeGreaterThan(stop.mock.invocationCallOrder[0])
+    vi.useRealTimers()
+    await waitFor(() => expect(fixture.getUserMedia).toHaveBeenCalledTimes(2))
+    expect(fixture.getUserMedia.mock.invocationCallOrder[1]).toBeGreaterThan(release.mock.invocationCallOrder[0])
+  })
+
+  it('gives automatic capture a fourth dim-page sample then captures a fresh frame and restores exposure', async () => {
+    const fixture = await openDimPage('capture_and_recognize')
+    fireEvent.canPlay(fixture.video)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1350) })
+    expect(fixture.apply).toHaveBeenCalledExactlyOnceWith({ advanced: [{ exposureCompensation: 1 }] })
+    expect(fixture.capture).not.toHaveBeenCalled()
+    await act(async () => { await vi.advanceTimersByTimeAsync(450) })
+    expect(fixture.capture).toHaveBeenCalledOnce()
+    expect(fixture.apply).toHaveBeenCalledWith({ advanced: [{ exposureCompensation: 0 }] })
+    expect(fixture.stop).toHaveBeenCalledOnce()
+    expect(fixture.release).toHaveBeenCalledOnce()
+    expect(documentCameraReservedForCapture()).toBe(false)
+  })
+
+  it('immediately disables a metering track on privacy stop and never samples again during a stuck restore', async () => {
+    const fixture = await openDimPage('manual')
+    fireEvent.canPlay(fixture.video)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1350) })
+    fixture.delayRestoration(new Promise<void>(() => {}))
+    act(() => { window.dispatchEvent(new Event('hsc-privacy-pause')) })
+    expect(fixture.track.enabled).toBe(false)
+    expect(fixture.video.srcObject).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1800) })
+    expect(fixture.observed).toHaveBeenCalledTimes(4)
+    expect(fixture.stop).toHaveBeenCalledOnce()
+    expect(fixture.release).toHaveBeenCalledOnce()
+    expect(fixture.capture).not.toHaveBeenCalled()
+    expect(documentCameraReservedForCapture()).toBe(false)
   })
 
   it('confirms the child camera lease only after its own usable frame and once per lease', async () => {
@@ -1347,7 +1416,46 @@ describe('DocumentCameraCapture device lifecycle', () => {
   })
 })
 
+async function openDimPage(automation: 'manual' | 'capture_and_recognize') {
+  const fixture = await installDocumentCamera()
+  const { track } = fixture
+  const observed = vi.spyOn(DocumentCameraExposure.prototype, 'observe')
+  const settings = track.getSettings()
+  let compensation = 0
+  let restoring: Promise<void> | undefined
+  const apply = vi.fn(async (constraints: { advanced?: { exposureCompensation: number }[] }) => {
+    if (!constraints.advanced) return
+    const value = constraints.advanced[0].exposureCompensation
+    if (value === 0 && restoring) await restoring
+    compensation = value
+  })
+  Object.assign(track, {
+    getSettings: () => ({ ...settings, exposureCompensation: compensation }),
+    getCapabilities: () => ({ exposureCompensation: { min: -2, max: 2, step: 1 } }),
+    getConstraints: () => ({}), applyConstraints: apply,
+  })
+  vi.spyOn(localApi, 'confirmDeviceFrame').mockResolvedValue({} as never)
+  vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(mockSuccessfulMediaPlay)
+  const pixels = new Uint8ClampedArray(320 * 180 * 4)
+  for (let y = 0; y < 180; y++) for (let x = 0; x < 320; x++) {
+    const level = x % 10 < 3 && y % 30 >= 5 && y % 30 < 23 ? 20 : 120
+    pixels.set([level, level, level, 255], (y * 320 + x) * 4)
+  }
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn(),
+    getImageData: () => ({ data: pixels, width: 320, height: 180 }) } as unknown as CanvasRenderingContext2D)
+  const capture = vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/jpeg;base64,ZmFrZQ==')
+  render(<DocumentCameraCapture sessionId="metering" automation={automation} />)
+  if (automation === 'manual') fireEvent.click(screen.getByRole('button', { name: '打开高拍仪' }))
+  await screen.findByText('家庭高拍仪')
+  const video = document.querySelector('video')!
+  Object.defineProperties(video, { videoWidth: { value: 640 }, videoHeight: { value: 360 } })
+  vi.useFakeTimers()
+  mockAdvancingVideoFrames(video)
+  return { ...fixture, video, observed, apply, capture, delayRestoration: (delay: Promise<void>) => { restoring = delay } }
+}
+
 async function installDocumentCamera(options: { deferEnumeration?: boolean; rotatedBindingId?: boolean; missingBinding?: boolean; appearsAfterDeviceChange?: boolean } = {}): Promise<{
+  track: MediaStreamTrack
   getUserMedia: ReturnType<typeof vi.fn>
   register: ReturnType<typeof vi.spyOn>
   release: ReturnType<typeof vi.spyOn>
@@ -1410,7 +1518,7 @@ async function installDocumentCamera(options: { deferEnumeration?: boolean; rota
   const release = vi.spyOn(localApi, 'releaseDeviceLease').mockResolvedValue({ lease_id: 'document-lease', status: 'released' })
   const incident = vi.spyOn(localApi, 'recordDeviceIncident').mockResolvedValue({} as never)
   return {
-    getUserMedia, register, release, incident, stop, enumerateDevices,
+    track, getUserMedia, register, release, incident, stop, enumerateDevices,
     finishEnumeration: () => resolveEnumeration(),
     triggerDeviceChange: () => mediaDeviceEvents.dispatchEvent(new Event('devicechange')),
   }

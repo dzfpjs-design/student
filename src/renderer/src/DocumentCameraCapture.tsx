@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Camera, Crop, FileScan, RotateCw, ScanText, X } from 'lucide-react'
 import { ApiError, localApi } from './api'
 import { DocumentFrameMonitor, documentFrameDiagnosticBands, extractDocumentFrameFeatures } from './documentFrameMonitor'
+import { DocumentCameraExposure, paperExposureHint, paperPreviewFilter, type PaperReading } from './documentCameraExposure'
 import { configureDocumentCameraAutofocus, mediaDeviceFailure, mediaDeviceRegistration, openDocumentCameraStream, resolveBoundVideoDevice } from './mediaDevices'
 import type { OcrArtifact } from './types'
 import { emitCaptureReceipt, privacyStopPending, type CaptureReceipt } from './deviceCommandReceipt'
@@ -48,12 +49,18 @@ type DocumentCameraCaptureProps = {
 }
 
 export function DocumentCameraCapture(props: DocumentCameraCaptureProps): React.JSX.Element {
-  return <ScopedDocumentCameraCapture key={JSON.stringify([props.sessionId, props.commandId ?? null])} {...props} />
+  const releasePending = useRef<Promise<void> | null>(null)
+  return <ScopedDocumentCameraCapture key={JSON.stringify([props.sessionId, props.commandId ?? null])} {...props} releasePending={releasePending} />
 }
 
-function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance, parentPort, commandId, automation = 'manual' }: DocumentCameraCaptureProps): React.JSX.Element {
+function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance, parentPort, commandId, automation = 'manual', releasePending }: DocumentCameraCaptureProps & {
+  releasePending: React.RefObject<Promise<void> | null>
+}): React.JSX.Element {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
+  const exposureRef = useRef<DocumentCameraExposure | null>(null)
+  const exposureGraceRef = useRef<number | null>(null)
+  const [paperReading, setPaperReading] = useState<PaperReading>()
   const deviceFrameClock = useRef(new CameraFrameClock())
   const leaseRef = useRef<string | null>(null)
   const cameraReservation = useRef<ReturnType<typeof reserveDocumentCameraForCapture>>(null)
@@ -138,16 +145,33 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
     openGenerationRef.current += 1
     const stream = streamRef.current
     streamRef.current = null
-    stream?.getTracks().forEach((track) => track.stop())
+    const restoring = exposureRef.current?.close()
+    exposureRef.current = null
+    exposureGraceRef.current = null
+    setPaperReading(undefined)
     const reservation = cameraReservation.current
     cameraReservation.current = null
-    if (leaseRef.current && !keepParentLease) {
-      void (parentPort ? parentPort.release(leaseRef.current, reason) : localApi.releaseDeviceLease(leaseRef.current, reason, AbortSignal.timeout(8_000)))
-        .catch(() => undefined).finally(() => reservation?.release())
-      leaseRef.current = null
-    } else if (reservation && cameraLeasePending.current) {
-      void cameraLeasePending.current.finally(reservation.release)
-    } else reservation?.release()
+    const lease = keepParentLease ? null : leaseRef.current
+    if (lease) leaseRef.current = null
+    if (stream || lease || reservation) {
+      // close() disables a restoring track immediately. Keep the physical device
+      // reserved until its controls, tracks and backend lease have all settled.
+      const previous = releasePending.current
+      const attaching = cameraLeasePending.current
+      const retire = async () => {
+        if (previous) await previous
+        if (restoring) await restoring.catch(() => undefined)
+        stream?.getTracks().forEach((track) => track.stop())
+        if (lease) await (parentPort ? parentPort.release(lease, reason)
+          : localApi.releaseDeviceLease(lease, reason, AbortSignal.timeout(8_000)))
+        else if (attaching) await attaching
+      }
+      const pending = retire().catch(() => undefined).finally(() => {
+        reservation?.release()
+        if (releasePending.current === pending) releasePending.current = null
+      })
+      releasePending.current = pending
+    }
     if (videoRef.current) videoRef.current.srcObject = null
     setOpen(false)
   }
@@ -216,6 +240,8 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
         report('failed', 'BOUND_DEVICE_NOT_FOUND')
         return
       }
+      if (releasePending.current) await releasePending.current
+      if (!isCurrent()) return
       if (!parentPort) {
         const reservation = reserveDocumentCameraForCapture()
         cameraReservation.current = reservation
@@ -267,6 +293,9 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
       })
       if (!lease || !isCurrent()) return
       confirmedFrameLeaseRef.current = null
+      exposureRef.current = new DocumentCameraExposure(track, (exposure_status, details) => {
+        recordDocumentDiagnostic('document.capture.exposure', exposure_status.endsWith('failed') ? 'warn' : 'info', { exposure_status, ...details })
+      }, value => { if (isCurrent()) setPaperReading(value) })
       track.addEventListener('ended', () => {
         if (streamRef.current !== stream) return
         release('device_disconnected')
@@ -410,11 +439,13 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
     speakGuidance('frame_analysis_unavailable', guidance, 30_000)
   }
 
-  const inspectAutomatedFrame = (): void => {
+  const inspectPreviewFrame = (): void => {
     const video = videoRef.current
-    if (!video || video.videoWidth < 320 || captured || streamRef.current === null) return
+    if (!video || video.videoWidth < 320 || captured || !leaseRef.current || !streamRef.current
+      || video.srcObject !== streamRef.current || privacyStoppedRef.current) return
+    const automatic = automation === 'capture_and_recognize'
     if (Date.now() < autofocusSettlingUntilRef.current) {
-      setMessage('高拍仪正在自动对焦，画面清晰后会自动拍摄。')
+      if (automatic) setMessage('高拍仪正在自动对焦，画面清晰后会自动拍摄。')
       return
     }
     const frame = deviceFrameClock.current.read('document_camera', video, streamRef.current, true, null)
@@ -422,6 +453,7 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
     const frameAge = deviceFrameClock.current.frameAgeMs()
     if (!frame.frame_confirmed || frameToken === null || frameAge === null || frameAge >= 1500) {
       frameMonitorRef.current.invalidateStability()
+      if (!automatic) return
       const guidance = '暂时无法确认高拍仪画面持续更新，自动拍摄已暂停。请检查连接或稍后重试，也可以检查画面后手动拍摄或导入图片。'
       setMessage(guidance)
       speakGuidance('frame_freshness_unavailable', guidance, 30_000)
@@ -437,12 +469,14 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
       context.drawImage(video, 0, 0, canvas.width, canvas.height)
       features = extractDocumentFrameFeatures(context.getImageData(0, 0, canvas.width, canvas.height))
     } catch {
-      analysisUnavailable()
+      if (automatic) analysisUnavailable()
       return
     }
     const decision = frameMonitorRef.current.observeFreshFrame(features, Date.now(), frameToken)
     if (!decision) return
     const now = Date.now(), last = frameDiagnosticRef.current
+    exposureRef.current?.observe(features, decision.motionScore, now)
+    if (!automatic) return
     if (!last || last.state !== decision.state || now - last.at >= 30_000) {
       frameDiagnosticRef.current = { state: decision.state, at: now }
       recordDocumentDiagnostic('document.capture.frame_state', 'info', {
@@ -474,6 +508,16 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
       return
     }
     if (decision.state === 'stable') {
+      // Automatic capture normally takes three frames. Allow a fourth metering
+      // sample and a fresh frame after adjustment on dim or clipped pages only.
+      const meter = features.paperMeter
+      if (meter ? meter.paperLuma < 150 || meter.clipping >= .15 : features.brightness < 45) {
+        exposureGraceRef.current ??= now + 900
+        if (now < exposureGraceRef.current) {
+          setMessage('正在检查纸面亮度，请保持题目不动。')
+          return
+        }
+      }
       // Freeze a full-size frame once, then assess and encode those same pixels.
       // The live video may advance between the low-resolution sample and here.
       const snapshot = document.createElement('canvas')
@@ -509,10 +553,10 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
     setMessage('正在等待题目画面稳定。')
   }
 
-  const scheduleAutomatedCapture = (): void => {
-    if (automation !== 'capture_and_recognize' || autoFrameIntervalRef.current !== null || captured) return
-    inspectAutomatedFrame()
-    autoFrameIntervalRef.current = window.setInterval(inspectAutomatedFrame, 450)
+  const schedulePreview = (): void => {
+    if (!streamRef.current || !leaseRef.current || autoFrameIntervalRef.current !== null || captured) return
+    autoFrameIntervalRef.current = window.setInterval(inspectPreviewFrame, 450)
+    inspectPreviewFrame()
   }
 
   useEffect(() => {
@@ -717,7 +761,7 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
         {deviceLabel && <span className="bound-device-label">{deviceLabel}</span>}
         {open && <><button className="primary-button" onClick={() => capture()}><ScanText size={17} />拍摄</button><button className="icon-button" title="关闭高拍仪" onClick={() => release('child_closed')}><X size={18} /></button></>}
       </div>
-      {open && <video className="document-preview" ref={(element) => { videoRef.current = element }} onCanPlay={() => {
+      {open && <video className="document-preview" style={{ filter: paperPreviewFilter(paperReading) }} ref={(element) => { videoRef.current = element }} onCanPlay={() => {
         const video = videoRef.current
         if (!parentPort && leaseRef.current && confirmedFrameLeaseRef.current !== leaseRef.current
           && streamRef.current?.getVideoTracks().some(track => track.readyState === 'live')
@@ -729,8 +773,9 @@ function ScopedDocumentCameraCapture({ sessionId, onText, onArtifact, onGuidance
             if (confirmedFrameLeaseRef.current === lease) confirmedFrameLeaseRef.current = null
           })
         }
-        scheduleAutomatedCapture()
+        schedulePreview()
       }} muted playsInline />}
+      {open && paperReading && <span className="bound-device-label">{paperExposureHint(paperReading)}</span>}
       {captured && <div className="capture-review">
         <div className="captured-frame"><img src={captured} alt="待识别的作业图片" style={{ transform: `rotate(${rotation}deg)`, clipPath: `inset(${crop.top}% ${crop.right}% ${crop.bottom}% ${crop.left}%)` }} /></div>
         <div className="capture-edit-tools">

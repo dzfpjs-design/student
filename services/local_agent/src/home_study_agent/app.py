@@ -6606,8 +6606,20 @@ def _create_app_without_money_owner(
                     raise ValueError('document observation was superseded')
             review_source = document_vision.artifact_review_source(artifact)
             from .document_vision_regions import select_rows as select_vision_rows
-            if (capture_phase in {'study', 'homework_capture'} and payload.capture_kind == 'single_frame'
-                    and (needs_document_vision(artifact) or select_vision_rows(review_source))):
+            from .worksheet_photo import has_geometry_candidate
+            from .worksheet_photo_consent import photo_consent_signature
+            single_frame = capture_phase in {'study', 'homework_capture'} and payload.capture_kind == 'single_frame'
+            geometry = (single_frame and capture_phase == 'homework_capture' and homework_capture is not None
+                        and has_geometry_candidate(review_source))
+            # A reference such as 如图 on an otherwise legible worksheet is
+            # insufficient grounds for ordinary, wider image fallback.
+            text_review = single_frame and (needs_document_vision(artifact, include_diagram_hint=not geometry)
+                                             or select_vision_rows(review_source))
+            geometry_only = False
+            if geometry and not text_review:
+                with database.connect() as connection:
+                    geometry_only = bool(photo_consent_signature(connection, artifact['child_id'], document_vision))
+            if text_review or geometry_only:
                 vision_request_id = "artifact:" + artifact["artifact_id"]
                 if privacy_lifecycle.preferences()["cloud_model_text_allowed"]:
                     def vision_still_allowed() -> bool:
@@ -6621,6 +6633,7 @@ def _create_app_without_money_owner(
                             child_id=artifact["child_id"], request_id=vision_request_id,
                             local_ocr_insufficient=True, session_id=session_id,
                             still_allowed=vision_still_allowed, review_result=review_source,
+                            photo_only=geometry_only,
                             **({"homework_capture": homework_capture} if homework_capture else {}),
                             orientation_degrees=(
                                 ((details.get("local_pipeline") or {}).get("quality") or {})

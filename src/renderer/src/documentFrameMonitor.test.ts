@@ -64,7 +64,81 @@ function syntheticPage(shift: number, phase: number, extraInk = false, edgeInk?:
   return extractDocumentFrameFeatures({ width, height, data })
 }
 
+// A stationary geometry worksheet under a camera with a warm edge, small
+// block-level brightness changes and scattered sensor speckles at the border.
+function geometrySheet(tick: number, edit?: 'diagonal' | 'minus' | 'decimal' | 'shadow' | 'turn' | 'correction') {
+  const width = 320, height = 180, data = new Uint8ClampedArray(width * height * 4)
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const i = (y * width + x) * 4
+    const square = x % 130 >= 38 && x % 130 <= 118 && y >= 30 && y <= 110
+      && (x % 130 === 38 || x % 130 === 118 || y === 30 || y === 110)
+    const printed = edit === 'turn' ? x % 20 < 5 && y % 18 < 8 : square || (y === 135 && x >= 80 && x < 87)
+    const stroke = (edit === 'diagonal' && x >= 38 && x <= 118 && y === x - 8)
+      || (edit === 'decimal' && x >= 120 && x <= 121 && y >= 139 && y <= 140)
+      || (edit === 'minus' && x >= 120 && x < 127 && y === 135)
+      || (edit === 'correction' && x === 83 && y >= 132 && y <= 138)
+    const fluctuation = ((x >> 3) + (y >> 3) + tick) % 5 - 2
+    const speckle = y === 0 && x % 40 === tick % 8 * 4 + 3
+    const level = (printed || stroke ? 18 : 178) + fluctuation - (speckle ? 41 : 0)
+      - (edit === 'shadow' && x > 85 && x < 144 && y > 100 ? 44 : 0)
+    data.set(y >= 171 ? [190, 150, 120, 255] : [level, level, level, 255], i)
+  }
+  return extractDocumentFrameFeatures({ width, height, data })
+}
+
 describe('continuous document frame monitor', () => {
+  it('admits a fresh noisy snapshot for OCR while keeping page identity and receipt checks strict', () => {
+    const monitor = new DocumentFrameMonitor()
+    const decisions = Array.from({ length: 4 }, (_, i) => monitor.observeFreshFrame(geometrySheet(i), i * 500, i))
+    expect(decisions.map(d => d?.captureRecommended)).toEqual([false, false, false, true])
+    const sample = geometrySheet(4)
+    expect(sample.skinRatio).toBeCloseTo(.05)
+    expect(decisions[3]?.motionScore).toBeLessThan(2)
+    expect(decisions[3]?.contentMotion).toBe('changed') // raw diagnostic remains strict
+    expect(monitor.matchesStableFrame(sample, 1600, 3, 'submission')).toBe(true)
+    expect(monitor.matchesStableFrame(sample, 1600, 4, 'submission')).toBe(true)
+    expect(monitor.matchesStableFrame(sample, 1600, 4, true)).toBe(false)
+    expect(monitor.matchesStableFrame(sample, 1600, 4)).toBe(false)
+    expect(monitor.matchesStableFrame(sample, 1600, 2, 'submission')).toBe(false)
+    expect(monitor.matchesStableFrame(sample, 3150, 5, 'submission')).toBe(false)
+    expect(monitor.matchesStableFrame({ ...sample, skinRatio: .12 }, 1600, 4, 'submission')).toBe(false)
+    monitor.markCaptured(sample.fingerprint, 1600, sample.contentFingerprint)
+    expect(monitor.matchesCapturedPage(geometrySheet(5))).toBe(false)
+    expect(monitor.observeFreshFrame(geometrySheet(6), 17_000, 6)?.captureRecommended).toBe(false)
+    monitor.markUnconfirmedCapture(sample.contentFingerprint!)
+    expect(monitor.observeFreshFrame(geometrySheet(7), 310_000, 7)?.captureRecommended).toBe(false)
+    for (let i = 8; i < 12; i++) monitor.observeFreshFrame(geometrySheet(i, 'diagonal'), 310_000 + i * 500, i)
+    expect(monitor.observeFreshFrame(geometrySheet(12, 'diagonal'), 316_000, 12)?.captureRecommended).toBe(true)
+  })
+
+  it('keeps weak connected ink at the very edge and sparse interior marks out of the noise exception', () => {
+    const monitor = new DocumentFrameMonitor()
+    for (let i = 0; i < 4; i++) monitor.observeFreshFrame(geometrySheet(i), i * 500, i)
+    for (const points of [[80, 81, 82, 83], [4521, 5020, 5115, 7117]]) {
+      const update = geometrySheet(4)
+      for (const pos of points) update.contentFingerprint!.pixels[pos] -= 30
+      expect(monitor.matchesStableFrame(update, 1600, 4, 'submission')).toBe(false)
+    }
+  })
+
+  it.each(['diagonal', 'minus', 'decimal', 'correction', 'shadow', 'turn'] as const)(
+    'keeps a real %s distinct from camera noise through the pre-submit check', edit => {
+      const monitor = new DocumentFrameMonitor()
+      for (let i = 0; i < 4; i++) monitor.observeFreshFrame(geometrySheet(i), i * 500, i)
+      const prior = geometrySheet(3)
+      monitor.markCaptured(prior.fingerprint, 1500, prior.contentFingerprint)
+      const updated = geometrySheet(4, edit)
+      expect(monitor.matchesStableFrame(updated, 1600, 4, 'submission')).toBe(false)
+      expect(monitor.matchesCapturedPage(updated)).toBe(false)
+      const moving = monitor.observeFreshFrame(updated, 2000, 4)
+      expect(moving?.state).not.toBe('stable')
+      expect(moving?.captureRecommended).toBe(false)
+      if (edit === 'shadow' || edit === 'turn') return
+      for (let i = 5; i < 8; i++) monitor.observeFreshFrame(geometrySheet(i, edit), i * 500, i)
+      expect(monitor.observeFreshFrame(geometrySheet(8, edit), 17_000, 8)?.captureRecommended).toBe(true)
+    }
+  )
+
   it('accepts only a fresh clear draft matching the last stable sample', () => {
     const monitor = new DocumentFrameMonitor({ stableSamples: 2 })
     const clear = syntheticPage(0, 0)

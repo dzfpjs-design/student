@@ -1,3 +1,7 @@
+import { measureDocumentPaper, type DocumentPaperMeter } from './documentPaperMeter'
+
+export type { DocumentPaperMeter }
+
 export type DocumentFrameState = 'no_page' | 'stabilizing' | 'scene_motion' | 'occluded' | 'page_changed' | 'stable'
 
 export type DocumentContentFingerprint = { width: number; height: number; pixels: Uint8Array }
@@ -10,6 +14,7 @@ export type DocumentFrameFeatures = {
   paperRatio: number
   dimPaperWithInk?: boolean
   inkRegions?: DocumentInkRegions
+  paperMeter?: DocumentPaperMeter
   skinRatio: number
   fingerprint: Uint8Array
   contentFingerprint?: DocumentContentFingerprint
@@ -98,7 +103,8 @@ export class DocumentFrameMonitor {
     } else if (motionScore >= PAGE_MOVEMENT_THRESHOLD) {
       next = this.lastCapturedFingerprint ? 'page_changed' : 'stabilizing'
       this.stableCount = 1
-    } else if (contentMoving) {
+    } else if (contentMoving && !(motionScore < 2
+      && onlyEdgeNoise(features.contentFingerprint, this.previous?.contentFingerprint))) {
       next = 'scene_motion'
       this.stableCount = 0
     } else if (motionScore <= this.options.stableMotionThreshold && features.skinRatio < 0.1) {
@@ -114,16 +120,12 @@ export class DocumentFrameMonitor {
       contentFingerprint: copyContent(features.contentFingerprint) }
     this.previousObservedAt = observedAt
     const elapsed = this.lastCaptureAt === null ? Number.POSITIVE_INFINITY : observedAt - this.lastCaptureAt
-    const changedSinceCapture = this.lastCapturedFingerprint !== null && (
-      features.contentFingerprint && this.lastCapturedContent
-        ? contentChanged(features.contentFingerprint, this.lastCapturedContent)
-        : capturedDifference >= 3.5)
     const captureRecommended = next === 'stable' && this.canCaptureAt(observedAt)
-      && (!this.unconfirmedContent || contentChanged(features.contentFingerprint, this.unconfirmedContent)) && (
-      this.lastCapturedFingerprint === null
-      || changedSinceCapture
-      || elapsed >= this.options.refreshCaptureIntervalMs
-    )
+      && (!this.unconfirmedContent || needsNewCapture(features.contentFingerprint, this.unconfirmedContent))
+      && (this.lastCapturedFingerprint === null || elapsed >= this.options.refreshCaptureIntervalMs
+        || (features.contentFingerprint && this.lastCapturedContent
+          ? needsNewCapture(features.contentFingerprint, this.lastCapturedContent, capturedDifference)
+          : capturedDifference >= 3.5))
     return {
       state: next,
       confidence: confidenceFor(next, features, motionScore),
@@ -160,7 +162,8 @@ export class DocumentFrameMonitor {
 
   // Compare the exact frame about to be submitted with the latest stable
   // sampling frame, not the last OCR capture (which may predate the draft).
-  matchesStableFrame(features: DocumentFrameFeatures, observedAt: number, frameToken: number | null, allowCurrentFrame = false): boolean {
+  matchesStableFrame(features: DocumentFrameFeatures, observedAt: number, frameToken: number | null,
+    allowCurrentFrame: boolean | 'submission' = false): boolean {
     const previous = this.previous
     if (this.state !== 'stable' || !previous || this.previousObservedAt === null
       || !Number.isFinite(observedAt) || observedAt < this.previousObservedAt
@@ -171,8 +174,13 @@ export class DocumentFrameMonitor {
       || features.paperRatio < .1 || features.brightness < 28 || features.skinRatio >= .1
       || !hasVisibleDocumentInkOrContrast(features)
       || !features.contentFingerprint || !previous.contentFingerprint) return false
-    return fingerprintDistance(features.fingerprint, previous.fingerprint) <= this.options.stableMotionThreshold
-      && !contentChanged(features.contentFingerprint, previous.contentFingerprint)
+    const motion = fingerprintDistance(features.fingerprint, previous.fingerprint)
+    // The renderer may resample the same camera frame through a second canvas
+    // before OCR. Never grant this tolerance to a result or page identity check.
+    return motion <= this.options.stableMotionThreshold
+      && (!contentChanged(features.contentFingerprint, previous.contentFingerprint)
+        || (allowCurrentFrame === 'submission' && motion < 2
+          && onlyEdgeNoise(features.contentFingerprint, previous.contentFingerprint)))
   }
 
   /** Discard stability evidence after a pause or an extended loss of frames. */
@@ -287,6 +295,7 @@ export function extractDocumentFrameFeatures(image: Pick<ImageData, 'data' | 'wi
   // several regions. A single shadow edge or uniform dark background is
   // insufficient evidence to send a frame for recognition.
   const ink = documentInk(contentPixels, image.width, image.height, cellSamples, cellPaper)
+  const paperMeter = measureDocumentPaper(contentPixels, image, ink.regions)
   const dimPaperWithInk = paper < .1 * samples && dimNeutral >= .2 * samples && brightness >= 28
     && ink.distributed
   // Keep pixel positions: a minus sign or a 2-to-5 correction can have the
@@ -310,6 +319,7 @@ export function extractDocumentFrameFeatures(image: Pick<ImageData, 'data' | 'wi
     paperRatio: (paper + (dimPaperWithInk ? dimNeutral : 0)) / samples,
     dimPaperWithInk,
     inkRegions: ink.regions,
+    paperMeter,
     skinRatio: skin / samples,
     fingerprint,
     contentFingerprint: { width: image.width, height: image.height, pixels: smoothedContent }
@@ -421,6 +431,38 @@ function hasDistributedAlignmentAnchors(value: DocumentContentFingerprint): bool
     }
   }
   return false
+}
+
+function needsNewCapture(current: DocumentContentFingerprint | undefined, saved: DocumentContentFingerprint, motion = 0): boolean {
+  return contentChanged(current, saved) && !(motion < 2 && onlyEdgeNoise(current, saved))
+}
+
+// Only the outer ring is unfiltered by the 3x3 camera sampler. Scattered
+// speckles there can reset every observation on a motionless sheet. Preserve
+// every interior change, strong outlier and coherent stroke at the edge.
+function onlyEdgeNoise(a?: DocumentContentFingerprint, b?: DocumentContentFingerprint): boolean {
+  if (!a || !b || a.width !== b.width || a.height !== b.height) return false
+  const { width, height } = a
+  const limit = Math.floor((width + height - 2) / 10) // 5% of perimeter
+  if (limit < 4 || a.pixels.length !== width * height || b.pixels.length !== a.pixels.length) return false
+  let count = 0
+  for (let i = 0; i < a.pixels.length; i++) {
+    const delta = a.pixels[i] - b.pixels[i]
+    if (Math.abs(delta) < 24) continue
+    if (Math.abs(delta) >= 48 || ++count > limit) return false
+    const x = i % width, y = Math.floor(i / width)
+    if (x > 0 && y > 0 && x < width - 1 && y < height - 1) return false
+    // A short line or dot has at least two same-direction neighbours,
+    // even if the box-filtered pixels just inside the border are fainter.
+    let support = 0
+    for (let row = Math.max(0, y - 1); row <= Math.min(height - 1, y + 1); row++) {
+      for (let col = Math.max(0, x - 1); col <= Math.min(width - 1, x + 1); col++) {
+        const n = row * width + col
+        if (n !== i && Math.sign(delta) * (a.pixels[n] - b.pixels[n]) >= 12 && ++support >= 2) return false
+      }
+    }
+  }
+  return count >= 4 && hasDistributedAlignmentAnchors(a) && hasDistributedAlignmentAnchors(b)
 }
 
 export function contentChanged(left?: DocumentContentFingerprint | null, right?: DocumentContentFingerprint | null, minimumChangedPixels = 4): boolean {

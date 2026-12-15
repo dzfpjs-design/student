@@ -1,10 +1,18 @@
-import type { DocumentFrameFeatures } from './documentFrameMonitor'
+import type { DocumentFrameFeatures, DocumentPaperMeter } from './documentFrameMonitor'
 
 type Axis = 'exposureCompensation' | 'brightness'
-type Setting = { axis: Axis; original: number; current: number; requested?: number; increment: number; maximum: number; constraints: MediaTrackConstraints }
-export type ExposureEvent = 'unsupported' | 'adjusted' | 'ignored' | 'failed' | 'restored' | 'restore_failed' | 'manual_override'
+type Setting = {
+  axis: Axis; original: number; current: number; requested?: number; increment: number
+  minimum: number; maximum: number; constraints: MediaTrackConstraints
+}
+export type ExposureEvent = 'unsupported' | 'adjusted' | 'ignored' | 'failed' | 'restored' | 'restore_failed' | 'manual_override' | 'metered'
+export type PaperLight = 'dim' | 'balanced' | 'clipped' | 'uneven'
+export type PaperReading = {
+  paper_light: PaperLight; paper_luma: number; paper_clipping: number; paper_sharpness: number
+}
+type Details = Partial<PaperReading> & { exposure_axis?: Axis; exposure_reason?: 'timeout' | 'apply' | 'readback' | 'softened' | 'overshoot' }
 
-function controls(track: MediaStreamTrack): Setting | undefined {
+function controls(track: MediaStreamTrack, direction: number): Setting | undefined {
   if (!track.applyConstraints || !track.getCapabilities || !track.getSettings || !track.getConstraints) return
   const capabilities = track.getCapabilities() as Record<string, { min?: number; max?: number; step?: number }>
   const settings = track.getSettings() as Record<string, unknown>
@@ -14,55 +22,119 @@ function controls(track: MediaStreamTrack): Setting | undefined {
     const { min, max, step } = capabilities[axis] ?? {}
     const original = settings[axis]
     if (typeof original !== 'number' || min === undefined || max === undefined || ![min, max, original].every(Number.isFinite)
-        || original < min || original >= max || axis in constraints || constraints.advanced?.some(set => axis in set)) continue
+        || original < min || original > max || max <= min || axis in constraints || constraints.advanced?.some(set => axis in set)) continue
     const unit = axis === 'exposureCompensation' ? 1 : (max - min) / 8
     const increment = step && step > 0 ? Math.max(1, Math.floor(unit / step)) * step : unit
-    if (!(increment > 0 && increment <= unit * 2 && original + increment <= max)) continue
-    return { axis, original, current: original, increment, maximum: max, constraints }
+    if (!(increment > 0 && increment <= unit * 2 && original + direction * increment <= max && original + direction * increment >= min)) continue
+    return { axis, original, current: original, increment, minimum: min, maximum: max, constraints }
   }
 }
 
-/** Only attached to the verified, leased document camera. Changes stay on
- * its video track. Do not control a lamp, global webcam or OS preference. */
+function reading(meter: DocumentPaperMeter, scene: number): PaperReading {
+  const { paperLuma, clipping, sharpness } = meter
+  // A dark strip of print in an otherwise very bright field may be a cast
+  // shadow. Raising global gain there would wash out the rest of the sheet.
+  const light = paperLuma >= 235 && clipping >= .15 ? 'clipped'
+    : paperLuma < 150 ? scene > 175 || clipping >= .08 ? 'uneven' : 'dim' : 'balanced'
+  return { paper_light: light, paper_luma: Math.round(paperLuma),
+    paper_clipping: Math.round(clipping * 100), paper_sharpness: Math.round(sharpness * 100) }
+}
+
+export function paperExposureHint(value: PaperReading): string {
+  const light = { dim: '纸面偏暗，已自动提亮预览', clipped: '纸面有反光，请避免灯光直射',
+    uneven: '纸面明暗不均，请避开阴影', balanced: '纸面亮度合适' }[value.paper_light]
+  return value.paper_sharpness < 40 ? light + '，笔画可能模糊，请检查镜头和纸面距离' : light
+}
+
+/** Display only. Never feed display gain back to metering, page matching or evidence. */
+export function paperPreviewFilter(value?: PaperReading): string | undefined {
+  if (value?.paper_light !== 'dim') return
+  return 'brightness(' + Math.min(1.65, 175 / Math.max(1, value.paper_luma)).toFixed(2) + ')'
+}
+
+/** A fresh instance per leased camera. Measure again on reconnect, never reuse
+ * a previous device's setting. No changes to the lamp, OS, fps or shutter. */
 export class DocumentCameraExposure {
   private setting?: Setting
   private attempts = 0
-  private dim = 0
-  private bright = 0
+  private direction = 0
+  private samples = 0
+  private previous?: PaperReading
+  private baseline?: PaperReading
+  private lastReport = -Infinity
+  private lastReading?: PaperReading
+  private missing = 0
   private lastFrame = -Infinity
   private nextAt = 0
   private pending?: Promise<void>
   private restoring?: Promise<void>
   private closed = false
   private expired = false
+  private disabled = false
 
-  constructor(private readonly track: MediaStreamTrack, private readonly report: (event: ExposureEvent) => void) {}
+  constructor(private readonly track: MediaStreamTrack,
+    private readonly report: (event: ExposureEvent, details: Details) => void,
+    private readonly onReading?: (value?: PaperReading) => void) {}
 
   observe(frame: DocumentFrameFeatures, motion: number, now: number): void {
-    if (this.closed || this.pending || this.restoring || this.track.readyState !== 'live' || now < this.nextAt) return
-    if (now <= this.lastFrame || now - this.lastFrame > 1250) this.dim = this.bright = 0
-    this.lastFrame = now
-    const steady = motion <= 4.5 && frame.skinRatio < .22
-    // Require actual structure in the dark area. A covered lens, blank
-    // desktop, moving hand or single dark frame must not drive the hardware.
-    this.dim = steady && frame.brightness > 8 && frame.brightness < 45
-      && frame.inkRegions && frame.inkRegions.size >= 3 ? this.dim + 1 : 0
-    const bright = frame.brightness > 165 || frame.fingerprint.filter(value => value >= 245).length >= 6
-    this.bright = steady && bright ? this.bright + 1 : 0
-    if (this.setting && this.bright >= 4) {
-      this.nextAt = now + 30_000
-      void this.suspend()
-      return
+    if (this.closed || this.restoring || this.track.readyState !== 'live' || now < this.nextAt) return
+    const meter = frame.paperMeter
+    const current = meter && reading(meter, frame.brightness)
+    if (current) this.missing = 0
+    else if (++this.missing === 6 && this.lastReading) {
+      this.lastReading = undefined
+      this.onReading?.()
     }
-    if (this.dim < 4 || this.attempts >= 2) return
-    this.dim = 0
+    const steady = motion <= 4.5 && frame.skinRatio < .18 && frame.brightness > 8
+    // Only retain the old very-dark structured-page rescue when the meter
+    // cannot find enough stroke backgrounds. Never infer a bright page from
+    // the desk or a lamp in the border.
+    const fallback = !meter && frame.brightness < 45 && (frame.inkRegions?.size ?? 0) >= 3
+    const direction = current?.paper_light === 'dim' || fallback ? 1 : current?.paper_light === 'clipped' ? -1 : 0
+    if (!steady || (!current && !fallback) || now <= this.lastFrame || now - this.lastFrame > 1250 ||
+        direction !== this.direction || current?.paper_light !== this.previous?.paper_light ||
+        (current && this.previous && Math.abs(current.paper_luma - this.previous.paper_luma) > 16)) this.samples = 0
+    this.previous = current
+    this.lastFrame = now
+    this.direction = direction
+    if (!steady || (!current && !fallback) || ++this.samples < 4) return
+
+    if (current && (this.samples === 4 || now - this.lastReport >= 60_000)) {
+      const changed = !this.lastReading || current.paper_light !== this.lastReading.paper_light
+        || (current.paper_sharpness < 40) !== (this.lastReading.paper_sharpness < 40)
+        || Math.abs(current.paper_luma - this.lastReading.paper_luma) >= 12
+      if (changed || now - this.lastReport >= 60_000) {
+        this.lastReading = current
+        this.onReading?.(current)
+      }
+      if (changed || now - this.lastReport >= 60_000 || this.attempts && this.samples === 4) {
+        this.lastReport = now
+        this.report('metered', current)
+      }
+    }
+    if (this.pending || this.disabled) return
+    const setting = this.setting
+    if (setting) {
+      const softened = current && this.baseline && this.baseline.paper_sharpness >= 50
+        && current.paper_sharpness < 40 && this.baseline.paper_sharpness - current.paper_sharpness >= 18
+      if (softened || direction * (setting.current - setting.original) < 0) {
+        this.nextAt = now + 30_000
+        this.startRestore(softened ? 'softened' : 'overshoot')
+        return
+      }
+    }
+    if (!direction || this.attempts >= 2) return
+    this.samples = 0
     this.nextAt = now + 3500
     this.attempts++
-    this.pending = this.adjust().finally(() => { this.pending = undefined })
+    this.baseline = current
+    this.pending = this.adjust(direction).finally(() => { this.pending = undefined })
   }
 
-  private read(axis: Axis) {
-    return (this.track.getSettings() as Record<string, unknown>)[axis]
+  private read(axis: Axis): number {
+    const actual = (this.track.getSettings() as Record<string, unknown>)[axis]
+    if (typeof actual !== 'number' || !Number.isFinite(actual)) throw new Error('missing_readback')
+    return actual
   }
 
   private apply(setting: Setting, value: number) {
@@ -71,78 +143,102 @@ export class DocumentCameraExposure {
     ] } as MediaTrackConstraints)
   }
 
-  private async adjust(): Promise<void> {
+  private same(left: number, right: number) {
+    return Math.abs(left - right) <= 1e-6 * Math.max(1, Math.abs(right))
+  }
+
+  private manual() {
+    this.disabled = true
+    this.setting = undefined
+    this.report('manual_override', {})
+  }
+
+  private async adjust(direction: number): Promise<void> {
     try {
-      const setting = this.setting ?? controls(this.track)
-      if (!setting || setting.current + setting.increment > setting.maximum) {
-        if (!setting) this.report('unsupported')
-        this.attempts = 2
+      const setting = this.setting ?? controls(this.track, direction)
+      if (!setting) {
+        this.report('unsupported', {})
+        this.disabled = true
         return
       }
-      if (this.read(setting.axis) !== setting.current || (this.track.getSettings() as Record<string, unknown>).exposureMode === 'manual') {
-        this.setting = undefined
-        this.attempts = 2
-        this.report('manual_override')
+      const previous = setting.current
+      const requested = previous + setting.increment * direction
+      if (requested > setting.maximum || requested < setting.minimum) { this.attempts = 2; return }
+      if (!this.same(this.read(setting.axis), previous) || (this.track.getSettings() as Record<string, unknown>).exposureMode === 'manual') {
+        this.manual()
         return
       }
       this.setting = setting
-      const previous = setting.current
-      const requested = previous + setting.increment
-      // Remember the requested value in case the device accepted it but
-      // returned a transient settings error. Pause can still roll it back.
       setting.requested = requested
       await this.apply(setting, requested)
       if (this.expired) return
-      // Advanced constraints can resolve successfully but be ignored.
       const actual = this.read(setting.axis)
-      if (typeof actual !== 'number' || !Number.isFinite(actual)) throw new Error('missing_readback')
-      setting.current = actual
       setting.requested = undefined
-      if (actual <= previous) {
-        this.attempts = 2
-        this.report('ignored')
-      } else this.report('adjusted')
+      if (this.same(actual, previous)) {
+        this.disabled = true
+        this.report('ignored', { exposure_axis: setting.axis })
+      } else if (!this.same(actual, requested)) this.manual()
+      else {
+        setting.current = actual
+        this.report('adjusted', { exposure_axis: setting.axis })
+      }
     } catch {
-      this.attempts = 2
-      this.report('failed')
+      this.disabled = true
+      if (!this.expired) this.report('failed', { exposure_axis: this.setting?.axis })
     }
   }
 
-  /** Serialize restoration behind any in-flight adjustment. No frame is
-   * consumed on suspension, even if the driver is still acknowledging it. */
   suspend(): Promise<void> | undefined {
-    this.dim = this.bright = this.attempts = 0
+    this.nextAt = 0
+    this.lastFrame = -Infinity
+    this.previous = undefined
+    this.lastReading = undefined
+    this.missing = 0
+    this.onReading?.()
+    return this.startRestore()
+  }
+
+  private startRestore(reason?: 'overshoot' | 'softened'): Promise<void> | undefined {
+    this.samples = this.attempts = 0
+    this.baseline = undefined
     if (this.restoring) return this.restoring
     if (!this.setting && !this.pending) return
-    this.restoring = this.restore().finally(() => { this.restoring = undefined })
+    this.restoring = this.restore(reason).finally(() => { this.restoring = undefined })
     return this.restoring
   }
 
-  private async restore(): Promise<void> {
+  private async restore(reason?: 'overshoot' | 'softened'): Promise<void> {
+    let stage: Details['exposure_reason'] = 'readback'
     try {
       if (this.pending) await this.pending
       const setting = this.setting
       if (!setting || this.expired) return
       const current = this.read(setting.axis)
-      if (typeof current !== 'number') throw new Error('restore_unverified')
-      if (current !== setting.current && current !== setting.original && current !== setting.requested) {
-        this.report('manual_override')
-        this.setting = undefined
+      if ((this.track.getSettings() as Record<string, unknown>).exposureMode === 'manual' ||
+          ![setting.current, setting.original, setting.requested].some(v => v !== undefined && this.same(current, v))) {
+        this.manual()
         return
       }
-      if (current !== setting.original) await this.apply(setting, setting.original)
+      stage = 'apply'
+      if (!this.same(current, setting.original)) await this.apply(setting, setting.original)
       if (this.expired) return
-      // Remove our transient constraint as well as resetting its value. Some
-      // drivers return to factory defaults instead of the initial value.
-      await this.track.applyConstraints(setting.constraints)
+      // Clearing an ImageCapture constraint can itself reset the camera.
+      // Some drivers refuse to clear it. Verify the physical value either way.
+      try { await this.track.applyConstraints(setting.constraints) } catch { /* check actual value below */ }
       if (this.expired) return
-      if (this.read(setting.axis) !== setting.original) await this.apply(setting, setting.original)
+      stage = 'readback'
+      if (!this.same(this.read(setting.axis), setting.original)) {
+        stage = 'apply'
+        await this.apply(setting, setting.original)
+        stage = 'readback'
+      }
       if (this.expired) return
-      if (this.read(setting.axis) !== setting.original) throw new Error('restore_unverified')
+      if (!this.same(this.read(setting.axis), setting.original)) throw new Error('restore_unverified')
       this.setting = undefined
-      this.report('restored')
+      this.report('restored', { exposure_axis: setting.axis, exposure_reason: reason })
     } catch {
-      if (!this.expired) this.report('restore_failed')
+      this.disabled = true
+      if (!this.expired) this.report('restore_failed', { exposure_reason: stage, exposure_axis: this.setting?.axis })
     }
   }
 
@@ -151,9 +247,12 @@ export class DocumentCameraExposure {
     if (this.setting || this.pending || this.restoring) this.track.enabled = false
     const restoration = this.suspend()
     if (!restoration) return
-    // A faulty camera must never prevent privacy pause or lease release.
     return new Promise(resolve => {
-      const timer = window.setTimeout(() => { this.expired = true; this.report('restore_failed'); resolve() }, 900)
+      const timer = window.setTimeout(() => {
+        this.expired = true
+        this.report('restore_failed', { exposure_reason: 'timeout', exposure_axis: this.setting?.axis })
+        resolve()
+      }, 900)
       void restoration.then(() => { window.clearTimeout(timer); resolve() })
     })
   }

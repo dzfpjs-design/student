@@ -1,6 +1,7 @@
 import { webcrypto } from 'node:crypto'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { GeometryReview } from './GeometryReview'
 import { ParentAssistedPage } from './ParentAssistedPage'
 
 it('reads the per-child photo grant, persists the selected recipient and restores its switch on reopening', async () => {
@@ -25,6 +26,8 @@ it('reads the per-child photo grant, persists the selected recipient and restore
     return (path.includes('assisted-page-previews') ? {sessions:[]} : {items:[]}) as T
   }
   const view = render(<ParentAssistedPage child={child} request={request}/>)
+  expect(await screen.findByText('果果的题区照片复读 · 未开启')).toBeVisible()
+  expect(screen.queryByRole('checkbox')).toBeNull()
   click('核对纸面作业')
   const toggle = await screen.findByRole('checkbox',{name:/允许自动用题区照片复读/})
   expect(toggle).not.toBeChecked()
@@ -33,6 +36,8 @@ it('reads the per-child photo grant, persists the selected recipient and restore
   await waitFor(() => expect(toggle).toBeChecked())
   view.unmount()
   render(<ParentAssistedPage child={child} request={request}/>)
+  expect(await screen.findByText('果果的题区照片复读 · 已开启')).toBeVisible()
+  expect(screen.queryByRole('checkbox')).toBeNull()
   click('核对纸面作业')
   const restored = await screen.findByRole('checkbox',{name:/允许自动用题区照片复读/})
   expect(restored).toBeChecked()
@@ -130,7 +135,7 @@ it('confirms the paper, selects complementary frames, retries the same action an
     return { items: persisted ? [receipt] : [] } as T
   }
   const view = render(<ParentAssistedPage child={child} request={request}/>)
-  expect(seen).toHaveLength(0)
+  expect(seen).toEqual(['/v1/parent/children/grade-four/worksheet-photo-review'])
   click('核对纸面作业')
   fireEvent.click(await screen.findByRole('checkbox', { name: /左半页题目/ }))
   expect(screen.getByRole('checkbox', { name: /另一组题目/ })).toHaveAccessibleName(/请与已选记录核对是否同一面/)
@@ -352,4 +357,70 @@ it('offers a source-scoped preflight for a printed fragment without handwriting'
   expect(await screen.findByText(/印刷题文 · 工人已完成第一段路程/)).toBeVisible()
   click('取消')
   expect(calls).toEqual(['GET'])
+})
+
+const figure = {
+  figure_label: '图4-9', question_number: null, printed_conditions: ['两个正方形'],
+  marks: [{ kind: 'segment', origin: 'uncertain' }, { kind: 'partition', origin: 'possible_added' }],
+  visibility: 'readable', status: 'needs_review',
+}
+
+it('shows only reviewable geometry for the active child and hides it during or after withdrawal', async () => {
+  const setting = { child_id: child.child_id, enabled: true, available: true, recipient: '1'.repeat(64),
+    recipient_host: 'vision.example.org', model: 'deepseek-test', version: 'a'.repeat(32) }
+  let revoke!: () => void
+  async function request<T>(path: string, options?: RequestInit): Promise<T> {
+    if (path.endsWith('/worksheet-photo-review')) {
+      if (options?.method === 'PUT') {
+        await new Promise<void>(resolve => { revoke = resolve })
+        setting.enabled = false
+        setting.version = 'b'.repeat(32)
+      }
+      return { ...setting } as T
+    }
+    if (path.includes('session_id=')) return { items: [
+      { ...frame('one','预览记录'), geometry: [figure] },
+      { artifact_id: 'two', text: '正式记录', created_at: now, geometry: [{ ...figure, figure_label: '图4-10' }] },
+    ] } as T
+    if (path.endsWith('include_published=true')) return { sessions: [{ session_id: 's', started_at: now }] } as T
+    return { items: [] } as T
+  }
+  const view = render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  expect(await screen.findByText(/图4-9 · 图形可见/)).toBeVisible()
+  expect(screen.getByText(/图4-10 · 图形可见/)).toBeVisible()
+  const groups = screen.getAllByRole('group', {name:'图面线索待核对'})
+  expect(groups).toHaveLength(2)
+  expect(groups[0]).toHaveTextContent('题干条件 · 两个正方形')
+  expect(groups[0]).toHaveTextContent('可能后添 · 1 条分割线')
+  expect(groups[0]).toHaveTextContent('来源待核对 · 1 条线段')
+  expect(groups[0]).toHaveTextContent('无法判断谁画了线，不评分，也不更新掌握情况')
+  fireEvent.click(screen.getByRole('checkbox',{name:/预览记录/}))
+  fireEvent.click(screen.getByRole('checkbox',{name:/允许自动用题区照片复读/}))
+  expect(screen.queryByText(/图4-9/)).toBeNull()
+  await act(async () => revoke())
+  expect(await screen.findByText(/果果的题区照片复读 · 未开启/)).toBeVisible()
+  expect(await screen.findByRole('checkbox',{name:/预览记录/})).toBeChecked()
+  expect(screen.queryByText(/图4-9/)).toBeNull()
+  setting.enabled = true
+  view.rerender(<ParentAssistedPage child={{...child, child_id:'sibling', nickname:'另一位'}} request={request}/>)
+  expect(await screen.findByText(/未能核对题区照片复读设置/)).toBeVisible()
+  expect(screen.queryByText(/图4-9|vision.example.org|果果的题区照片复读/)).toBeNull()
+  expect(screen.queryByRole('checkbox',{name:/允许自动用题区照片复读/})).toBeNull()
+})
+
+it('excludes invalid, ambiguous and unfiltered figures or attributed strokes', () => {
+  const {rerender, container} = render(<GeometryReview geometry={null}/>)
+  for (const data of [
+    undefined, [null], [figure, figure], [{...figure, panel_sha256:'not-for-display'}],
+    [{...figure, status:'approved'}], [{...figure, visibility:'unreadable'}], [{...figure, figure_label:'原始文字'}],
+    [{...figure, question_number:'1'}], [{...figure, printed_conditions:['答案是三角形']}],
+    [{...figure, marks:[{kind:'segment', origin:'child'}]}],
+    [{...figure, marks:[{kind:'segment', origin:'uncertain', points:[[1, 2]]}]}],
+  ]) {
+    rerender(<GeometryReview geometry={data}/>)
+    expect(container).toBeEmptyDOMElement()
+  }
+  rerender(<GeometryReview geometry={[{...figure, visibility:'unreadable', marks:[], printed_conditions:[]}]}/>)
+  expect(screen.getByText(/图形看不清，请对照原卷/)).toBeVisible()
 })

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { requestParentLocal } from './api'
+import { GeometryReview } from './GeometryReview'
 import { bookSubjects } from './MistakeBookBrowse'
 import type { ChildProfile } from './types'
 
@@ -8,7 +9,7 @@ type Session = { session_id: string; started_at: string; status: string }
 type Preview = { preview_id: string; anchor_id: string; created_at: string; text: string; question_count: number
   printed_pair?: {previous_preview_id: string; question_count: number; recovered_numbers: number[]} }
 type FormalPage = { artifact_id: string; created_at: string; text: string | null }
-type PaperRecord = Preview | FormalPage
+type PaperRecord = (Preview | FormalPage) & { geometry?: unknown }
 const recordId = (record: PaperRecord) => 'artifact_id' in record ? record.artifact_id : record.preview_id
 type Helper = 'mother' | 'father' | 'guardian'
 type CloudReading = { status: 'agrees' | 'conflicts' | 'partial' | 'unreadable'; reading: string }
@@ -44,19 +45,20 @@ const helpers = { mother: '妈妈', father: '爸爸', guardian: '家长' }
 const time = (value: string): string => new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 
 // The path is part of the state so a previous child's or session's result never flashes during a new read.
-function useRead<T>(request: Request, path: string, revision = 0) {
-  const [result, setResult] = useState<{ path: string; revision: number; data?: T; failed?: boolean }>()
+function useRead<T>(request: Request, path: string, revision: string | number = 0) {
+  const [result, setResult] = useState<{ path: string; revision: string | number; data?: T; failed?: boolean }>()
   const [attempt, retry] = useState(0)
   useEffect(() => {
     if (!path) return
     const controller = new AbortController()
-    setResult(old => old?.path === path && old.data ? { path, revision, data: old.data } : { path, revision })
+    // Re-reading the same path under another permission must drop the old response immediately.
+    setResult(old => typeof revision !== 'string' && old?.path === path && old.data ? { path, revision, data: old.data } : { path, revision })
     void request<T>(path, { cache: 'no-store', signal: controller.signal })
       .then(data => { if (!controller.signal.aborted) setResult({ path, revision, data }) })
       .catch(() => { if (!controller.signal.aborted) setResult({ path, revision, failed: true }) })
     return () => controller.abort()
   }, [request, path, revision, attempt])
-  return { ...(result?.path === path ? result : {}), retry: () => retry(n => n + 1) }
+  return { ...(result?.path === path && (typeof revision !== 'string' || result.revision === revision) ? result : {}), retry: () => retry(n => n + 1) }
 }
 
 function Retry({ children, onClick }: { children: string; onClick: () => void }) {
@@ -411,12 +413,13 @@ async function actionId(childId: string, payload: object): Promise<string> {
   return [h.slice(0, 8), h.slice(8, 12), h.slice(12, 16), h.slice(16, 20), h.slice(20)].join('-')
 }
 
-function PageForm({ child, session, base, request, onSaved }: {
+function PageForm({ child, session, base, request, onSaved, photoScope }: {
+  photoScope: string
   child: ChildProfile; session: string; base: string; request: Request; onSaved: (page: string) => void
 }) {
   const [offsets, setOffsets] = useState([0])
   const offset = offsets[offsets.length - 1]
-  const frames = useRead<{ items: PaperRecord[]; has_more: boolean }>(request, `${base}/assisted-page-previews?session_id=${encodeURIComponent(session)}&offset=${offset}&include_published=true`)
+  const frames = useRead<{ items: PaperRecord[]; has_more: boolean }>(request, `${base}/assisted-page-previews?session_id=${encodeURIComponent(session)}&offset=${offset}&include_published=true`, photoScope)
   const [selected, setSelected] = useState<PaperRecord[]>([])
   const [subject, setSubject] = useState('')
   const [helper, setHelper] = useState<Helper>('guardian')
@@ -487,7 +490,8 @@ function PageForm({ child, session, base, request, onSaved }: {
             {!formal && frame.printed_pair && <small className="assisted-page-source">
               相邻画面题文对齐，合看有 {frame.printed_pair.question_count} 道完整题干。{!selected.length && '先选这条会一起选中前一张，可取消。'}
             </small>}
-            {otherAnchor && ' · 请与已选记录核对是否同一面'}<span className="assisted-page-excerpt">{frame.text?.trim() || '此记录暂无可读文字'}</span></span></label>
+            {otherAnchor && ' · 请与已选记录核对是否同一面'}<span className="assisted-page-excerpt">{frame.text?.trim() || '此记录暂无可读文字'}</span>
+            {photoScope && <GeometryReview geometry={frame.geometry}/>}</span></label>
         })}</div> : <p>此次作业还没有纸面文字记录。</p>}
       <div className="assisted-page-actions">
         {offsets.length > 1 && <button type="button" className="secondary-button" onClick={() => setOffsets(old => old.slice(0, -1))}>较新记录</button>}
@@ -553,18 +557,26 @@ type WorksheetPhotoSetting = {
   model: string | null; recipient: string | null; version: string
 }
 
-function WorksheetPhotoReview({child, request}: {child: ChildProfile; request: Request}) {
+function WorksheetPhotoReview({child, request, open, today}: {
+  child: ChildProfile; request: Request; open: boolean; today?: Session
+}) {
   const path = `/v1/parent/children/${encodeURIComponent(child.child_id)}/worksheet-photo-review`
   const [revision, setRevision] = useState(0)
-  const {data, failed, retry} = useRead<WorksheetPhotoSetting>(request, path, revision)
+  const {data, failed, retry} = useRead<WorksheetPhotoSetting>(request, path, `${open}-${revision}`)
   const [saved, setSaved] = useState<WorksheetPhotoSetting>()
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const active = useRef<AbortController | null>(null)
   useEffect(() => () => active.current?.abort(), [])
+  useEffect(() => { setSaved(undefined); setMessage('') }, [open])
   const state = saved ?? data
+  const inScope = state?.child_id === child.child_id && typeof state.enabled === 'boolean'
+    && typeof state.available === 'boolean' && typeof state.version === 'string' && /^(0|[a-f0-9]{32})$/.test(state.version)
+    && (!state.available || (typeof state.recipient === 'string' && /^[a-f0-9]{64}$/.test(state.recipient)
+      && typeof state.recipient_host === 'string' && !!state.recipient_host && typeof state.model === 'string' && !!state.model))
+  const enabled = !!(inScope && !busy && state.available && state.enabled && state.version !== '0')
   async function change() {
-    if (!state?.recipient || state.child_id !== child.child_id || active.current) return
+    if (!open || !inScope || !state.available || !state.recipient || active.current) return
     const controller = new AbortController()
     active.current = controller
     setBusy(true)
@@ -575,7 +587,8 @@ function WorksheetPhotoReview({child, request}: {child: ChildProfile; request: R
         method: 'PUT', signal: controller.signal,
         body: JSON.stringify({enabled: wanted, recipient: state.recipient, version: state.version}),
       })
-      if (result.child_id !== child.child_id || result.enabled !== wanted || result.recipient !== state.recipient) throw Error('scope')
+      if (result.child_id !== child.child_id || result.enabled !== wanted || result.recipient !== state.recipient || !result.available
+        || result.model !== state.model || result.recipient_host !== state.recipient_host || !/^[a-f0-9]{32}$/.test(result.version)) throw Error('scope')
       if (!controller.signal.aborted) setSaved(result)
     } catch {
       if (!controller.signal.aborted) {
@@ -588,21 +601,31 @@ function WorksheetPhotoReview({child, request}: {child: ChildProfile; request: R
       if (!controller.signal.aborted) setBusy(false)
     }
   }
-  return <section aria-label="作业题区照片复读">
-    <h4>作业题区照片复读</h4>
-    {failed && !saved ? <Retry onClick={retry}>未能读取纸面复读设置。</Retry> :
-      state?.child_id === child.child_id ? <>
-        <label><input type="checkbox" checked={state.enabled} disabled={busy || !state.available}
-          onChange={change}/>允许自动用题区照片复读这位孩子的作业</label>
-        {state.recipient_host && state.model && <p>接收服务　{state.recipient_host} · {state.model}</p>}
-        <p>{state.available ? '高拍仪会在作业时转正照片，遮去题区以外的内容和检测到的身份栏，再发送题文与笔迹的照片。开启一次即可，关闭后恢复已有墨迹复读设置。'
-          : '请在家长设置中启用 DeepSeek 视觉服务及云端识别，再开启照片复读。'}</p>
-      </> : <p role="status">正在读取照片复读设置…</p>}
-    {message && <p role="status">{message}</p>}
-  </section>
+  return <>
+    <section className="assisted-photo-setting" aria-label="作业题区照片复读">
+      {failed && !saved || (state && !inScope) ? <Retry onClick={retry}>未能核对题区照片复读设置。</Retry> :
+        inScope ? <>
+          <p className="photo-status" role="status" data-enabled={enabled}>
+            {child.nickname}的题区照片复读 · {busy ? '保存中…' : !state.available ? '服务不可用' : enabled ? '已开启' : '未开启'}
+          </p>
+          {open && <>
+            <label><input type="checkbox" checked={state.enabled && state.available} disabled={busy || !state.available}
+              onChange={change}/>允许自动用题区照片复读这位孩子的作业</label>
+            {state.recipient_host && state.model && <p>接收服务　{state.recipient_host} · {state.model}</p>}
+            <p>{state.available ? '高拍仪会转正照片，遮去题区以外的内容和检测到的身份栏，再发送题文、笔迹与几何图的照片。关闭后恢复已有墨迹复读设置。'
+              : '请在家长设置中启用 DeepSeek 视觉服务及云端识别，再开启照片复读。'}</p>
+          </>}
+        </> : <p role="status">正在读取照片复读设置…</p>}
+      {message && <p role="status">{message}</p>}
+    </section>
+    {open && <PageDesk child={child} request={request} today={today}
+      photoScope={enabled ? `${state.recipient}:${state.version}` : ''}/>}
+  </>
 }
 
-function PageDesk({ child, request, today }: { child: ChildProfile; request: Request; today?: Session }) {
+function PageDesk({ child, request, today, photoScope }: {
+  child: ChildProfile; request: Request; today?: Session; photoScope: string
+}) {
   const base = `/v1/parent/children/${encodeURIComponent(child.child_id)}/mistake-learning`
   const [revision, refresh] = useState(0)
   const sessions = useRead<{ sessions: Session[] }>(request, `${base}/assisted-page-previews?include_published=true`, revision)
@@ -634,11 +657,10 @@ function PageDesk({ child, request, today }: { child: ChildProfile; request: Req
     if (rect.top < 0 || rect.bottom > window.innerHeight) row.scrollIntoView({block:'center',behavior:'auto'})
   }, [page, receiptInScope, receipt.data])
   return <div className="assisted-page-desk" ref={desk}>
-    <WorksheetPhotoReview child={child} request={request}/>
     {sessions.failed && <Retry onClick={sessions.retry}>作业日期列表读取失败。</Retry>}
     {selectedSession ? <><label>选择作业日期<select value={selectedSession} onChange={e => setSession(e.target.value)}>
       {available.map(s => <option key={s.session_id} value={s.session_id}>{time(s.started_at)}{s.status === 'active' ? ' · 进行中' : ''}</option>)}</select></label>
-      <PageForm key={selectedSession} child={child} base={base} session={selectedSession} request={request} onSaved={id => { returnToLine.current = null; setPage(id); refresh(n => n + 1) }}/></>
+      <PageForm photoScope={photoScope} key={selectedSession} child={child} base={base} session={selectedSession} request={request} onSaved={id => { returnToLine.current = null; setPage(id); refresh(n => n + 1) }}/></>
     : sessions.data ? <p>还没有可录入的纸面作业。</p> : !sessions.failed && <p role="status">正在读取作业日期…</p>}
     <h4>已提交的纸面作业</h4>
     {history.failed ? <Retry onClick={history.retry}>入本记录读取失败。</Retry> : !history.data ? <p role="status">正在读取入本记录…</p> :
@@ -655,6 +677,6 @@ export function ParentAssistedPage({ child, today, request = requestParentLocal 
   const [open, setOpen] = useState(false)
   return <section className="parent-panel assisted-page-panel" aria-label="纸面作业入错题本">
     <h2>纸面作业入错题本</h2><button className="secondary-button" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? '收起纸面作业' : '核对纸面作业'}</button>
-    {open && <PageDesk key={child.child_id} child={child} today={today} request={request}/>}
+    <WorksheetPhotoReview key={child.child_id} child={child} today={today} request={request} open={open}/>
   </section>
 }

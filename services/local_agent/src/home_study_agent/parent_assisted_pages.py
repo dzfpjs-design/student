@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from .document_text_continuity import attach_text_continuity, stored_observation
 from .mistake_learning_intake import _digest, _now, insert_intake_card
-from .parent_paper_vision import add_paper_vision_readings
+from .parent_paper_vision import add_paper_vision_readings, add_page_geometry
 from .parent_handwriting_reviews import SCHEMA as HANDWRITING_REVIEW_SCHEMA, add_handwriting_reviews, write_handwriting_review
 
 
@@ -16,10 +16,13 @@ class AssistedPageError(ValueError):
 _FORMAL_PAGES = """WITH formal AS (
     SELECT a.artifact_id, a.child_id, a.session_id, a.created_at, a.extracted_text,
            json_extract(a.details_json,'$.local_pipeline.image_sha256') AS image_hash,
-           json_extract(a.details_json,'$.monitor_generation') AS generation
+           json_extract(a.details_json,'$.monitor_generation') AS generation,
+           a.client_action_id, json_extract(a.details_json,'$.monitor_capture_phase') AS phase,
+           json_extract(a.details_json,'$.monitor_frame_sha256') AS monitor_frame
     FROM document_page_revision r JOIN capture_artifact a
       ON a.artifact_id=r.artifact_id AND a.child_id=r.child_id AND a.session_id=r.session_id
     WHERE a.child_id=:child AND a.status='completed' AND a.artifact_type='document_ocr'
+      AND json_valid(a.details_json)
       AND coalesce(json_extract(a.details_json,'$.monitor_capture_kind'),'single_frame')='single_frame'
       AND length(json_extract(a.details_json,'$.local_pipeline.image_sha256'))=64) """
 
@@ -105,8 +108,11 @@ class ParentAssistedPages:
               partial_questions TEXT NOT NULL, written_response_candidates TEXT NOT NULL);
             """ + HANDWRITING_REVIEW_SCHEMA)
 
-    def previews(self, child, session, offset, include_published=False):
+    def previews(self, child, session, offset, include_published=False, vision=None):
         with self.database.connect() as c:
+            # The page, its local OCR and the current optical review grant must
+            # belong to the same read snapshot, including during a revocation.
+            c.execute('BEGIN')
             _child(c, child)
             params = {'child': child, 'offset': offset, 'session': session, 'include_published': include_published}
             if not session:
@@ -119,10 +125,13 @@ class ParentAssistedPages:
                 return {'sessions': [dict(r) for r in rows[:40]], 'has_more': len(rows) > 40}
             rows = c.execute(_FORMAL_PAGES + """
                 SELECT p.preview_id AS id,p.created_at,p.text,p.question_count,p.page_draft_json,
-                       p.frame_sha256,p.preview_id,NULL AS artifact_id
+                       p.frame_sha256,p.preview_id,NULL AS artifact_id,
+                       p.phase,p.client_action_id,p.monitor_generation
                 FROM document_ocr_preview p WHERE p.child_id=:child AND p.session_id=:session
                 UNION ALL
-                SELECT f.artifact_id,f.created_at,substr(f.extracted_text,1,500),NULL,NULL,NULL,NULL,f.artifact_id
+                SELECT f.artifact_id,f.created_at,substr(f.extracted_text,1,500),NULL,NULL,
+                       CASE WHEN f.monitor_frame=f.image_hash THEN f.image_hash END,NULL,f.artifact_id,
+                       f.phase,f.client_action_id,f.generation
                 FROM formal f WHERE :include_published AND f.session_id=:session
                 ORDER BY created_at DESC,id LIMIT 21 OFFSET :offset""", params).fetchall()
             items = []
@@ -134,6 +143,7 @@ class ParentAssistedPages:
                     item.update(preview_id=row['preview_id'], anchor_id=_anchor(row))
                 items.append(item)
             _suggest_complementary_previews(c, child, session, items)
+            add_page_geometry(c, child, session, rows[:20], items, vision)
             return {'items': items, 'has_more': len(rows) > 20}
 
     @staticmethod

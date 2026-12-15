@@ -40,28 +40,38 @@ export type DocumentCameraAutofocus = {
   error_code?: string
 }
 
-/** Prefer continuous autofocus and fall back to one hardware focus cycle. */
+function cameraFocusMode(track: MediaStreamTrack): string | null {
+  const { focusMode } = track.getSettings() as MediaTrackSettings & { focusMode?: string }
+  return typeof focusMode === 'string' && focusMode ? focusMode : null
+}
+
+/** Preserve explicit lens controls. A camera can default to manual without a manual constraint. */
 export async function configureDocumentCameraAutofocus(track: MediaStreamTrack): Promise<DocumentCameraAutofocus> {
-  const capabilities = typeof track.getCapabilities === 'function'
-    ? track.getCapabilities() as MediaTrackCapabilities & Record<string, unknown>
-    : {} as MediaTrackCapabilities & Record<string, unknown>
-  const modes = stringList(capabilities.focusMode)
-  const requestedMode = modes.includes('continuous') ? 'continuous' : modes.includes('single-shot') ? 'single-shot' : null
-  const currentMode = (track.getSettings() as MediaTrackSettings & Record<string, unknown>).focusMode
-  if (!requestedMode || typeof track.applyConstraints !== 'function') {
-    return { exposed: modes.length > 0, applied: false, requested_mode: null, active_mode: typeof currentMode === 'string' ? currentMode : null }
-  }
+  const result: DocumentCameraAutofocus = { exposed: false, applied: false, requested_mode: null, active_mode: null }
   try {
-    await track.applyConstraints({ advanced: [{ focusMode: requestedMode }] } as unknown as MediaTrackConstraints)
-    const activeMode = (track.getSettings() as MediaTrackSettings & Record<string, unknown>).focusMode
-    return { exposed: true, applied: true, requested_mode: requestedMode, active_mode: typeof activeMode === 'string' ? activeMode : requestedMode }
+    const capabilities = track.getCapabilities?.() as (MediaTrackCapabilities & { focusMode?: string[] }) | undefined
+    const modes = stringList(capabilities?.focusMode)
+    result.exposed = modes.length > 0
+    result.active_mode = cameraFocusMode(track)
+    const requestedMode = modes.includes('continuous') ? 'continuous' : modes.includes('single-shot') ? 'single-shot' : null
+    if (!requestedMode || result.active_mode === 'continuous' || typeof track.applyConstraints !== 'function') return result
+
+    const constraints = track.getConstraints?.() ?? {}
+    const advanced = constraints.advanced ?? []
+    if ([constraints, ...advanced].some((entry) => 'focusMode' in entry || 'focusDistance' in entry)) return result
+
+    result.requested_mode = requestedMode
+    const focus: MediaTrackConstraintSet & { focusMode: string } = { focusMode: requestedMode }
+    await track.applyConstraints({ ...constraints, advanced: [...advanced, focus] })
+    // Chromium may silently skip an advanced constraint even when the promise resolves.
+    result.active_mode = null
+    result.active_mode = cameraFocusMode(track)
+    result.applied = result.active_mode === requestedMode
+    if (!result.applied) result.error_code = result.active_mode ? 'AUTOFOCUS_IGNORED' : 'AUTOFOCUS_UNVERIFIED'
   } catch (cause) {
-    return {
-      exposed: true, applied: false, requested_mode: requestedMode,
-      active_mode: typeof currentMode === 'string' ? currentMode : null,
-      error_code: cause instanceof Error ? cause.name || 'AUTOFOCUS_CONSTRAINT_FAILED' : 'AUTOFOCUS_CONSTRAINT_FAILED'
-    }
+    result.error_code = cause instanceof Error && cause.name ? cause.name : 'AUTOFOCUS_CONSTRAINT_FAILED'
   }
+  return result
 }
 
 export async function mediaDeviceInfoHash(device: Pick<MediaDeviceInfo, 'deviceId' | 'groupId' | 'label'>): Promise<string> {

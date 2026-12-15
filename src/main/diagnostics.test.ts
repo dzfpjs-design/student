@@ -518,3 +518,9 @@ describe('diagnostic recorder', () => {
   })
 
 })
+
+it('records bounded worksheet metering and no page payload', () => {
+  const measured = { exposure_status: 'metered', paper_light: 'dim', paper_luma: 118, paper_clipping: 0, paper_sharpness: 59 }
+  expect(sanitizeDiagnosticValue({...measured, paper_pixels: 'raw'})).toEqual(measured)
+  expect(sanitizeDiagnosticValue({ paper_light: 'sensitive', paper_sharpness: 101, paper_luma: -1, paper_clipping: 999 })).toEqual({})
+})

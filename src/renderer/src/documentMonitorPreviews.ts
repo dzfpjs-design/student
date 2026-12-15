@@ -446,6 +446,8 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
       reviewing.current = { capture, previewId: saved.preview_id }
       pending.current = null
       attempt.state = 'saved'
+      // A later cloud response augments this same row, it is not a second save.
+      previewDiagnostic('saved', attempt.at, saved.question_count)
       acknowledgeRegisteredPreview(pageEpoch.current, attempt, saved)
       historyWriteVersion.current += 1
       setHistory(previous => previous.scope === owner.scope ? { ...previous,

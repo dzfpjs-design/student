@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from . import document_vision_regions as regions
+from . import document_vision_regions as regions, worksheet_geometry
 from .document_page_question_inventory import inventory_page_questions
 from .local_ocr import text_geometry
 from .worksheet_photo_gaps import find_missing_rows, mask_known_ink
@@ -34,15 +34,23 @@ class WorksheetPhoto:
     material_key: str
     gate_version: str = GATE
     isolated_gaps: tuple = field(default_factory=tuple, repr=False)
+    diagrams: tuple = field(default_factory=tuple, repr=False)
+
+
+def has_geometry_candidate(review_result: dict) -> bool:
+    return worksheet_geometry.has_geometry_candidate(review_result)
 
 
 def readback(result):
     """Prepare a decoded receipt for display without changing the archived response."""
     if (result.get('privacy') or {}).get('gate_version') == GATE:
+        worksheet_geometry.clean_receipt(result)
         for row in (result.get('region_review') or {}).get('rows', []):
             if (isinstance(row, dict) and row.get('role') == 'unread'
                     and row.get('reading_basis') != 'isolated_photo_and_local_ink'):
                 row.update(reading='', status='unreadable', visibility='unreadable')
+    elif isinstance(result.get('region_review'), dict):
+        result['region_review'].pop('geometry', None)
     return result
 
 
@@ -79,6 +87,8 @@ def _targets(lines, geometry, works, printed, private):
         if i in private:
             continue
         value = line['text'].strip()
+        if worksheet_geometry.caption(value):
+            continue
         poly = np.asarray(mapping['ocr_polygon'])
         x,y = np.min(poly,axis=0).tolist()
         u,v = np.max(poly,axis=0).tolist()
@@ -111,7 +121,7 @@ def _targets(lines, geometry, works, printed, private):
     return sorted(candidates,key=lambda row:(row['prepared_region']['y'],row['prepared_region']['x']))
 
 
-def prepare(raw, result, names, result_hash, *, detect=None):
+def prepare(raw, result, names, result_hash, *, detect=None, diagram_gate=None):
     from .document_vision import MAX_FRAME_PIXELS, MAX_FRAME_BYTES, DocumentVisionError
     if (not 0<len(raw)<=MAX_FRAME_BYTES or
             result.get('quality',{}).get('orientation_evidence',{}).get('ambiguous') is not False):
@@ -153,6 +163,9 @@ def prepare(raw, result, names, result_hash, *, detect=None):
         rows=[r for r in rows if r['line_index'] in keep]
     if extra:
         rows=sorted(rows+extra[:32-len(rows)],key=lambda r:(r['prepared_region']['y'],r['prepared_region']['x']))
+    panels = ()
+    if diagram_gate is not None and has_geometry_candidate(result):
+        panels = worksheet_geometry.locate(raw, frame, geo, lines, private, rows, names, diagram_gate)
     strips=[]
     isolated_gaps=[]
     for slot, r in enumerate(rows, 1):
@@ -201,6 +214,7 @@ def prepare(raw, result, names, result_hash, *, detect=None):
             canvas[top:top+h,82+dx:82+dx+v]=s
         cv2.putText(canvas,f'[{slot}]',(3,y+rowheight//2+8),cv2.FONT_HERSHEY_SIMPLEX,.78,0,2,cv2.LINE_AA)
         y+=rowheight+8
+    canvas=worksheet_geometry.append_panels(canvas,panels)
     scale=min(1.,math.sqrt(3_200_000/canvas.size))
     if scale<1:
         canvas=cv2.resize(canvas,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
@@ -215,5 +229,7 @@ def prepare(raw, result, names, result_hash, *, detect=None):
         _,ink=cv2.threshold(small,0,255,cv2.THRESH_BINARY_INV|cv2.THRESH_OTSU)
         signature.update(small.shape[1].to_bytes(2,'big'))
         signature.update(np.packbits(ink>0).tobytes())
+    for panel in panels:
+        signature.update(panel.digest.encode('ascii'))
     material=signature.hexdigest()
-    return WorksheetPhoto(jpeg.tobytes(),tuple(rows),digest,result_hash,rows_total-len(rows),material,isolated_gaps=tuple(isolated_gaps))
+    return WorksheetPhoto(jpeg.tobytes(),tuple(rows),digest,result_hash,rows_total-len(rows),material,isolated_gaps=tuple(isolated_gaps),diagrams=panels)

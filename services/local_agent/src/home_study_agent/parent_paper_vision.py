@@ -2,8 +2,107 @@
 from hashlib import sha256
 import json
 import math
-from .worksheet_photo import GATE as PHOTO_GATE
+import re
+from .worksheet_photo import GATE as PHOTO_GATE, readback as photo_readback
+from .worksheet_photo_consent import photo_consent_signature
 from .document_vision_regions import transcription_key
+
+
+def _review_figures(capture, job, receipt, revision, model):
+    """Project only the reviewable fields of a source-bound worksheet photo."""
+    cloud = json.loads(receipt['result_json'])
+    privacy, review = cloud['privacy'], cloud['region_review']
+    if (cloud['request_id'] != receipt['request_id'] or cloud['model'] != model
+            or cloud['status'] != 'needs_review' or cloud['can_judge_correctness'] is not False
+            or cloud['can_update_mastery'] is not False or not review.get('geometry')
+            or privacy['gate_version'] != PHOTO_GATE or privacy['uploaded'] != 'worksheet_photo_regions'
+            or privacy['consent_revision'] != revision or privacy['original_frame_uploaded'] is not False
+            or privacy['raw_image_stored'] is not False or privacy['video_uploaded'] is not False
+            or privacy['transmission_attempted'] is not True or privacy['provider_response_received'] is not True
+            or not re.fullmatch('[a-f0-9]{64}', receipt['photo_material'] or '')):
+        return []
+    frame = capture['frame_sha256']
+    if (not isinstance(frame, str) or len(frame) != 64 or review['source_frame_sha256'] != frame
+            or job['image_hash'] != frame or job['monitor_generation'] != capture['monitor_generation']
+            or job['artifact_id'] != capture['artifact_id']):
+        return []
+    # A preview signs its exact stored JSON; a published OCR signs sorted JSON.
+    encoded = job['result_json']
+    source = json.loads(encoded)
+    if capture['artifact_id']:
+        encoded = json.dumps(source, sort_keys=True)
+    if (sha256(encoded.encode()).hexdigest() != review['source_ocr_sha256']
+            or source['text_geometry']['frame_sha256'] != frame):
+        return []
+    figures = photo_readback(cloud)['region_review'].get('geometry', [])
+    out = []
+    for figure in figures:
+        slot = figure['printed_slot']
+        if type(slot) is not int or not 1 <= slot <= len(review['rows']):
+            return []
+        row = review['rows'][slot-1]
+        index = row['line_index']
+        if (row['role'] != 'printed' or type(index) is not int or not 0 <= index < len(source['lines'])
+                or source['lines'][index]['text'].strip() != row['local_text']
+                or row['frame_polygon'] != source['text_geometry']['lines'][index]['frame_polygon']):
+            return []
+        out.append({key: figure[key] for key in
+                    ('figure_label', 'question_number', 'printed_conditions', 'visibility', 'status')})
+        out[-1]['marks'] = [{'kind': m['kind'], 'origin': m['origin']} for m in figure['marks']]
+    return out
+
+
+def add_page_geometry(db, child, session, captures, items, vision):
+    """Batch lookup only displayed captures; geometry remains outside grading and card creation."""
+    if not vision or not captures:
+        return
+    revision = photo_consent_signature(db, child, vision)
+    if not isinstance(revision, str) or not re.fullmatch('[a-f0-9]{32}', revision):
+        return
+    # Drive lookups from the current page, using the child/request and OCR
+    # request indexes. Two successful attempts for one source are ambiguous.
+    roots = {}
+    for capture, item in zip(captures, items):
+        if (capture['phase'] == 'homework_capture' and capture['frame_sha256']
+                and isinstance(capture['id'], str) and isinstance(capture['client_action_id'], str)
+                and type(capture['monitor_generation']) is int):
+            root = ('preview:' if capture['preview_id'] else 'artifact:') + capture['id']
+            roots[root] = (capture, item) if root not in roots else None
+    if not roots:
+        return
+    receipts = {}
+    for r in db.execute("""SELECT k.value AS root, v.request_id,v.photo_material,v.result_json
+            FROM json_each(?) k CROSS JOIN document_vision_request v
+            WHERE v.child_id=? AND v.request_id IN (k.value,k.value||':retry1',k.value||':retry2')
+            AND v.status='succeeded'""", (json.dumps(list(roots)), child)):
+        receipts[r['root']] = r if r['root'] not in receipts else None
+    wanted = {}
+    for root, receipt in receipts.items():
+        if receipt is not None and roots[root]:
+            capture, item = roots[root]
+            key = ('document-preview:' if capture['preview_id'] else 'pipeline:') + capture['client_action_id']
+            wanted[key] = (capture, item, receipt) if key not in wanted else None
+    if not wanted:
+        return
+    for job in db.execute("""SELECT j.request_id,j.artifact_id,j.monitor_generation,j.image_hash,j.result_json
+            FROM json_each(?) k CROSS JOIN ocr_job j WHERE j.request_id=k.value
+            AND j.child_id=? AND j.session_id=? AND j.status='completed'
+            AND EXISTS (SELECT 1 FROM daily_session s WHERE s.session_id=j.session_id AND s.child_id=j.child_id)
+            AND (j.artifact_id IS NULL OR NOT EXISTS (
+                SELECT 1 FROM ocr_job rival WHERE rival.child_id=j.child_id AND rival.artifact_id=j.artifact_id
+                AND rival.status='completed' AND rival.job_id<>j.job_id))""",
+            (json.dumps(list(wanted)), child, session)):
+        target = wanted[job['request_id']]
+        if not target:
+            continue
+        capture, item, receipt = target
+        try:
+            figures = _review_figures(capture, job, receipt, revision, vision.settings.document_vision_model)
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError):
+            # A corrupt optional receipt must not hide the local page history.
+            continue
+        if figures:
+            item['geometry'] = figures
 
 
 def _covers(outer, inner):

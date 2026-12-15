@@ -45,6 +45,71 @@ describe('bound media device selection', () => {
     expect(applyConstraints).toHaveBeenCalledWith({ advanced: [{ focusMode: 'continuous' }] })
   })
 
+  it('preserves previous camera constraints and does not refocus a continuous track', async () => {
+    const constraints = { width: { ideal: 1920 }, advanced: [{ exposureCompensation: 1 }] }
+    let focusMode = 'manual'
+    const applyConstraints = vi.fn(async () => { focusMode = 'continuous' })
+    const track = {
+      getCapabilities: () => ({ focusMode: ['continuous', 'single-shot'] }),
+      getConstraints: () => constraints, getSettings: () => ({ focusMode }), applyConstraints,
+    } as unknown as MediaStreamTrack
+    await configureDocumentCameraAutofocus(track)
+    expect(applyConstraints).toHaveBeenCalledWith({
+      width: { ideal: 1920 }, advanced: [{ exposureCompensation: 1 }, { focusMode: 'continuous' }],
+    })
+    expect(constraints.advanced).toHaveLength(1)
+    await expect(configureDocumentCameraAutofocus(track)).resolves.toMatchObject({
+      applied: false, requested_mode: null, active_mode: 'continuous',
+    })
+    expect(applyConstraints).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { focusMode: 'manual' },
+    { advanced: [{ focusMode: { exact: 'manual' } }] },
+    { focusMode: { ideal: ['manual'] } },
+    { focusDistance: 0 },
+    { advanced: [{ focusDistance: { ideal: 0.5 } }] },
+  ])('respects explicit focus constraints %o', async (constraints) => {
+    const applyConstraints = vi.fn()
+    const track = {
+      getCapabilities: () => ({ focusMode: ['continuous'] }), getSettings: () => ({ focusMode: 'manual' }),
+      getConstraints: () => constraints, applyConstraints,
+    } as unknown as MediaStreamTrack
+    await expect(configureDocumentCameraAutofocus(track)).resolves.toMatchObject({
+      applied: false, requested_mode: null, active_mode: 'manual',
+    })
+    expect(applyConstraints).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['manual', 'AUTOFOCUS_IGNORED'], [null, 'AUTOFOCUS_UNVERIFIED'],
+  ])('requires focus mode readback when the device reports %s', async (focusMode, errorCode) => {
+    const track = {
+      getCapabilities: () => ({ focusMode: ['single-shot'] }), getSettings: () => ({ focusMode }),
+      applyConstraints: vi.fn(),
+    } as unknown as MediaStreamTrack
+    await expect(configureDocumentCameraAutofocus(track)).resolves.toEqual({
+      exposed: true, applied: false, requested_mode: 'single-shot', active_mode: focusMode, error_code: errorCode,
+    })
+  })
+
+  it.each(['getCapabilities', 'getSettings', 'getConstraints', 'applyConstraints', 'readback'])(
+    'keeps camera startup alive when %s fails', async (stage) => {
+      const fail = () => { throw new TypeError('device details') }
+      const applyConstraints = vi.fn()
+      const track = {
+        getCapabilities: () => ({ focusMode: ['continuous'] }),
+        getSettings: vi.fn().mockReturnValueOnce({ focusMode: 'manual' }).mockImplementation(fail),
+        getConstraints: () => ({}), applyConstraints, ...(stage === 'readback' ? {} : { [stage]: fail }),
+      } as unknown as MediaStreamTrack
+      await expect(configureDocumentCameraAutofocus(track)).resolves.toMatchObject({
+        applied: false, error_code: 'TypeError',
+      })
+      if (stage !== 'readback') expect(applyConstraints).not.toHaveBeenCalled()
+    },
+  )
+
   it('leaves device-managed autofocus alone when Chromium does not expose focus controls', async () => {
     const applyConstraints = vi.fn()
     const track = { getCapabilities: () => ({}), getSettings: () => ({}), applyConstraints } as unknown as MediaStreamTrack

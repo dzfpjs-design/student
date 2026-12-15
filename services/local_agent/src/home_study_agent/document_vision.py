@@ -45,7 +45,7 @@ from .config import Settings, compatible_vision_base_url, dashscope_vision_base_
 from .cloud_privacy import sanitize_cloud_text, sensitive_categories
 from .database import Database
 from . import document_vision_regions as regions
-from . import worksheet_photo
+from . import worksheet_photo, worksheet_geometry
 from .worksheet_photo_consent import photo_consent_signature
 from .local_ocr.service import OcrEngine, RapidOcrEngine, _order_corners, _perspective_crop, _prepare_page, _rotate_page
 
@@ -203,7 +203,7 @@ class HomeworkVisionCapture:
         return cls(generation, lease)
 
 
-def needs_document_vision(artifact: dict) -> bool:
+def needs_document_vision(artifact: dict, *, include_diagram_hint: bool = True) -> bool:
     text = str(artifact.get('extracted_text') or '').strip()
     details = artifact.get('details') or {}
     review = details.get('manual_review') or {}
@@ -215,7 +215,7 @@ def needs_document_vision(artifact: dict) -> bool:
             or any('conflicting_local_transcription' in block.get('boundary_review_reasons', [])
                    or any(row.get('reading_conflict') is True for row in block.get('written_response_candidates', []))
                    for block in pipeline.get('question_blocks', []))
-            or bool(re.search(r'如图|下图|图中|看图', text)))
+            or (include_diagram_hint and bool(re.search(r'如图|下图|图中|看图', text))))
 
 
 @dataclass(frozen=True)
@@ -230,6 +230,7 @@ class PreviewVisionScope:
     job_id: str
     result_sha256: str
     page_token: str | None = None
+    capture_order: int | None = None
 
     def require_current(self, db):
         from .document_ocr_preview import DocumentOcrPreviewService
@@ -245,7 +246,7 @@ class PreviewVisionScope:
 
 
 def _preview_job(db, child_id, preview_id):
-    return db.execute("""SELECT p.*,j.job_id,j.result_json FROM document_ocr_preview p JOIN ocr_job j
+    return db.execute("""SELECT p.rowid AS capture_order,p.*,j.job_id,j.result_json FROM document_ocr_preview p JOIN ocr_job j
         ON j.request_id='document-preview:'||p.client_action_id AND j.child_id=p.child_id
         AND j.session_id=p.session_id AND j.monitor_generation=p.monitor_generation AND j.image_hash=p.frame_sha256
         WHERE p.child_id=? AND p.preview_id=? AND j.status='completed' AND j.result_json IS NOT NULL""",
@@ -254,7 +255,7 @@ def _preview_job(db, child_id, preview_id):
 
 def _preview_scope(row):
     return PreviewVisionScope(row['preview_id'],row['monitor_generation'],row['lease_id'],row['phase'],
-        row['frame_sha256'],row['session_id'],row['child_id'],row['job_id'],sha256(row['result_json'].encode()).hexdigest(),row['page_token'])
+        row['frame_sha256'],row['session_id'],row['child_id'],row['job_id'],sha256(row['result_json'].encode()).hexdigest(),row['page_token'],row['capture_order'])
 
 
 class _ProviderBlock(BaseModel):
@@ -733,8 +734,10 @@ class DocumentVisionService:
         self.database = database
         self._transport = transport
         self._gate = PageOnlySafetyGate(ocr_engine)
+        self._geometry_evidence = regions.RecentRegionSheets()
         self._preview_sheets = regions.RecentRegionSheets()
         from .document_visual_registration import register_cache
+        register_cache(database, self._geometry_evidence)
         register_cache(database, self._preview_sheets)
         with database.connect() as db:
             db.executescript("""
@@ -762,6 +765,7 @@ class DocumentVisionService:
             db.commit()
 
     def clear_pending_cloud_previews(self):
+        self._geometry_evidence.clear()
         self._preview_sheets.clear()
 
     def _endpoint(self) -> _VisionEndpoint | None:
@@ -824,10 +828,22 @@ class DocumentVisionService:
             if photo_revision:
                 ocr_hash = (homework_capture.result_sha256 if isinstance(homework_capture,PreviewVisionScope)
                             else sha256(json.dumps(review_result,sort_keys=True).encode()).hexdigest())
-                page = worksheet_photo.prepare(frame_bytes,review_result,names,ocr_hash,
-                                              detect=getattr(self._gate.ocr_engine,'detect_text_regions',None))
+                try:
+                    with self._gate._lock:
+                        page = worksheet_photo.prepare(frame_bytes,review_result,names,ocr_hash,
+                                                      detect=getattr(self._gate.ocr_engine,'detect_text_regions',None),
+                                                      diagram_gate=DiagramRegionGate(self._gate.ocr_engine))
+                except DocumentVisionError:
+                    raise
+                except Exception:
+                    # A failed optional crop must never widen the upload or
+                    # invalidate the local OCR result already obtained.
+                    raise DocumentVisionError('DOCUMENT_VISION_WORKSHEET_AREA_UNPROVEN') from None
         photo = isinstance(page,worksheet_photo.WorksheetPhoto)
-        if photo_only and not photo:
+        # A geometry-only artifact request has no reason to upload text rows
+        # if the bounded illustration could not be proven. Preview photo
+        # requests also serve ordinary text/ink readings without a diagram.
+        if photo_only and (not photo or isinstance(homework_capture, HomeworkVisionCapture) and not page.diagrams):
             raise DocumentVisionError('DOCUMENT_VISION_WORKSHEET_AREA_UNPROVEN')
         if photo:
             original_guard = still_allowed
@@ -846,6 +862,8 @@ class DocumentVisionService:
         image_bytes = page.jpeg if photo else page.png
         binding = (image_bytes + page.frame_sha256.encode() + page.source_ocr_sha256.encode() + json.dumps(page.rows,sort_keys=True).encode()
                    if isinstance(page,(regions.RegionSheet,worksheet_photo.WorksheetPhoto)) else image_bytes)
+        if photo and page.diagrams:
+            binding += b''.join(panel.digest.encode('ascii') for panel in page.diagrams)
         image_hash = sha256(binding).hexdigest()
         if photo:
             material = sha256(json.dumps([session_id,homework_capture.generation,homework_capture.lease_id,
@@ -922,8 +940,14 @@ class DocumentVisionService:
                     result["provenance"]["provider_model"] = snapshot
             self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
             self._check_still_allowed(still_allowed)
+            comparison = ()
+            if photo and page.diagrams:
+                comparison = worksheet_geometry.compare_ink(result['region_review'], page.diagrams, child_id,
+                                                            homework_capture, photo_revision, self._geometry_evidence)
             self._finish(child_id, request_id, result=result, session_id=session_id,
                          allowed=allowed, still_allowed=still_allowed, homework_capture=homework_capture)
+            for key, descriptor in comparison:
+                self._geometry_evidence.access(child_id, key, descriptor)
         except DocumentVisionError as error:
             error.gate_version = page.gate_version
             error.transmission_attempted = error.transmission_attempted or transmission_attempted
@@ -1351,7 +1375,7 @@ class DocumentVisionService:
         media = 'jpeg' if photo else 'png'
         pixels = page.jpeg if photo else page.png
         image = {"type": "image_url", "image_url": {"url": f"data:image/{media};base64," + base64.b64encode(pixels).decode("ascii")}}
-        prompt = (worksheet_photo.PROMPT if photo else regions.PROMPT if isinstance(page,regions.RegionSheet) else
+        prompt = (worksheet_photo.PROMPT + worksheet_geometry.prompt(page.diagrams) if photo else regions.PROMPT if isinstance(page,regions.RegionSheet) else
                   PROMPT + "\nJSON Schema:\n" + json.dumps(_ProviderPage.model_json_schema(), separators=(",", ":")))
         if isolated_gap:
             from .worksheet_gap_review import PROMPT as isolated_gap_prompt

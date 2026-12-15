@@ -91,6 +91,7 @@ describe('continuous document monitor device lifecycle', () => {
     clearVoiceCaptureContext()
     vi.useRealTimers()
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   })
 
   it('automatically opens for an active task and yields before manual capture', async () => {
@@ -939,7 +940,29 @@ describe('continuous document monitor device lifecycle', () => {
       }
     })
 
+    it('keeps small edge noise as capture history without binding the answer to a live question', async () => {
+      prepareWarmPreview()
+      features = { ...features, skinRatio: .01, paperRatio: .72 }
+      const review = vi.fn(), publish = vi.fn()
+      const proto = frameMonitor.DocumentFrameMonitor.prototype
+      const match = proto.matchesStableFrame
+      const check = vi.spyOn(proto, 'matchesStableFrame').mockImplementation(function(this: frameMonitor.DocumentFrameMonitor, ...args) {
+        return args[3] === true ? false : match.apply(this, args)
+      })
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" active childId="child"
+        localOcrPreviewPhase="homework_capture" onReviewRevision={review} onSavedRevision={publish} />) })
+      await advance(4500)
+      expect(check.mock.calls.filter(call => call[3] === 'submission')).toHaveLength(2)
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+      expect(review).not.toHaveBeenCalled()
+      expect(publish).not.toHaveBeenCalled()
+      expect(voiceCaptureReference('session', 'child').question_reference).toBeNull()
+    })
+
     it('saves new writing during slow cloud review and attaches the late result to the original row', async () => {
+      const diagnostic = vi.fn().mockResolvedValue(undefined)
+      vi.stubGlobal('desktop', {recordRendererDiagnostic: diagnostic})
+      const saves = () => diagnostic.mock.calls.filter(([entry]) => entry.event === 'document.preview.saved')
       const delayed = deferred<Awaited<ReturnType<typeof localApi.createDocumentMonitorPreview>>>()
       const preview = prepareWarmPreview().mockReturnValueOnce(delayed.promise)
         .mockResolvedValueOnce({ ...warmPreview, preview_id: 'new-writing', text: '新写的算式' })
@@ -955,6 +978,7 @@ describe('continuous document monitor device lifecycle', () => {
       history.mockResolvedValue({ items: [receipt] })
       await advance(5000)
       expect(view.getByText(warmPreview.text)).toBeTruthy()
+      expect(saves()).toHaveLength(1)
       expect(localApi.resolveDocumentMonitorPreview).not.toHaveBeenCalled()
       const pixels = new Uint8Array(64).fill(210)
       pixels.fill(70,20,40)
@@ -966,9 +990,13 @@ describe('continuous document monitor device lifecycle', () => {
       const newest = view.getByText('新写的算式').closest('details')!
       expect(view.getByLabelText('本机待核对预览').querySelector('details')).toBe(newest)
       await act(async () => { delayed.resolve({ ...receipt, cloud_vision_fallback: {
-        status: 'needs_review', region_review: { rows: [{ role: 'work', local_text: '8 + 4 = 13', reading:'8 - 4 = 13',
+        status: 'needs_review', privacy: {gate_version:'worksheet_photo_rows_v1', uploaded:'worksheet_photo_regions'},
+        region_review: { geometry:[{figure_label:'图4-9',question_number:3,printed_conditions:['两个正方形'],marks:[],visibility:'readable',status:'needs_review'}], rows: [{ role: 'work', local_text: '8 + 4 = 13', reading:'8 - 4 = 13',
         status:'conflicts', local_disputed: true }] }
       } }) })
+      expect(saves()).toHaveLength(2)
+      expect(first.textContent).toContain('图4-9')
+      expect(newest.textContent).not.toContain('图4-9')
       expect(first.querySelector('[aria-label="本次云端复读"]')).toBeTruthy()
       expect(newest.querySelector('[aria-label="本次云端复读"]')).toBeNull()
       expect(view.getByLabelText('本机待核对预览').querySelector('details')).toBe(newest)
