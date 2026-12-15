@@ -1271,6 +1271,28 @@ class AgentOrchestrator:
             and not control_targets.get('native_writing')
             and not tutor_playback_binding and not control_targets.get('pending_evaluation')
             and not self.agent_runtime.pending_child_reply(session_id))
+        # A numbered pointer alone never authorizes fetching today's latest
+        # OCR, a previous Tutor question, or a page captured after speech onset.
+        # An answer, field, or other live exercise keeps its existing owner.
+        from .document_voice_question import unbound_request
+        numbered_request = unbound_request(received_transcript) if voice_capture else None
+        page_clarification = bool(numbered_request and session['state'] in {'homework_capture', 'plan_review', 'study'}
+            and not voice_capture.get('local_recovery_only') and not voice_capture.get('activity_reference')
+            and not voice_capture.get('pending_evaluation_turn_id')
+            and not local_question and not selected_prompt and not pending_input_field
+            and not active_exam and not active_vocabulary and not mistake_focus
+            and not input_return_focus and not activity_speech_pending and not tutor_playback_binding
+            and not control_targets.get('native_writing') and not control_targets.get('tutor_check')
+            and not control_targets.get('learning_help') and not control_targets.get('pending_evaluation')
+            and not pure_speech_echo and not speech_echo_removed
+            and action.get('type') in {'none', 'ask_tutor', 'control_document_monitor', 'request_capture'}
+            and not action.get('local_only') and not self.agent_runtime.pending_child_reply(session_id))
+        if page_clarification:
+            cloud_planning_available = cloud_text_allowed = False
+            intent, response, action = ('pending_question_clarification', numbered_request, {
+                'type': 'none', 'source': 'numbered_page_clarification', 'local_only': True,
+                'cloud_transmission_allowed': False, 'mastery_update_allowed': False,
+                'independent_evidence': False})
         foreground_question = bool(diagnostic_input_binding
             and self.agent_runtime.captured_question(voice_capture or {}) ==
                 {'kind': 'diagnostic', 'binding': diagnostic_input_binding}
@@ -1313,7 +1335,7 @@ class AgentOrchestrator:
                                         for kind in ('content', 'games'))
         if (self.settings.agent_runtime_enabled
                 and not selected_prompt
-                and not explicit_exam_start
+                and not explicit_exam_start and not page_clarification
                 # A retained question is context, not the owner of a current
                 # reflection self-report or explicit reflection close command.
                 # These already have registered, stage-local save capabilities.

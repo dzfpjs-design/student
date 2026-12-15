@@ -1800,6 +1800,7 @@ export const localApi = {
   originalDocumentVoiceSource: (sessionId: string, turnId: string, signal?: AbortSignal): Promise<DocumentPageRevision & {
     source_voice_input_id: string; local_only: true; cloud_transmission_allowed: false; mastery_update_allowed: false;
     observed_question_selection?: 'page' | 'selected' | 'ambiguous' | 'unavailable'
+    observed_question_clarification?: { number: number; part?: number; example: boolean; reason: 'incomplete' | 'diagram' | 'multiple' | 'blocked' }
     selected_observed_question?: { number: number | null; question_text: string; occurrence_id: string }
     page_status: 'text_available' | 'empty' | 'blocked'
   }> => request(`/v1/sessions/${encodeURIComponent(sessionId)}/agent-turns/${encodeURIComponent(turnId)}/document-source`, { signal }),

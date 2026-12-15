@@ -151,29 +151,23 @@ def occurrence_supported(c, cache, child_id, revision_id, artifact_id, occurrenc
     return re.sub(r'\s+','',question).casefold() in re.sub(r'\s+','',page_text).casefold()
 
 
+_DIAGRAM = re.compile(
+    r'(?:如|见|[上下左右]|看|根据|观察)图(?!书)|图中|图示|图所示|'
+    r'\b(?:diagram|figure)\s+(?:below|above|shows)\b', re.IGNORECASE)
+
+
+def _numbered_headings(source, number):
+    from .document_page_question_inventory import _printed_number
+    return [line['text'] for line in source['result']['lines'] if _printed_number(line['text']) == number]
+
+
 def select_for_review(c, child_id, revision_id, artifact_id, transcript):
     from .document_page_question_inventory import printed_example_heading
-    from unicodedata import normalize
-    speech=normalize('NFKC',transcript or '')
-    numerals='0-9零〇一二两三四五六七八九十百'
-    digits=rf'[{numerals}]+'
-    pattern=rf'第\s*({digits})\s*(?:道|个)?\s*题|(?<!举)例\s*(?:题)?\s*({digits})(?![{numerals}])'
-    mentioned=[m[1] or m[2] for m in re.finditer(pattern,speech)]
-    points=bool(re.search(r'这(?:一)?(?:道|个)?题|那(?:一)?(?:道|个)题',speech))
-    if re.search(rf'第\s*{digits}\s*(?:小题|小问|问)',speech):
-        return 'ambiguous',None
-    if not mentioned and not points:
-        return 'page',None
-    if re.search(rf'{digits}\s*(?:、|和|与|到|至|及|跟|或)\s*(?:第|例)?\s*{digits}\s*(?:道)?题',speech):
-        return 'ambiguous',None
-    numbers=set()
-    for token in mentioned:
-        label=printed_example_heading('例'+token.replace('两','二'))
-        if not label:
-            return 'unavailable',None
-        numbers.add(label[0])
-    if len(numbers)>1:
-        return 'ambiguous',None
+    from .document_voice_question import locate
+    target = locate(transcript)
+    if target.scope not in {'pointed', 'numbered'}:
+        return target.scope, None
+    numbers = {target.number} if target.number else set()
     _,valid=verified_occurrences(c,revision_id,artifact_id,child_id)
     rows=[row for row in valid.values() if not numbers or row['number'] in numbers]
     if not numbers:
@@ -192,7 +186,45 @@ def select_for_review(c, child_id, revision_id, artifact_id, transcript):
                     return 'ambiguous',None
     if len(rows)!=1:
         return ('ambiguous' if rows else 'unavailable'),None
+    if _DIAGRAM.search(rows[0]['question_text']):
+        # The verified text region proves no relationship to a nearby diagram.
+        return 'unavailable', None
+    if target.number:
+        source = _local_source(c, revision_id, artifact_id, child_id)
+        if not source:
+            return 'unavailable', None
+        if len(_numbered_headings(source, target.number)) > 1:
+            return 'ambiguous', None
     return 'selected',{k:rows[0][k] for k in ('number','question_text','occurrence_id')}
+
+
+def clarification_for_review(c, child_id, revision_id, artifact_id, transcript, *, blocked):
+    """Hints for a refused selection. Neither OCR text nor an image leaves the reader."""
+    from .document_voice_question import locate
+    target = locate(transcript)
+    if not target.number:
+        return None
+    hint = dict(number=target.number, example=target.example, reason='incomplete')
+    if target.part:
+        hint['part'] = target.part
+    if blocked:
+        return {**hint, 'reason': 'blocked'}
+    try:
+        source = _local_source(c, revision_id, artifact_id, child_id)
+        if not source:
+            return hint
+        page = inventory_page_questions([source])
+        observed = [q['question_text'] for q in page['questions'] if q['number'] == target.number]
+        observed += [p['observed_text'] for p in page['partial_questions'] if p['number'] == target.number]
+        headings = _numbered_headings(source, target.number)
+        if len(observed) > 1 or len(headings) > 1:
+            hint['reason'] = 'multiple'
+        elif any(_DIAGRAM.search(text) for text in observed or headings):
+            hint['reason'] = 'diagram'
+    except (TypeError, ValueError, KeyError, IndexError, OverflowError):
+        # A damaged or legacy OCR receipt cannot establish a missing diagram.
+        pass
+    return hint
 
 
 def cloud_blocks_selected_review(c, fallback, selected, child_id, session_id):

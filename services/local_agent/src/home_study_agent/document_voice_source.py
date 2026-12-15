@@ -80,7 +80,7 @@ def read_for_turn(database, page_source_store, session_id, turn_id):
         details = json.loads(c.execute('SELECT details_json FROM capture_artifact WHERE artifact_id=?',
                                       (reference['binding']['artifact_id'],)).fetchone()[0])
         fallback = details.get('cloud_vision_fallback') or {}
-        from .observed_question_regions import cloud_blocks_selected_review, select_for_review
+        from .observed_question_regions import clarification_for_review, cloud_blocks_selected_review, select_for_review
         selection,selected=select_for_review(c,row['child_id'],result['revision_id'],result['artifact_id'],row['transcript'])
         blocked=cloud_blocks_selected_review(c,fallback,selected,row['child_id'],session_id)
         page_status = 'blocked' if blocked else 'text_available' if result['extracted_text'].strip() else 'empty'
@@ -90,6 +90,11 @@ def read_for_turn(database, page_source_store, session_id, turn_id):
             result['selected_observed_question']=selected
         if blocked and selection=='selected':
             result['observed_question_selection']='unavailable'
+        if result['observed_question_selection'] in {'unavailable', 'ambiguous'}:
+            hint = clarification_for_review(c, row['child_id'], result['revision_id'], result['artifact_id'],
+                                            row['transcript'], blocked=blocked)
+            if hint:
+                result['observed_question_clarification'] = hint
         result.pop('intervention', None)
         return {**result, 'local_only': True, 'cloud_transmission_allowed': False,
                 'mastery_update_allowed': False, 'source_voice_input_id': capture['voice_input_id'], 'page_status': page_status}

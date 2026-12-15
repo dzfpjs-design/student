@@ -1,3 +1,4 @@
+import { numberedPageVoiceRequest } from './numberedPageVoice'
 import { ChildReviewCourse, courseVoiceCommand, type CourseVoiceCommand } from './ReviewCourse'
 import type { PaperCapture } from './reviewCourseApi'
 import { AgentReplyText, createAgentReplyStore } from './AgentReplyText'
@@ -249,6 +250,23 @@ type RealtimeSpeechCapture = {
 }
 type RealtimeAdmissionOutcome = { record?: Awaited<ReturnType<typeof commandApi.admitRealtimeVoice>>; failed?: true }
 type RealtimeAdmissionAttempt = { utterance: string; capture: QwenRealtimeInputCapture; admission: Promise<RealtimeAdmissionOutcome>; handoff: RealtimeAdmissionHandoff }
+function documentQuestionClarification(page: Awaited<ReturnType<typeof localApi.originalDocumentVoiceSource>>): string {
+  const hint = page.observed_question_clarification
+  // The hint can name a spoken locator, never supply text to speak from the OCR.
+  const valid = (n: number) => Number.isInteger(n) && n > 0 && n <= 999
+  if (hint && valid(hint.number) && (hint.part === undefined || valid(hint.part)) && typeof hint.example === 'boolean') {
+    const main = hint.example ? `例${hint.number}` : `第${hint.number}题`
+    const label = hint.part ? `${main}第${hint.part}问` : main
+    if (page.page_status === 'blocked' || hint.reason === 'blocked') return `${label}的题面我暂时核对不了，你能把题干读给我听吗？`
+    if (hint.reason === 'multiple') return `${label}我还对不上原题，你能读一下这道题开头的几个字吗？`
+    if (hint.reason === 'diagram') return `${label}的图我还没看清，你能把图和题干一起露出来吗？`
+    if (hint.part) return `${label}的条件我还没看全，你能把题干和第${hint.part}问一起读给我听吗？`
+    return `${label}我还没读全，你能把题干读给我听吗？`
+  }
+  return page.observed_question_selection === 'ambiguous' ? '这页有几道题，你想讲哪一题？可以告诉我题号，或者读一下开头。'
+    : '我还没读全你说的那道题。可以把题目开头露出来，或者念给我听。'
+}
+
 function agentReplySpeechPolicy(turn: AgentTurn): AgentReplySpeechPolicy {
   const action = turn.action as AgentTurn['action'] & { local_only?: boolean; cloud_transmission_allowed?: boolean }
   return {
@@ -1981,7 +1999,8 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
     const message = evaluationRecovery.invalid ? LOCAL_RECOVERY_GUIDANCE
       : pendingRequestMessage ?? continuationMessage ?? agentWakeResumePrompt(workspace, agentRuntime, childName)
     setReply(message)
-    if (announce) speakReply('我在。', undefined, { localOnly: true })
+    if (announce) speakReply(pendingRequestMessage && !evaluationRecovery.invalid ? pendingRequestMessage : '我在。',
+      undefined, { localOnly: true })
   }
 
   const keepPendingEvaluation = (receipt: PendingEvaluationReceipt): void => {
@@ -3383,7 +3402,12 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
       let shouldSpeak = !native&&turn.action.suppress_speech !== true
       let completedByRuntime = false
       let followupOwnsContinuation = false
-      let documentQuestionNeedsClarification = false
+      let documentQuestionNeedsClarification = turn.action.source === 'numbered_page_clarification'
+      if (documentQuestionNeedsClarification) {
+        speechPolicy.localOnly = true
+        speechPolicy.skipPublicReplyProvider = true
+        speechPolicy.ordinaryResponseAllowed = false
+      }
       let partialDocumentInspection = false
       let documentCompletionResponse: string | undefined
       let clientToolResult: unknown = null
@@ -4681,8 +4705,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
               documentQuestionNeedsClarification = true
               speechPolicy.skipPublicReplyProvider = true
               speechPolicy.ordinaryResponseAllowed = false
-              response = selection === 'ambiguous' ? '这页有几道题，你想讲哪一题？可以告诉我题号，或者读一下开头。'
-                : '我还没读全你说的那道题。可以把题目开头露出来，或者念给我听。'
+              response = documentQuestionClarification(page)
               return { artifact_id: page.artifact_id, revision_id: page.revision_id, page_status: page.page_status,
                 observed_question_selection: selection, response_text: response }
             }
@@ -5560,6 +5583,14 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
             if(command && onCourseVoice?.(command))return true
             if(onMistakeWorkspaceVoice?.(mistakeWorkspaceVoiceCommand(transcript,wakeSettings?.wakeWord),
                 {transcript,voiceInputId,capturedAt:capture.capturedAt})===true)return true
+            if (learningSurfaceVisible && !tutorialOwnsSpeech && !voiceHandoffRef.current && voiceInputId
+                && ['homework_capture', 'plan_review', 'study'].includes(workspace.session.state)
+                && numberedPageVoiceRequest(transcript, capture)) {
+              // Claim before the native response is created. Reuse the admitted
+              // input ID and original binding rather than registering a new turn.
+              void submit(transcript, undefined, voiceInputId, undefined, false, null, capture.reference)
+              return true
+            }
             return claimMistakeCoachingVoice(capture.reference.mistake_learning,voiceInputId,transcript)
           }}
           onCurriculumTutor={receiveCurriculumTutor}

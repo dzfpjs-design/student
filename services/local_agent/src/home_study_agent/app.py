@@ -6665,6 +6665,13 @@ def _create_app_without_money_owner(
                                 and privacy_lifecycle.preferences()["cloud_model_text_allowed"])
 
                     try:
+                        # Preparation frames stay in the local OCR path unless
+                        # a vision route is actually configured. A camera lease
+                        # and text permission alone do not select a recipient.
+                        # The provider still rechecks scope, consent and any
+                        # worksheet-photo grant before using a configured route.
+                        if homework_capture is not None and not document_vision.configured:
+                            raise DocumentVisionError("DOCUMENT_VISION_NOT_CONFIGURED")
                         vision = await run_local(
                             document_vision.analyze_page, image_bytes,
                             child_id=artifact["child_id"], request_id=vision_request_id,

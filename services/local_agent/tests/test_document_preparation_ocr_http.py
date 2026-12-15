@@ -27,6 +27,7 @@ def test_preparation_local_ocr_is_durable_without_cloud_or_source_image(tmp_path
     cv2.putText(image,'12 plus 8', (55,140),cv2.FONT_HERSHEY_SIMPLEX,1.1,(0,0,0),2)
     ok,png=cv2.imencode('.png',image); assert ok
     with client_for(tmp_path, agent_runtime_enabled=True) as client:
+        assert not client.app.state.document_vision.configured
         sid,_=advance_to_study(client,child_id='child-primary-4')
         db=Database(tmp_path/'test.db')
         with db.connect() as c:
@@ -41,7 +42,19 @@ def test_preparation_local_ocr_is_durable_without_cloud_or_source_image(tmp_path
         with db.connect() as c:
             row=c.execute('SELECT local_path,details_json FROM capture_artifact WHERE artifact_id=?',(artifact['artifact_id'],)).fetchone()
             assert row['local_path'] is None
-            assert json.loads(row['details_json'])['monitor_capture_phase']==phase
+            details=json.loads(row['details_json'])
+            assert details['monitor_capture_phase']==phase
+            if phase=='homework_capture':
+                # The wide fixture requires review. Its blocked receipt must
+                # survive the save even though no image entered the provider.
+                fallback=details['cloud_vision_fallback']
+                assert fallback['status']=='blocked'
+                assert fallback['error_code']=='DOCUMENT_VISION_NOT_CONFIGURED'
+                assert fallback['privacy']['transmission_attempted'] is False
+                assert fallback['privacy']['original_frame_uploaded'] is False
+                assert fallback['privacy']['raw_image_stored'] is False
+            else:
+                assert 'cloud_vision_fallback' not in details
             assert c.execute('SELECT COUNT(*) FROM document_page_revision WHERE artifact_id=?',(artifact['artifact_id'],)).fetchone()[0]==1
     reopened=Database(tmp_path/'test.db'); reopened.initialize()
     with reopened.connect() as c:

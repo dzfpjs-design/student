@@ -301,3 +301,27 @@ it('classifies the exact real manual completion timeout using the existing close
  expect(classifyQwenRealtimeError('刚才的语音没有取得完整转写和保存回执，正在恢复连接；未确认的原话请重说。')).toBe('QWEN_REALTIME_INPUT_ACTIVITY_UNCONFIRMED')
  expect(classifyQwenRealtimeError('其他服务没有保存回执。')).toBe('QWEN_REALTIME_UNKNOWN')
 })
+
+it.each(['讲第七题', '小知，帮我讲一下第七题。', '第七题第二问', '第７题（２）怎么做？'])(
+  'reserves the admitted numbered request for the workspace without a second native answer: %s', async text => {
+    const { numberedPageVoiceRequest } = await import('./numberedPageVoice')
+    const consume = vi.fn((utterance: string, capture: unknown) => numberedPageVoiceRequest(utterance, capture as QwenRealtimeInputCapture))
+    const f = fixture(consume)
+    f.speech()
+    expect(f.manual.inputCommitted('worksheet-input')).toBe(true)
+    expect(await f.manual.inputCompleted('worksheet-input', text)).toBe(true)
+    expect(consume).toHaveBeenCalledWith(text, expect.objectContaining({source: 'accepted_onset'}), 'public-canonical')
+    expect(f.sent.some(event => event.type === 'response.create')).toBe(false)
+    expect(f.failed).not.toHaveBeenCalled()
+  })
+
+it('leaves the diagnostic answer with its existing native owner even when it sounds like a paper locator', async () => {
+  const { numberedPageVoiceRequest } = await import('./numberedPageVoice')
+  const currentAnswerTool = vi.fn(() => 'runtime_diagnostic_submit')
+  const f = fixture((text, capture) => numberedPageVoiceRequest(text, capture as QwenRealtimeInputCapture),
+    { question: {kind:'diagnostic', binding:{prompt_id:'prompt', item_version:'v1'}}, currentAnswerTool })
+  f.speech()
+  expect(f.manual.inputCommitted('worksheet-answer')).toBe(true)
+  await f.manual.inputCompleted('worksheet-answer', '第七题第二问')
+  expect(f.sent.find(event => event.type === 'response.create').response.instructions).toContain('runtime_diagnostic_submit')
+})

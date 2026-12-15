@@ -143,7 +143,8 @@ class RealtimeCapabilityTools:
         if not voice or voice['status'] != 'completed' or not voice['transcript'].strip():
             _fail('REALTIME_CAPABILITY_INPUT_NOT_ADMITTED')
         from .realtime_native_safety import native_input_blocked
-        if native_input_blocked(c,voice):_fail('REALTIME_CAPABILITY_INPUT_LOCAL_ONLY')
+        from .document_voice_question import already_claimed
+        if native_input_blocked(c,voice) or already_claimed(c,voice):_fail('REALTIME_CAPABILITY_INPUT_LOCAL_ONLY')
         capture=self.runtime.resolve_captured_voice(c,session_id=session_id,child_id=session['child_id'],
             voice_input_id=voice['voice_input_id'],transcript=voice['transcript'],page_source_store=self.page_source_store,
             _execution_turn_id=execution_turn_id)

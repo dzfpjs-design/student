@@ -21,12 +21,25 @@ import type { AgentTurn, DiagnosticItem, MistakeDialogue, SessionWorkspaceState,
 import type { ExamListeningState } from './examListeningDelivery'
 import type { PetMedia } from './petMedia'
 
+// These contracts inject the segmented transcript callback. The production
+// client selects native audio by default, which never mounts this fixture.
+vi.mock('./voiceCaptureMode', async (original) => {
+  const actual = await original<typeof import('./voiceCaptureMode')>()
+  return { ...actual, selectVoiceCaptureMode: (input: Parameters<typeof actual.selectVoiceCaptureMode>[0]) =>
+    actual.selectVoiceCaptureMode(input.realtimeConfigured ? input : { ...input, nativeDialogueRequired: false }) }
+})
+
+let nativeVoice: ComponentProps<typeof import('./QwenRealtimeVoiceInput').QwenRealtimeVoiceInput> | undefined
+vi.mock('./QwenRealtimeVoiceInput', async (original) => {
+  const actual = await original<typeof import('./QwenRealtimeVoiceInput')>()
+  return { ...actual, QwenRealtimeVoiceInput: (props: typeof nativeVoice) => { nativeVoice = props; return null } }
+})
+
 let microphone: ComponentProps<typeof LocalInputs.HandsFreeVoiceInput>
 vi.mock('./LocalInputs', async (original) => {
   const actual = await original<typeof import('./LocalInputs')>()
   return { ...actual, HandsFreeVoiceInput: (props: typeof microphone) => { microphone = props; return null }, VoiceInputButton: () => null }
 })
-vi.mock('./VoiceCalibrationPanel', () => ({ VoiceCalibrationPanel: () => null }))
 vi.mock('./ContinuousDocumentMonitor', () => ({ ContinuousDocumentMonitor: () => null }))
 vi.mock('./DocumentCameraCapture', () => ({ DocumentCameraCapture: () => null }))
 
@@ -137,6 +150,69 @@ describe('cross-activity voice journey contracts', () => {
     expect(localApi.completeAgentTurn).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'completed', undefined,
       expect.objectContaining({execution_receipt: expect.objectContaining({output:
         expect.objectContaining({observed_question_selection: selection})})}))
+  })
+
+  it.each([
+    ['incomplete', '第7题第2问的条件', '一起读给我听吗'],
+    ['diagram', '第7题第2问的图', '图和题干一起露出来吗'],
+    ['multiple', '第7题第2问', '开头的几个字吗'],
+    ['blocked', '第7题第2问', '核对不了'],
+  ] as const)('keeps the spoken main and subquestion for a %s clarification without opening a different exercise', async (reason, label, ask) => {
+    vi.mocked(localApi.agentTurn).mockResolvedValueOnce(pageReviewTurn())
+    vi.spyOn(localApi, 'originalDocumentVoiceSource').mockResolvedValue({
+      ...originalPage(), observed_question_selection: 'ambiguous',
+      observed_question_clarification: { number: 7, part: 2, example: false, reason }
+    })
+    await mount()
+    await requestFrozenPage('第七题第二问')
+    const reply = spoken().join(' ')
+    expect(reply).toContain(label)
+    expect(reply).toContain(ask)
+    expect(reply).not.toMatch(/哪一题|物体沿斜面运动/)
+    expect(localApi.saveSessionDraft).not.toHaveBeenCalledWith('voice-journey', 'study',
+      expect.objectContaining({tutor_ocr_review: expect.objectContaining({artifactId: 'original-artifact'})}))
+    expect(localApi.completeAgentTurn).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'completed', undefined,
+      expect.objectContaining({execution_receipt: expect.objectContaining({output:
+        expect.not.objectContaining({observed_question_clarification: expect.anything()})})}))
+  })
+
+  it('reuses one native input and its frozen binding for numbered help while leaving follow-ups and diagnostic answers alone', async () => {
+    vi.stubGlobal('desktop', ownedVoiceRuntimePolicyDesktop({ ...window.desktop, getQwenRealtimeSettings: async () => ({
+      configured: true, enabled: true, endpoint: 'synthetic-invalid', model: 'qwen3.8-omni-flash-realtime', voice: 'synthetic' }) }))
+    vi.stubGlobal('navigator', { mediaDevices: { enumerateDevices: vi.fn().mockResolvedValue([]) } })
+    const message = '第7题第2问的条件我还没看清，你能把题干和第2问一起读给我听吗？'
+    vi.mocked(localApi.agentTurn).mockResolvedValueOnce(turn({ type: 'none', source: 'numbered_page_clarification',
+      local_only: true, cloud_transmission_allowed: false }, message))
+    await mount()
+    await waitFor(() => expect(nativeVoice?.onWorkspaceInput).toBeTypeOf('function'))
+    const capture = {source:'accepted_onset' as const, sessionId:'voice-journey', reference:{child_id:'child-a'},
+      carryoverConfirmationId:null, localInputId:'manual-input', capturedAt: Date.now()}
+    const send = nativeVoice!.onWorkspaceInput!
+    expect(send('为什么要除以时间？', capture, 'free-follow-up')).toBe(false)
+    expect(send('第七题第二问', {...capture, reference:{...capture.reference,
+      question_reference:{kind:'diagnostic', binding:{prompt_id:'previous', item_version:'one'}}}}, 'answer')).toBe(false)
+    await act(async () => { expect(send('第七题第二问', capture, 'original-native-voice')).toBe(true) })
+    await waitFor(() => expect(spoken()).toContain(message))
+    expect(localApi.agentTurn).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(localApi.agentTurn).mock.calls[0][3]).toBe('original-native-voice')
+  })
+
+  it('keeps an unbound numbered request local and never dispatches an implicit recapture', async () => {
+    const text = '第7题第2问的条件我还没看清，你能把题干和第2问一起读给我听吗？'
+    vi.mocked(localApi.agentTurn).mockResolvedValueOnce(turn({ type: 'none', source: 'numbered_page_clarification',
+      local_only: true, cloud_transmission_allowed: false }, text))
+    const read = vi.spyOn(localApi, 'originalDocumentVoiceSource')
+    const events = vi.fn()
+    window.addEventListener('hsc-document-monitor-voice-action', events)
+    try {
+      await mount()
+      await requestFrozenPage('第七题第二问')
+      expect(spoken()).toContain(text)
+      expect(read).not.toHaveBeenCalled()
+      expect(events).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener('hsc-document-monitor-voice-action', events)
+    }
   })
 
   it('does not speak or replace study evidence when original page reading settles after unmount', async () => {
@@ -250,6 +326,7 @@ describe('cross-activity voice journey contracts', () => {
     current.drafts.study = { updated_at: new Date().toISOString(), payload: { question: recovery().question, tutor_request_recovery: recovery() } }
   }
   beforeEach(() => {
+    nativeVoice = undefined
     current = workspace()
     vi.stubGlobal('desktop', ownedVoiceRuntimePolicyDesktop({
       getWakeWordSettings: vi.fn(async () => ({ childId: 'child-a', wakeWord: '小知', enabled: true, inactivitySeconds: 60, updatedAt: new Date().toISOString() })),

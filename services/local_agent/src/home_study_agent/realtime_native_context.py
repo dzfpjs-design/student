@@ -204,8 +204,10 @@ def load_native_context(service, session_id, *, authorize=None, max_turns=12):
                   AND (t.intent='qwen_native_dialogue_unverified' OR t.intent='qwen_realtime_capability'))
             ORDER BY v.rowid DESC LIMIT ?""",(session_id,owner['child_id'],NATIVE_PURPOSE,'household_local_transcript',max_turns)).fetchall()
         orphans=[]
+        from .document_voice_question import already_claimed
         for voice in orphan_rows:
             try:
+                if already_claimed(c, voice):continue
                 if voice['voice_input_id'] in seen or _native_witness(service,c,voice) is None or sensitive_categories(voice['transcript']):continue
                 text=sanitize_cloud_text(voice['transcript'],names).text
                 event={'role':'user','text':text,'status':'unverified'}

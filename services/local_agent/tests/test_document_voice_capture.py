@@ -347,3 +347,135 @@ def test_selected_local_question_is_read_and_receipted_after_cloud_transport_tim
         c.commit()
     again=client.get(f'/v1/sessions/{sid}/agent-turns/{tid}/document-source').json()
     assert again['page_status']=='blocked' and 'selected_observed_question' not in again
+
+
+@pytest.mark.parametrize(('phase', 'text', 'label'), [
+    ('study', '小知，帮我讲一下第七题。', '第7题'),
+    ('homework_capture', '第七题第二问', '第7题第2问'),
+    ('plan_review', '第７题（２）怎么做？', '第7题第2问'),
+])
+def test_numbered_voice_without_a_frozen_page_never_reuses_current_ocr(page_context, phase, text, label):
+    j = page_context
+    sid = j['sid']
+    client = j['client']
+    with j['db'].connect() as c:
+        c.execute("UPDATE daily_session SET state=? WHERE session_id=?", (phase, sid))
+        c.execute("UPDATE capture_artifact SET status='quality_warning',local_path=NULL WHERE artifact_id=?",
+                  (j['original']['artifact_id'],))
+        c.execute("UPDATE privacy_preference SET cloud_model_text_allowed=1 WHERE singleton_id=1")
+        c.commit()
+    j['gateway'].configured = True
+    onset = client.post(f'/v1/sessions/{sid}/voice/realtime/begin', json={
+        'client_action_id':'ordinary-voice-onset', 'model_label':'synthetic-asr',
+        'captured_at_ms':int(datetime.now(timezone.utc).timestamp() * 1000),
+        'capture_reference':{'child_id':CHILD}})
+    assert onset.status_code == 200, onset.text
+    voice = complete(j, text=text)
+    payload = dict(transcript=text, voice_input_id=voice['voice_input_id'],
+                   client_action_id='clarify-unbound-number', cloud_text_allowed=True)
+    response = client.post(f'/v1/sessions/{sid}/agent-turn', json=payload)
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    action = turn['action']
+    assert action.get('source') == 'numbered_page_clarification', (turn['intent'], action.get('type'), action.get('source'))
+    assert action['type'] == 'none' and action['local_only'] and not action['cloud_transmission_allowed']
+    assert not action['mastery_update_allowed'] and not action['independent_evidence']
+    assert label in turn['response_text'] and '哪一题' not in turn['response_text']
+    assert turn['response_text'].count('？') == 1 and 'Calculate' not in turn['response_text']
+    assert not j['gateway'].requests
+    assert client.post(f'/v1/sessions/{sid}/agent-turn', json=payload).json()['agent_turn_id'] == turn['agent_turn_id']
+    with j['db'].connect() as c:
+        saved = c.execute('SELECT response_text FROM agent_turn WHERE agent_turn_id=?', (turn['agent_turn_id'],)).fetchone()
+        assert saved[0] == turn['response_text']
+        assert c.execute('SELECT count(*) FROM diagnostic_attempt').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('blocked', [False, True])
+def test_frozen_subquestion_returns_only_a_locator_hint_and_completes_without_a_tutor_draft(page_context, blocked):
+    j = page_context
+    sid, client, message = j['sid'], j['client'], '帮我讲第七题第二问'
+    if not blocked:
+        with j['db'].connect() as c:
+            c.execute("""UPDATE capture_artifact SET details_json=json_remove(details_json,'$.cloud_vision_fallback')
+                WHERE artifact_id=?""", (j['original']['artifact_id'],))
+            c.commit()
+    j['gateway'].configured = True
+    j['gateway'].output = {'role':'control', 'control':'document.review', 'quote':message, 'confidence':.95}
+    assert begin(j).status_code == 200
+    voice = complete(j, text=message)
+    reply = client.post(f'/v1/sessions/{sid}/agent-turn', json=dict(transcript=message, cloud_text_allowed=True,
+        voice_input_id=voice['voice_input_id'], client_action_id='subquestion-clarification'))
+    assert reply.status_code == 200, reply.text
+    turn = reply.json()
+    assert turn['action'].get('command') == 'review', (turn['intent'], turn['action'].get('source'))
+    tid = turn['agent_turn_id']
+    page = client.get(f'/v1/sessions/{sid}/agent-turns/{tid}/document-source').json()
+    assert page['observed_question_selection'] == 'ambiguous'
+    assert page['observed_question_clarification'] == dict(number=7, part=2, example=False, reason='blocked' if blocked else 'incomplete')
+    assert 'selected_observed_question' not in page and page['local_only']
+    assert client.post(f'/v1/sessions/{sid}/agent-turns/{tid}/control-admission').json()['status'] == 'admitted'
+    response = ('第7题第2问的题面我暂时核对不了，你能把题干读给我听吗？' if blocked else
+                '第7题第2问的条件我还没看全，你能把题干和第2问一起读给我听吗？')
+    output = dict(artifact_id=page['artifact_id'], revision_id=page['revision_id'], page_status=page['page_status'],
+                  response_text=response, observed_question_selection='ambiguous')
+    receipt = dict(capability='document.monitor_control', execution_location='client_device_bridge',
+        action_type='control_document_monitor', status='completed', completed_at=datetime.now(timezone.utc).isoformat(), output=output)
+    outcome = client.put(f'/v1/agent-turns/{tid}/outcome', json=dict(final_response=response, tool_status='completed',
+        result=dict(execution_receipt=receipt, client_bridge_receipt=deepcopy(receipt))))
+    assert outcome.status_code == 200, outcome.text
+    assert outcome.json()['response_text'] == response
+    with j['db'].connect() as c:
+        assert c.execute('SELECT count(*) FROM diagnostic_attempt').fetchone()[0] == 0
+        assert c.execute('SELECT count(*) FROM tutor_turn').fetchone()[0] == 0
+
+
+def test_valid_voice_answer_keeps_original_diagnostic_even_with_a_visible_worksheet(page_context):
+    from test_diagnostic_prompt_http import prepare, binding, answer
+    j = page_context
+    sid, client = j['sid'], j['client']
+    prompt = prepare(client, sid)['prompt']
+    bound = {'kind': 'diagnostic', 'binding': binding(prompt)}
+    assert begin(j, reference=bound).status_code == 200
+    voice = complete(j, text='12')
+    response = client.post(f'/v1/sessions/{sid}/agent-turn', json=dict(transcript='12',
+        voice_input_id=voice['voice_input_id'], client_action_id='answer-bound-diagnostic', cloud_text_allowed=False))
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    assert turn['action']['type'] == 'submit_diagnostic_answer', turn['intent']
+    assert turn['action']['diagnostic_prompt_id'] == prompt['prompt_id']
+    assert turn['action']['voice_input_binding']['question_reference'] == bound
+    outcome = answer(client, sid, prompt, authorized_turn_id=turn['agent_turn_id'])
+    assert outcome.status_code == 200, outcome.text
+    assert outcome.json()['attempt']['submitted_answer'] == '12'
+
+
+def test_native_manual_numbered_request_is_not_orphaned_or_exported_again_on_reconnect(page_context):
+    from home_study_agent.realtime_native_input import record_native_input
+    from home_study_agent.realtime_native_context import load_native_context
+    from home_study_agent.realtime_capability_tools import RealtimeCapabilityTools
+    from home_study_agent.voice_capture_binding import VoiceCaptureBindingService
+    j = page_context
+    sid, client = j['sid'], j['client']
+    with j['db'].connect() as c:
+        c.execute("UPDATE privacy_preference SET cloud_audio_allowed=1,cloud_model_text_allowed=1 WHERE singleton_id=1")
+        c.commit()
+    text = '第七题第二问'
+    captures = VoiceCaptureBindingService(j['db'], page_source_store=client.app.state.media_ai)
+    voice = record_native_input(captures,sid,dict(version=1,local_input_id='numbered-manual',transcript=text,
+        captured_at_ms=int(datetime.now(timezone.utc).timestamp() * 1000), capture_reference={'child_id':CHILD}),
+        authorize=lambda *a: True)
+    def context():
+        runtime = RealtimeCapabilityTools(j['db'], page_source_store=client.app.state.media_ai)
+        return load_native_context(runtime, sid, authorize=lambda *a: True)
+    assert context()['pending_inputs'][0]['voice_input_id'] == voice['voice_input_id']
+    j['gateway'].configured = True
+    response = client.post(f'/v1/sessions/{sid}/agent-turn', json=dict(transcript=text,
+        voice_input_id=voice['voice_input_id'], client_action_id='native-page-request', cloud_text_allowed=True))
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    assert turn['action']['source'] == 'numbered_page_clarification'
+    assert turn['action']['voice_input_id'] == voice['voice_input_id']
+    assert '第7题第2问' in turn['response_text']
+    assert not j['gateway'].requests
+    recovered = context()
+    assert not recovered['pending_inputs'] and not recovered['recent_dialogue']

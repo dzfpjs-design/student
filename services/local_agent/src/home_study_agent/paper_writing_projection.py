@@ -13,6 +13,22 @@ VERSION = 'confirmed_writing_formative_text_v1'
 MAX_RESPONSE_CHARS = 3000
 OCR_METADATA = frozenset({'lines','engine','ocr_confidence','quality','monitor_generation',
     'monitor_frame_sha256','manual_review','local_pipeline','cloud_vision_fallback'})
+_MONITOR_FIELDS = frozenset({'monitor_capture_kind', 'monitor_capture_phase', 'monitor_cloud_publication'})
+
+
+def _check_capture_envelope(details):
+    """Only the study monitor's own single-frame receipt can accompany writing."""
+    error = 'PAPER_SOURCE_METADATA_UNSUPPORTED'
+    require(isinstance(details, dict) and set(details) <=
+            OCR_METADATA | _MONITOR_FIELDS | {'visual_capture', 'visual_materials', 'page_source'}, error)
+    if not _MONITOR_FIELDS.intersection(details):
+        return False
+    require(details.get('monitor_capture_phase') == 'study'
+            and details.get('monitor_capture_kind') == 'single_frame', error)
+    if 'monitor_cloud_publication' in details:
+        require(details['monitor_cloud_publication'] == {'status': 'applied'}
+                and isinstance(details.get('cloud_vision_fallback'), dict), error)
+    return True
 
 
 def _metadata(value):
@@ -73,7 +89,7 @@ def project_confirmed_writing_text(c, *, child_id,session_id,prompt_id,item_vers
         source=rules._load(c,session_id,origin['revision_id'])
         require(source['child_id']==child_id and source['artifact_id']==origin['artifact_id'], 'PAPER_SOURCE_CHANGED')
         details=json.loads(source['details_json'])
-        require(isinstance(details,dict) and set(details)<=OCR_METADATA|{'visual_capture','visual_materials','page_source'}, 'PAPER_SOURCE_METADATA_UNSUPPORTED')
+        monitor_envelope = _check_capture_envelope(details)
         sidecar_policy = None
         region_policy = None
         page_source_policy = None
@@ -92,6 +108,11 @@ def project_confirmed_writing_text(c, *, child_id,session_id,prompt_id,item_vers
             from .paper_ocr_metadata import validate_visual_capture_sidecar
             sidecar_policy = validate_visual_capture_sidecar(c,source,details,
                 allow_quality_warning=writing_review is not None,writing_review=writing_review)
+        elif monitor_envelope:
+            # Visual sidecars above already validate the same job, frame and generation.
+            from .paper_ocr_metadata import validate_capture_identity
+            validate_capture_identity(c, source, details, allow_quality_warning=writing_review is not None,
+                                      writing_review=writing_review)
         if 'page_source' in details:
             from .paper_ocr_metadata import validate_page_source_sidecar
             page_source_policy = validate_page_source_sidecar(source, details)

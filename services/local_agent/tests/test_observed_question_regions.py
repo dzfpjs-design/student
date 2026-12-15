@@ -199,3 +199,57 @@ def test_frozen_report_refuses_withdrawn_geometry_even_when_page_text_is_unchang
         assert valid(c,'child',entries)
         c.execute("UPDATE ocr_job SET status='quarantined'");c.commit();c.execute('BEGIN')
         assert not valid(c,'child',entries)
+
+
+def test_numbered_diagram_clarification_requires_same_page_evidence(tmp_path):
+    from home_study_agent.observed_question_regions import clarification_for_review
+    db, service = _service(tmp_path)
+    service.start('study', 'begin')
+    page = lane_page('diagram', ['例7根据图中的信息，要付多少钱？'], [(100,300,350,30)])['result']
+    seed_page(db, page)
+    revision = service.record_revision('study', 'paper', 'sig', 'accept')
+    with db.connect() as c:
+        params = (c, 'child', revision['revision_id'], 'paper')
+        assert select_for_review(*params, '讲第七题') == ('unavailable', None)
+        hint = clarification_for_review(*params, '讲第七题第二问', blocked=False)
+        assert hint == {'number':7, 'part':2, 'example':False, 'reason':'diagram'}
+        assert clarification_for_review(*params, '讲第七题和第八题', blocked=False) is None
+        assert clarification_for_review(*params, '讲第七题', blocked=True)['reason'] == 'blocked'
+        assert clarification_for_review(*params, '讲第八题', blocked=False)['reason'] == 'incomplete'
+        assert clarification_for_review(c, 'other', *params[2:], '讲第七题', blocked=False)['reason'] == 'incomplete'
+        c.execute("UPDATE ocr_job SET status='quarantined'")
+        assert clarification_for_review(*params, '讲第七题', blocked=False)['reason'] == 'incomplete'
+
+
+@pytest.mark.parametrize('text', ['第七题的答案是二', '第七题第二问等于十二', '第七题我先用一千除以时间',
+    '第一题和第二题', '第七题第二问和第三问', '第七题，1000米用时5分钟怎么算？', '我选第二问', '清空第七题'])
+def test_unbound_page_pointer_does_not_replace_an_answer_or_explicit_task(text):
+    from home_study_agent.document_voice_question import unbound_request
+    assert unbound_request(text) is None
+
+
+def test_complete_ocr_never_supplies_a_diagram_or_resolves_a_second_heading_by_itself(tmp_path):
+    from test_document_page_question_inventory import source
+    from home_study_agent.observed_question_regions import clarification_for_review
+    db, service = _service(tmp_path)
+    service.start('study', 'begin')
+    page = source('drawing', [('question', '7. 右图中两条平行线的距离是多少？', False),
+                             ('question', '8. 买下图书需20元，付50元，应找回多少元？', False)])['result']
+    seed_page(db, page)
+    revision = service.record_revision('study', 'paper', 's1', 'start-first')
+    with db.connect() as c:
+        params = (c, 'child', revision['revision_id'], 'paper')
+        assert select_for_review(*params, '讲第七题') == ('unavailable', None)
+        assert clarification_for_review(*params, '讲第七题', blocked=False)['reason'] == 'diagram'
+        assert select_for_review(*params, '讲第八题')[0] == 'selected'
+        assert select_for_review(*params, '讲第八题第二问') == ('ambiguous', None)
+        assert select_for_review(*params, '第八题和七题') == ('ambiguous', None)
+
+    duplicate = split_page()
+    duplicate['lines'][-1]['text'] = '例6另一道题只露出了开头'
+    seed_page(db, duplicate, artifact='second', image=sha256(b'second photographed sheet').hexdigest())
+    second = service.record_revision('study', 'second', 's2', 'start-second')
+    with db.connect() as c:
+        params = (c, 'child', second['revision_id'], 'second')
+        assert select_for_review(*params, '讲第六题') == ('ambiguous', None)
+        assert clarification_for_review(*params, '讲第六题', blocked=False)['reason'] == 'multiple'

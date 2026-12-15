@@ -11,7 +11,7 @@ from home_study_agent.app import create_app
 from home_study_agent.document_learning import DocumentLearningService
 from home_study_agent.document_vision import DocumentVisionError,DocumentVisionService
 from home_study_agent.paper_ocr_metadata import validate_visual_capture_sidecar,VERSION
-from home_study_agent.paper_writing_projection import _metadata
+from home_study_agent.paper_writing_projection import _check_capture_envelope, _metadata
 from test_diagnostic_prompt_http import environment
 from test_diagnostic_prompt_http import start
 from test_paper_writing_runtime_http import PaperGateway,synthetic_page
@@ -21,6 +21,23 @@ from test_paper_writing_runtime_http import test_actual_paper_confirmation_forma
 
 def test_real_producer_plain_manuscript_stays_text_only_through_http_restart(environment, monkeypatch):
     paper_journey(environment, monkeypatch, consent=True, numbered=False)
+
+
+@pytest.mark.parametrize('changes', [
+    {'monitor_capture_phase': 'homework_capture'}, {'monitor_capture_phase': 'plan_review'},
+    {'monitor_capture_kind': 'multiframe_candidate'}, {'monitor_capture_kind': None},
+    {'monitor_cloud_publication': {'status': 'existing_preserved_conflict'}},
+    {'monitor_cloud_publication': {'status': 'applied', 'original_page': 'synthetic'}},
+    {'cloud_vision_fallback': None}, {'unexpected': 'synthetic'},
+])
+def test_monitor_receipt_never_authorizes_another_phase_or_metadata(changes):
+    envelope = dict(monitor_capture_kind='single_frame', monitor_capture_phase='study',
+                    monitor_cloud_publication={'status': 'applied'},
+                    cloud_vision_fallback={'status': 'blocked'})
+    assert _check_capture_envelope(envelope)
+    assert not _check_capture_envelope({'engine': 'local'})
+    with pytest.raises(ValueError, match='PAPER_SOURCE_METADATA_UNSUPPORTED'):
+        _check_capture_envelope({**envelope, **changes})
 
 
 def test_actual_sidecar_scope_shape_flags_and_borrowed_snapshot(environment,monkeypatch):

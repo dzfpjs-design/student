@@ -4817,7 +4817,7 @@ class AgentRuntimeStore:
                                          (agent_turn_id, child_id, session_id)).fetchone()
         clarifying_answer = bool(turn_action and json.loads(turn_action[0]).get("source") in {
             "pending_answer_clarification", "playback_overlap_clarification", "writing_scope_clarification", "task_navigation_clarification",
-            "writing_target_clarification", "writing_confirmation_clarification"})
+            "writing_target_clarification", "writing_confirmation_clarification", "numbered_page_clarification"})
         if foreground_independent or pending_independent:
             objective_id = None
         elif decision.step.capability.name in OBJECTIVE_NEUTRAL_CAPABILITIES:
