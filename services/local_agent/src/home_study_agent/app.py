@@ -1590,6 +1590,33 @@ def _create_app_without_money_owner(
     answer_attempt_ledger = AnswerAttemptLedger(database)
     document_operation_receipts = DocumentOperationReceipts(database)
     document_ocr_lock = None
+    preview_reader = None
+    waiting_for_preview = False
+
+    @asynccontextmanager
+    async def formal_reader(session_id: str, capture: HomeworkVisionCapture | None):
+        nonlocal waiting_for_preview
+        # A slow preview may outlive the renderer's reservation. Allow just
+        # one full page to follow its own preview, never another full page.
+        if waiting_for_preview:
+            raise HTTPException(status_code=409, detail="DOCUMENT_OCR_BUSY")
+        if document_ocr_lock.locked():
+            if not capture or preview_reader != (session_id, capture.generation, capture.lease_id):
+                raise HTTPException(status_code=409, detail="DOCUMENT_OCR_BUSY")
+            waiting_for_preview = True
+            try:
+                await asyncio.wait_for(document_ocr_lock.acquire(), timeout=5.0)
+            except asyncio.TimeoutError as error:
+                raise HTTPException(status_code=409, detail="DOCUMENT_OCR_BUSY") from error
+            finally:
+                waiting_for_preview = False
+        else:
+            await document_ocr_lock.acquire()
+        try:
+            yield
+        finally:
+            document_ocr_lock.release()
+
     document_vision = DocumentVisionService(resolved_settings, database)
     privacy_lifecycle.clear_pending_cloud_previews = document_vision.clear_pending_cloud_previews
     device_registry = DeviceRegistry(database)
@@ -6412,10 +6439,10 @@ def _create_app_without_money_owner(
 
     @application.post("/v1/sessions/{session_id}/document-monitor/previews")
     async def preview_document_ocr(session_id: str, payload: DocumentOcrPreviewRequest) -> dict:
-        nonlocal document_ocr_lock
+        nonlocal document_ocr_lock, preview_reader
         if document_ocr_lock is None:
             document_ocr_lock = asyncio.Lock()
-        if document_ocr_lock.locked():
+        if waiting_for_preview or document_ocr_lock.locked():
             raise HTTPException(status_code=409, detail={'code': 'DOCUMENT_OCR_BUSY'})
         try:
             image = base64.b64decode(payload.image_base64, validate=True)
@@ -6423,9 +6450,14 @@ def _create_app_without_money_owner(
             raise InvalidMediaInputError("图片编码无效。") from error
         try:
             async with document_ocr_lock:
-                preview = await run_local(document_ocr_preview.create, session_id, image, payload.client_action_id,
-                                          payload.expected_generation, payload.expected_lease_id, payload.frame_signature,
-                                          payload.inspection_turn_id, payload.expected_phase, payload.page_token)
+                if payload.expected_phase == 'homework_capture' and payload.expected_lease_id:
+                    preview_reader = (session_id, payload.expected_generation, payload.expected_lease_id)
+                try:
+                    preview = await run_local(document_ocr_preview.create, session_id, image, payload.client_action_id,
+                                              payload.expected_generation, payload.expected_lease_id, payload.frame_signature,
+                                              payload.inspection_turn_id, payload.expected_phase, payload.page_token)
+                finally:
+                    preview_reader = None
             # The local preview is saved. Cloud review has its own source and
             # permission guards and must not hold up the next page or speech.
             if document_vision.configured and privacy_lifecycle.preferences()['cloud_model_text_allowed']:
@@ -6567,11 +6599,16 @@ def _create_app_without_money_owner(
                 if publication is not None:
                     replayed['cloud_candidate_publication'] = publication
                 return replayed
-            if document_ocr_lock.locked():
-                raise HTTPException(status_code=409, detail="DOCUMENT_OCR_BUSY")
             # CPU OCR must not occupy the event loop serving speech and stop.
-            async with document_ocr_lock:
+            async with formal_reader(session_id, homework_capture):
                 require_live_monitor()
+                if document_monitoring.status(session_id).get('generation', 0) != monitor_generation:
+                    raise ValueError('document observation was superseded')
+                if homework_capture:
+                    with database.connect() as connection:
+                        if homework_capture != HomeworkVisionCapture.current(
+                                connection, session_id, monitor_generation, session['child_id']):
+                            raise ValueError('DOCUMENT_HOMEWORK_CAPTURE_SOURCE_CHANGED')
                 document_operation_receipts.require_current_delivery(session_id, payload.client_action_id, 'ocr',
                                                                      claim=True, frame_sha256=frame_digest)
                 try:

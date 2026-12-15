@@ -695,7 +695,14 @@ export function ContinuousDocumentMonitor({
           forceCaptureRef.current = true
           monitorRef.current.markStaleCaptureAttempt(Date.now())
           setMessage('正在完成上一帧读取，随后会重新取当前画面检查。')
-        } else setMessage('页面解析正忙，稍后会重新取当前画面识别。')
+        } else {
+          // Use the monitor's one early retry per minute. Never force an old
+          // homework frame through the motion and occlusion checks.
+          if (!explicitlyRequested && capturePhase === 'homework_capture' && ocrStarted && !revisionStarted) {
+            monitorRef.current.markStaleCaptureAttempt(Date.now())
+          }
+          setMessage('页面解析正忙，稍后会重新取当前画面识别。')
+        }
         return
       }
       const error = cause instanceof ApiError ? cause.message : '页面识别失败。'

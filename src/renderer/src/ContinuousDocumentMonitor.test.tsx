@@ -1520,6 +1520,22 @@ describe('continuous document monitor device lifecycle', () => {
       expect(nextReport).toHaveBeenCalledOnce()
     })
 
+    it('rechecks stable homework once promptly after a busy reader without looping on repeated conflicts', async () => {
+      const busy = new ApiError('DOCUMENT_OCR_BUSY', 409, 'DOCUMENT_OCR_BUSY')
+      vi.mocked(localApi.runDocumentMonitorOcr).mockRejectedValueOnce(busy).mockRejectedValueOnce(busy)
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(2500)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      await advance(5500)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledTimes(2)
+      await advance(9000)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledTimes(2)
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+      await advance(6500)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledTimes(3)
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+    })
+
     it('lets automatic preview OCR finish before submitting a fresh stable page to the same reader', async () => {
       const result = deferred<typeof warmPreview>()
       const preview = prepareWarmPreview().mockReturnValueOnce(result.promise)
