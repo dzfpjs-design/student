@@ -25,6 +25,10 @@ ITEM = "diag-p4-arithmetic-closed-1"
 
 @pytest.fixture
 def flow(tmp_path):
+    return prepare_daily_report(tmp_path)
+
+
+def prepare_daily_report(tmp_path, *, while_studying=None):
     db = Database(tmp_path / "daily-versions.db")
     db.initialize()
     repo = StudyRepository(db)
@@ -37,6 +41,8 @@ def flow(tmp_path):
         connection.commit()
     answered = learning.submit_diagnostic(sid, ITEM, "90", "daily-exact")
     assert answered["score_status"] == "verified_local"
+    if while_studying:
+        while_studying(db, repo, sid)
     with db.connect() as connection:
         connection.execute("UPDATE daily_session SET state='reflection' WHERE session_id=?", (sid,))
         connection.commit()

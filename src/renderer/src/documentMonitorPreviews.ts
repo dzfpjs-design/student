@@ -642,6 +642,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
 
   return {
     visible: scope !== null && history.scope === scope,
+    pageToken: pageTokenRef.current,
     history: history.scope === scope ? history : emptyHistory,
     captureStatus,
     sample,

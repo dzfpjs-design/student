@@ -76,6 +76,10 @@ class AgentCapabilityExecutor:
             if recorded is not None:
                 return self._task_start_replay(step, recorded)
         if step["status"] == "completed" and step["result_json"]:
+            if step['capability_name'] in AgentRuntimeStore.INTAKE_CAPABILITIES or step['turn_intent'] == 'school_intake_retry':
+                with self.database.connect() as connection:
+                    connection.execute("BEGIN")
+                    return self._replay_intake(connection, step)
             saved = json.loads(step["result_json"])
             if step['action'].get('source')=='oral_local_reference':
                 return {**saved,'replayed':True,'recorded_receipt':True,'replay_audio_allowed':False,'evidence':[]}
@@ -104,11 +108,13 @@ class AgentCapabilityExecutor:
             raise AgentExecutionConflict("AGENT_STEP_ALREADY_EXECUTING" if step["status"] == "running"
                                          else "AGENT_STEP_NOT_EXECUTABLE")
         now = datetime.now(timezone.utc).isoformat()
-        with self.database.connect() as connection:
+        with self.database.connect(rollback_on_error=True) as connection:
             connection.execute("BEGIN IMMEDIATE")
             current = connection.execute('''SELECT s.status,s.result_json,p.status AS plan_status
                 FROM agent_step s JOIN agent_plan p USING(plan_id) WHERE s.step_id=?''', (step["step_id"],)).fetchone()
             if current and current["status"] == "completed" and current["result_json"]:
+                if step['capability_name'] in AgentRuntimeStore.INTAKE_CAPABILITIES or step['turn_intent'] == 'school_intake_retry':
+                    return self._replay_intake(connection, step)
                 saved = json.loads(current["result_json"])
                 if step['action'].get('source')=='oral_local_reference':
                     from .school_oral_reference import validate
@@ -158,6 +164,12 @@ class AgentCapabilityExecutor:
                 raise AgentExecutionConflict('CANONICAL_VOICE_EXECUTION_SOURCE_CHANGED') from error
             from .foreground_independent_dialogue import validate_turn
             validate_turn(connection, turn_id)
+            if step['capability_name'] in AgentRuntimeStore.INTAKE_CAPABILITIES:
+                from .intake_retry import mark_rollback, retry_sources
+                sources = retry_sources(connection, step)
+                connection.execute('SAVEPOINT intake_write')
+            elif step['turn_intent'] == 'school_intake_retry':
+                self._check_intake_acknowledgement(connection, step)
             connection.execute(
                 "UPDATE agent_step SET status = 'running', error_code = NULL, updated_at = ? WHERE step_id = ?",
                 (now, step["step_id"]),
@@ -166,6 +178,35 @@ class AgentCapabilityExecutor:
                 "UPDATE agent_plan SET status = 'running', updated_at = ? WHERE plan_id = ?",
                 (now, step["plan_id"]),
             )
+            # One spoken list is a single edit. Do not expose a half-saved list
+            # or an orphaned running step if the process dies before the receipt.
+            if step["capability_name"] in AgentRuntimeStore.INTAKE_CAPABILITIES:
+                if not ContinuationStore.execution_allowed(connection, turn_id, running=True):
+                    raise AgentExecutionConflict("AGENT_EXECUTION_CANCELLED_BEFORE_DISPATCH")
+                AgentRuntimeStore.inspect_voice_control_execution(connection, turn_id)
+                validate_turn(connection, turn_id)
+                try:
+                    source_step = dict(step, idempotency_key=sources[-1]['idempotency_key'] if sources else step['idempotency_key'],
+                                       intake_retry=bool(sources) or current['status']=='failed')
+                    result = self._save_intake(connection, source_step)
+                    completed_at = datetime.now(timezone.utc).isoformat()
+                    self._save_result(connection, step, result, completed_at)
+                    for source in sources:
+                        self._save_result(connection, source, result, completed_at)
+                        connection.execute("""UPDATE agent_turn SET response_text=?, tool_status='completed',
+                            tool_error_code=NULL, completed_at=? WHERE agent_turn_id=? AND tool_status='failed'""",
+                            (result['response_text'], completed_at, source['agent_turn_id']))
+                    self._require_intake_receipt(connection, turn_id)
+                except Exception:
+                    if connection.in_transaction:
+                        connection.execute('ROLLBACK TO intake_write')
+                        mark_rollback(connection, turn_id)
+                        connection.commit()
+                    raise
+                connection.commit()
+                self._trace_boundary(connection, step, 'action_scheduled', trace_started)
+                self._trace_boundary(connection, step, 'action_result', trace_started)
+                return result
             connection.commit()
             self._trace_boundary(connection, step, 'action_scheduled', trace_started)
         try:
@@ -235,34 +276,97 @@ class AgentCapabilityExecutor:
                         raise InputRevisionError('INPUT_REVISION_SUPERSEDED_AFTER_DISPATCH')
                     from .task_start_binding import TaskStartBindingError
                     raise TaskStartBindingError("TASK_START_SUPERSEDED_AFTER_DISPATCH")
-            connection.execute(
-                "UPDATE agent_step SET status = 'completed', result_json = ?, updated_at = ? WHERE step_id = ?",
-                (json.dumps(result, ensure_ascii=False), completed_at, step["step_id"]),
-            )
-            if step["capability_name"] == "task.complete":
-                value = result.get("result", {})
-                # Retire the old prompt only with the newly persisted response.
-                connection.execute(
-                    """UPDATE agent_plan SET status='completed', updated_at=? WHERE status='waiting_child'
-                       AND session_id=? AND plan_id!=? AND plan_id IN (
-                         SELECT ap.plan_id FROM agent_plan ap JOIN agent_step ast ON ast.plan_id=ap.plan_id
-                         JOIN agent_turn at ON at.agent_turn_id=ap.agent_turn_id
-                         WHERE ast.capability_name='task.complete'
-                           AND at.rowid < (SELECT rowid FROM agent_turn WHERE agent_turn_id=?)
-                           AND json_extract(ast.result_json,'$.result.status')='awaiting_completion_check'
-                           AND json_extract(ast.result_json,'$.result.plan_item_id')=?
-                           AND json_extract(ast.result_json,'$.result.task_started_at') IS ?
-                       )""",
-                    (completed_at, step["session_id"], step["plan_id"], step["agent_turn_id"],
-                     value.get("plan_item_id"), value.get("task_started_at")),
-                )
-            connection.execute(
-                "UPDATE agent_plan SET status = ?, updated_at = ? WHERE plan_id = ?",
-                ("waiting_child" if result.get("requires_child_reply") else "completed", completed_at, step["plan_id"]),
-            )
+            self._save_result(connection, step, result, completed_at)
             connection.commit()
             self._trace_boundary(connection, step, 'action_result', trace_started)
         return result
+
+    @staticmethod
+    def _save_result(connection, step, result, completed_at):
+        connection.execute(
+            "UPDATE agent_step SET status = 'completed', result_json = ?, error_code = NULL, updated_at = ? WHERE step_id = ?",
+            (json.dumps(result, ensure_ascii=False), completed_at, step["step_id"]),
+        )
+        if step["capability_name"] == "task.complete":
+            value = result.get("result", {})
+            # Retire the old prompt only with the newly persisted response.
+            connection.execute(
+                """UPDATE agent_plan SET status='completed', updated_at=? WHERE status='waiting_child'
+                   AND session_id=? AND plan_id!=? AND plan_id IN (
+                     SELECT ap.plan_id FROM agent_plan ap JOIN agent_step ast ON ast.plan_id=ap.plan_id
+                     JOIN agent_turn at ON at.agent_turn_id=ap.agent_turn_id
+                     WHERE ast.capability_name='task.complete'
+                       AND at.rowid < (SELECT rowid FROM agent_turn WHERE agent_turn_id=?)
+                       AND json_extract(ast.result_json,'$.result.status')='awaiting_completion_check'
+                       AND json_extract(ast.result_json,'$.result.plan_item_id')=?
+                       AND json_extract(ast.result_json,'$.result.task_started_at') IS ?
+                   )""",
+                (completed_at, step["session_id"], step["plan_id"], step["agent_turn_id"],
+                 value.get("plan_item_id"), value.get("task_started_at")),
+            )
+        connection.execute(
+            "UPDATE agent_plan SET status = ?, updated_at = ? WHERE plan_id = ?",
+            ("waiting_child" if result.get("requires_child_reply") else "completed", completed_at, step["plan_id"]),
+        )
+
+    @staticmethod
+    def _require_intake_receipt(connection, turn_id):
+        receipt = AgentRuntimeStore.learning_input_execution_receipt(connection, turn_id)
+        if not receipt or not receipt['result']:
+            raise AgentExecutionConflict('INTAKE_RECEIPT_CHANGED')
+        return receipt['result']
+
+    @staticmethod
+    def _check_intake_acknowledgement(connection, step):
+        from .intake_retry import acknowledgement_current
+        if not acknowledgement_current(connection, step['agent_turn_id']):
+            raise AgentExecutionConflict('INTAKE_RECEIPT_CHANGED')
+
+    def _replay_intake(self, connection, step):
+        if step['capability_name'] in AgentRuntimeStore.INTAKE_CAPABILITIES:
+            saved = self._require_intake_receipt(connection, step['agent_turn_id'])
+        else:
+            self._check_intake_acknowledgement(connection, step)
+            saved = json.loads(connection.execute('SELECT result_json FROM agent_step WHERE step_id=?',
+                                                  (step['step_id'],)).fetchone()[0])
+        return self._recorded_canonical_result(step, saved)
+
+    def _save_intake(self, connection, step):
+        capability = step["capability_name"]
+        session_id = step["session_id"]
+        key = step["idempotency_key"]
+        batch = capability.endswith(".add_batch")
+        recall = capability.startswith("recall.")
+        items = step["arguments"]["items"] if batch else [step["arguments"]]
+        saved = []
+        for index, item in enumerate(items):
+            item_key = f"{key}:item:{index}" if batch else key
+            if recall:
+                saved.append(self.repository.add_recall(
+                    session_id, str(item["subject"]), str(item["summary"]), item_key, connection=connection
+                ))
+            else:
+                saved.append(self.repository.add_homework(
+                    session_id, str(item["subject"]), str(item["title"]),
+                    int(item.get("expected_minutes", 20)), str(item.get("task_type", "written")),
+                    item.get("range_text"), item.get("due_at"), item.get("special_requirements"),
+                    None, None, item_key, connection=connection,
+                ))
+        response = ('已保存这条课堂内容。' if recall else '已保存这项作业。') if step.get('intake_retry') else step['response_text']
+        if batch and recall:
+            response = f"已逐项保存{len(saved)}科课堂内容：" + "、".join(
+                str(item["subject"]) for item in items
+            ) + "。你可以继续补充，说完后告诉我。"
+        elif batch:
+            response = f"已逐项保存{len(saved)}项作业：" + "、".join(
+                f"{item['subject']}{int(item.get('expected_minutes', 20))}分钟" for item in items
+            ) + "。还有的话继续说，全部说完后我再排计划。"
+        return {
+            "capability": capability,
+            "response_text": response,
+            "result": {"status": "saved", "count": len(saved), "items": saved} if batch else saved[0],
+            "evidence": list(json.loads(step["expected_evidence_json"])),
+        }
 
     def _document_review_replay(self,step,saved,*,connection=None):
         if connection is None:
@@ -372,7 +476,7 @@ class AgentCapabilityExecutor:
             row = connection.execute(
                 """
                 SELECT ast.*, ap.session_id, ap.plan_id, at.agent_turn_id, at.transcript, at.response_text, at.action_json,
-                       at.orchestrator_version, at.client_action_id AS turn_action_id,
+                       at.orchestrator_version, at.client_action_id AS turn_action_id, at.intent AS turn_intent,
                        ap.child_id AS plan_child_id, at.child_id AS turn_child_id,
                        at.session_id AS turn_session_id, ds.child_id AS session_child_id
                 FROM agent_step ast
@@ -697,42 +801,8 @@ class AgentCapabilityExecutor:
                 int(arguments.get("tomorrow_event_minutes", current["tomorrow_event_minutes"])),
                 key,
             )
-        elif capability == "recall.add":
-            value = self.repository.add_recall(
-                session_id, str(arguments["subject"]), str(arguments["summary"]), key
-            )
-        elif capability == "recall.add_batch":
-            saved = []
-            for index, item in enumerate(arguments["items"]):
-                saved.append(self.repository.add_recall(
-                    session_id, str(item["subject"]), str(item["summary"]), f"{key}:item:{index}"
-                ))
-            value = {"status": "saved", "count": len(saved), "items": saved}
-            response = f"已逐项保存{len(saved)}科课堂内容：" + "、".join(
-                str(item["subject"]) for item in arguments["items"]
-            ) + "。你可以继续补充，说完后告诉我。"
         elif capability == "recall.none":
             value = self.repository.declare_empty_stage(session_id, "no_recall", key)
-        elif capability == "homework.add":
-            value = self.repository.add_homework(
-                session_id, str(arguments["subject"]), str(arguments["title"]),
-                int(arguments.get("expected_minutes", 20)), str(arguments.get("task_type", "written")),
-                arguments.get("range_text"), arguments.get("due_at"),
-                arguments.get("special_requirements"), None, None, key,
-            )
-        elif capability == "homework.add_batch":
-            saved = []
-            for index, item in enumerate(arguments["items"]):
-                saved.append(self.repository.add_homework(
-                    session_id, str(item["subject"]), str(item["title"]),
-                    int(item.get("expected_minutes", 20)), str(item.get("task_type", "written")),
-                    item.get("range_text"), item.get("due_at"), item.get("special_requirements"),
-                    None, None, f"{key}:item:{index}",
-                ))
-            value = {"status": "saved", "count": len(saved), "items": saved}
-            response = f"已逐项保存{len(saved)}项作业：" + "、".join(
-                f"{item['subject']}{int(item.get('expected_minutes', 20))}分钟" for item in arguments["items"]
-            ) + "。还有的话继续说，全部说完后我再排计划。"
         elif capability in {'learning_inputs.review_unplaced', 'learning_inputs.review_reclaimed_scope'}:
             from .learning_input_carryover import LearningInputCarryoverService, CarryoverConflict
             from .learning_input_revision import InputRevisionError

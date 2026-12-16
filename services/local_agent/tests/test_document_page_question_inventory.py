@@ -727,3 +727,53 @@ def test_unnumbered_isolated_paragraph_keeps_givens_and_separates_distant_unrela
     assert not out['questions']
     assert any(p['observed_text']==observed and 'question_start_unconfirmed' in p['missing']
                for p in out['partial_questions'])
+
+
+def _unnumbered_parts(tag, *, problem=None):
+    from home_study_agent.local_ocr.service import _segment_questions
+    texts = ['一辆客车从车站出发，每小时行驶60千米，', '一辆货车每小时行驶40千米。问：',
+             '（1）两辆车一小时相差多少千米？', '（2）三小时后相差多少千米？',
+             '某商店每箱有24个水杯，共有3箱，一共多少个水杯？']
+    if problem == 'missing':
+        texts[3] = '（3）第二天一共跑了多少千米？'
+    if problem == 'answer':
+        texts[2] += '60-40=20'
+    if problem == 'dependency':
+        texts[0] = '根据上图，每小时行驶60千米，'
+    rows = []
+    for j, text in enumerate(texts):
+        left = 48 if j not in (2,3) else 71
+        if j==3 and problem=='other_column':
+            left=488
+        y=80+j*28+(140 if j==4 or (problem=='gap' and j>=2) else 0)
+        rows.append(dict(text=text,confidence=.98,box=[[left,y],[left+288,y],[left+288,y+25],[left,y+25]]))
+    if problem == 'conflict':
+        rows[1]['local_reread_conflict'] = True
+    if problem == 'intruder':
+        rows.append(dict(text='单位：米', confidence=.95,box=[[90,116],[142,116],[142,126],[90,126]]))
+    return dict(source_id=tag,frame_sha256=sha256(tag.encode()).hexdigest(),result=dict(
+        lines=rows,question_blocks=_segment_questions(rows,800,1200),
+        quality={'transforms':{'prepared_size':[800,1200]}}))
+
+
+def test_measured_word_problem_retains_shared_stem_and_subquestions_without_inventing_a_number():
+    a,b=_unnumbered_parts('a'),_unnumbered_parts('b')
+    complete='\n'.join(row['text'] for row in a['result']['lines'][:4])
+    for sources in ([a], [a,dict(b,frame_sha256=a['frame_sha256'])]):
+        one=inventory_page_questions(sources)
+        assert not one['questions']
+        assert any(p['observed_text']==complete and p['missing']==['independent_frame_needed']
+                   for p in one['partial_questions'])
+    two=inventory_page_questions([a,b])
+    matches=[q for q in two['questions'] if '客车' in q['question_text']]
+    assert len(matches)==1 and matches[0]['number'] is None
+    assert matches[0]['question_text']==complete and matches[0]['region']['height']==109
+    assert matches[0]['source_ids']==['a','b']
+    assert not any('水杯' in q['question_text'] and '客车' in q['question_text'] for q in two['questions'])
+
+
+def test_shared_stem_rejects_ambiguous_subquestions_even_with_two_views():
+    for problem in ('other_column','gap','conflict','dependency','answer','intruder','missing'):
+        inv=inventory_page_questions([_unnumbered_parts(t,problem=problem) for t in ('a','b')])
+        assert not any('客车' in q['question_text'] for q in inv['questions']), problem
+        assert not inv['complete']

@@ -7,6 +7,7 @@ export type ChildProfile = {
 }
 
 export type DailySession = {
+  paper_entry?: boolean
   session_id: string
   child_id: string
   status: string
@@ -1474,6 +1475,7 @@ export type DocumentPreviewPageDraft = {
 
 export type DocumentOcrPreview = {
   preview_id: string
+  history_reason?: 'fixed_flicker' | 'interrupted'
   created_at: string
   text: string
   question_count: number

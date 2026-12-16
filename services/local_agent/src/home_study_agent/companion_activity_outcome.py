@@ -165,13 +165,34 @@ class CompanionActivityOutcomeService:
         return dict(row)
 
     @staticmethod
-    def _events(c, outcome_id):
+    def _events(c, owner):
+        outcome_id = owner['outcome_id']
         rows = c.execute(
-            'SELECT event_id,outcome_id,revision,kind,actor,payload_json,created_at FROM companion_activity_outcome_event '
+            'SELECT event_id,outcome_id,child_id,revision,kind,actor,payload_json,request_json,created_at FROM companion_activity_outcome_event '
             'WHERE outcome_id=? ORDER BY revision', (outcome_id,)).fetchall()
         events = []
-        for row in rows:
+        for revision, row in enumerate(rows, 1):
             payload = _history_object(row['payload_json'])
+            # The event and outcome each have a child FK, but a restored DB can
+            # satisfy both independently. Reject the *whole* journal on drift.
+            # Omitting a damaged event can silently undo a child's withdrawal.
+            kind, actor = row['kind'], row['actor']
+            if row['child_id'] != owner['child_id'] or row['revision'] != revision or actor not in ACTORS:
+                raise _HistoryUnavailable('ACTIVITY_HISTORY_UNAVAILABLE')
+            if revision == 1:
+                request = dict(kind='open', source_kind=owner['source_kind'], source_id=owner['source_id'],
+                               intent=owner['intent'], success_description=owner['success_description'], actor=actor)
+                if kind != 'opened' or payload != request:
+                    raise _HistoryUnavailable('ACTIVITY_HISTORY_UNAVAILABLE')
+            else:
+                if (kind not in {'feedback','resume_requested','resume_deferred','resume_confirmed','retracted'}
+                        or (kind == 'resume_confirmed' and actor != 'runtime')
+                        or (kind in {'resume_requested','resume_deferred'} and actor == 'runtime')):
+                    raise _HistoryUnavailable('ACTIVITY_HISTORY_UNAVAILABLE')
+                request = dict(kind=kind, actor=actor, outcome_id=outcome_id, payload=payload,
+                               expected_revision=revision-1)
+            if _history_object(row['request_json']) != request:
+                raise _HistoryUnavailable('ACTIVITY_HISTORY_UNAVAILABLE')
             strings = {'feedback':('execution','experience','evidence_basis'),
                        'resume_confirmed':('request_event_id','plan_item_event_id')}.get(row['kind'], ())
             if (payload is None
@@ -179,12 +200,13 @@ class CompanionActivityOutcomeService:
                     or (payload.get('agent_turn_id') is not None
                         and not isinstance(payload['agent_turn_id'], str))
                     or (row['kind'] == 'retracted' and
-                        (type(payload.get('target_revision')) is not int or payload['target_revision'] < 1))
+                        (type(payload.get('target_revision')) is not int or not 1 < payload['target_revision'] < revision))
                     or (row['kind'] == 'feedback' and
                         (payload['execution'] not in EXECUTIONS or payload['experience'] not in EXPERIENCES
-                         or payload['evidence_basis'] not in {'child_report','parent_observed','parent_report'}))):
+                         or payload['evidence_basis'] not in {'child_report','parent_observed','parent_report'}
+                         or (payload['evidence_basis']=='child_report') != (actor=='child')))):
                 raise _HistoryUnavailable('ACTIVITY_HISTORY_UNAVAILABLE')
-            events.append(dict(row, payload=payload))
+            events.append({**{k: row[k] for k in row.keys() if k not in {'request_json','child_id'}}, 'payload': payload})
         return events
 
     @staticmethod
@@ -206,7 +228,8 @@ class CompanionActivityOutcomeService:
             return None
         if row['request_json'] != _json(request):
             raise ActivityConflict('ACTIVITY_IDEMPOTENCY_CONFLICT')
-        event = next(e for e in self._events(c, row['outcome_id']) if e['event_id'] == row['event_id'])
+        owner = self._owned(c, child_id, row['outcome_id'])
+        event = next(e for e in self._events(c, owner) if e['event_id'] == row['event_id'])
         return {'event': self._public_event(event), **self._detail(c, child_id, row['outcome_id'])}
 
     def open(self, child_id, *, source_kind, source_id, intent, success_description, client_action_id,
@@ -554,7 +577,7 @@ class CompanionActivityOutcomeService:
         row = cls._owned(c, child_id, outcome_id)
         snapshot = _history_snapshot(row)
         try:
-            events = cls._events(c, outcome_id)
+            events = cls._events(c, row)
         except _HistoryUnavailable:
             return cls._unavailable_history(c, row, None)
         if snapshot is None or not events:

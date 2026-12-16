@@ -252,11 +252,12 @@ class PreviewVisionScope:
 
 
 def _preview_job(db, child_id, preview_id):
-    return db.execute("""SELECT p.rowid AS capture_order,p.*,j.job_id,j.result_json FROM document_ocr_preview p JOIN ocr_job j
+    source = db.execute("""SELECT p.rowid AS capture_order,p.*,j.job_id,j.result_json FROM document_ocr_preview p JOIN ocr_job j
         ON j.request_id='document-preview:'||p.client_action_id AND j.child_id=p.child_id
         AND j.session_id=p.session_id AND j.monitor_generation=p.monitor_generation AND j.image_hash=p.frame_sha256
         WHERE p.child_id=? AND p.preview_id=? AND j.status='completed' AND j.result_json IS NOT NULL""",
         (child_id,preview_id)).fetchone()
+    return None if source and 'history_reason' in source.keys() and source['history_reason'] else source
 
 
 def _preview_scope(row):

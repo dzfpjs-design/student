@@ -334,7 +334,7 @@ describe('LocalServiceManager report-delivery secrets', () => {
         const child = spawned.at(-1)?.child
         if (child) { child.exitCode = 0; child.emit('exit', 0, null); child.emit('close', 0, null) }
       }
-      return new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}', {status: 200})
+      return new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}', {status: 200})
     })
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined)
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -406,7 +406,7 @@ describe('LocalServiceManager report-delivery secrets', () => {
           current.emit('exit', 0, null);current.emit('close', 0, null)
         }
       }
-      return new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}', { status: 200 })
+      return new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}', { status: 200 })
     })
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined)
     try {
@@ -519,7 +519,7 @@ describe('LocalServiceManager unattended recovery', () => {
 
   it('recovers an unexpectedly exited local agent without user interaction', async () => {
     vi.useFakeTimers()
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}', { status: 200 }))
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}', { status: 200 }))
     const manager = new LocalServiceManager()
     manager.setDataEncryptionKey('synthetic-data-key')
 
@@ -539,7 +539,7 @@ describe('LocalServiceManager unattended recovery', () => {
 
   it('stops retrying after a bounded crash loop and leaves an actionable error', async () => {
     vi.useFakeTimers()
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}', { status: 200 }))
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}', { status: 200 }))
     const manager = new LocalServiceManager()
     manager.setDataEncryptionKey('synthetic-data-key')
     await manager.start()
@@ -563,7 +563,7 @@ describe('LocalServiceManager unattended recovery', () => {
 
   it('cancels a queued recovery when the desktop application is quitting', async () => {
     vi.useFakeTimers()
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}', { status: 200 }))
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}', { status: 200 }))
     const manager = new LocalServiceManager()
     manager.setDataEncryptionKey('synthetic-data-key')
     await manager.start()
@@ -586,7 +586,7 @@ describe('LocalServiceManager unattended recovery', () => {
     const first = manager.start()
     const second = manager.start()
     await vi.waitFor(() => expect(spawned).toHaveLength(1))
-    resolveHealth?.(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}', { status: 200 }))
+    resolveHealth?.(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}', { status: 200 }))
     await Promise.all([first, second])
     expect(manager.getRuntime().status).toBe('ready')
     spawned[0].child.exitCode = 0
@@ -628,7 +628,7 @@ it('cancels an older launch when a tutor endpoint is saved during startup and ne
         if (child && child.exitCode===null) {child.exitCode=0;child.emit('exit',0,null);child.emit('close',0,null)}
         return new Response('{}',{status:200})
       }
-      return new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200})
+      return new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200})
     })
     await manager.restart()
     expect(spawned).toHaveLength(2)

@@ -275,7 +275,7 @@ def task_source_state(connection, child_id, item_id):
         if artifact is None:
             raise ValueError('REPORT_TASK_SOURCE_UNCONFIRMED')
         owner, source_session, artifact_type, status = (artifact['child_id'],artifact['session_id'],artifact['artifact_type'],artifact['status'])
-        if (owner != child_id or artifact_type == 'document_ocr_candidate'
+        if (owner != child_id or artifact_type in {'document_ocr_candidate', 'document_ocr_history'}
                 or (kind == 'homework' and artifact_type != 'document_ocr')
                 or status not in ('completed', 'quality_warning')):
             raise ValueError('REPORT_TASK_SOURCE_UNCONFIRMED')

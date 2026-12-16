@@ -10,10 +10,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { localApi } from './api'
 import { SessionWorkspace } from './SessionWorkspace'
 import * as inputs from './LocalInputs'
+import * as media from './mediaDevices'
+import { privacyStopKey } from './deviceCommandReceipt'
 import * as voice from './companionVoice'
-import type { AgentTurn, SessionWorkspaceState, VoiceInteractionResponse, VoiceInteractionHandoff, VoiceInteractionRequest } from './types'
+import type { TutorTurn, AgentTurn, SessionWorkspaceState, VoiceInteractionResponse, VoiceInteractionHandoff, VoiceInteractionRequest } from './types'
 import type { VoiceOnboardingProgress } from './voiceOnboardingRuntime'
 import { resetVoiceCaptureCoordinatorForTests } from './voiceCaptureCoordinator'
+import { saveVoiceInputMode } from './voiceInputPreference'
 import { QwenNativeConversation } from './qwenNativeConversation'
 import type { QwenNativeRuntimeBridge } from './qwenNativeProtocol'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -32,7 +35,10 @@ let microphone: ComponentProps<typeof inputs.HandsFreeVoiceInput>
 const realLoopbackFetch = globalThis.fetch
 let nativeRuntime: QwenNativeRuntimeBridge | undefined
 let nativeWakeWord: string | undefined
-vi.mock('./QwenRealtimeVoiceInput', () => ({ QwenRealtimeVoiceInput: (props: { nativeRuntime: QwenNativeRuntimeBridge; wakeWord?: string }) => {
+type RealtimeProps = ComponentProps<typeof import('./QwenRealtimeVoiceInput').QwenRealtimeVoiceInput>
+let voiceProps: RealtimeProps
+vi.mock('./QwenRealtimeVoiceInput', () => ({ QwenRealtimeVoiceInput: (props: RealtimeProps) => {
+  voiceProps = props
   nativeRuntime = props.nativeRuntime
   nativeWakeWord = props.wakeWord
   return null
@@ -140,6 +146,9 @@ describe('workspace cloud voice routing', () => {
 
   it.each(['我想先聊聊天', '停止全部监听'])('drops tutorial narration audio and accepts the next real utterance without requiring wake: %s', async (transcript) => {
     realMicrophone = true
+    // Automatic speech endpointing requires this child's explicit opt-in.
+    // The normal Space-to-talk default must never upload these passive frames.
+    expect(saveVoiceInputMode(initial.session.child_id, 'hands-free')).toBe(true)
     vi.useFakeTimers()
     const processors: Array<{ connect: () => void; disconnect: () => void; onaudioprocess: ((event: AudioProcessingEvent) => void) | null }> = []
     class FakeAudioContext {
@@ -163,11 +172,15 @@ describe('workspace cloud voice routing', () => {
     let voiceState: voice.CompanionVoiceState = 'speaking'
     vi.mocked(voice.getCompanionVoiceState).mockImplementation(() => voiceState)
     await mount()
-    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    for (let attempt = 0; attempt < 100 && !processors.at(-1)?.onaudioprocess; ++attempt) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+    }
     expect(getUserMedia).toHaveBeenCalled()
+    expect(processors.at(-1)?.onaudioprocess).toBeTypeOf('function')
+    expect(screen.getByTestId('segmented-voice-controls')).toHaveAttribute('data-input-mode','hands-free')
     for (let index = 0; index < 4; index += 1) await act(async () => {
       await vi.advanceTimersByTimeAsync(256)
-      processors.at(-1)?.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(4096).fill(0.05) } } as unknown as AudioProcessingEvent)
+      processors.at(-1)?.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(4096).fill(-0.25) } } as unknown as AudioProcessingEvent)
     })
     await act(async () => { await vi.advanceTimersByTimeAsync(1_200) })
     expect(localApi.transcribe).not.toHaveBeenCalled()
@@ -179,6 +192,12 @@ describe('workspace cloud voice routing', () => {
     })
     await act(async () => { await vi.advanceTimersByTimeAsync(1_200) })
     expect(localApi.transcribe).toHaveBeenCalledTimes(1)
+    // Negative samples stand for the narrator, positive ones for the child.
+    // A delayed flush must not prepend any narration to the child's WAV.
+    const wav=Uint8Array.from(atob(vi.mocked(localApi.transcribe).mock.calls[0][2]),char=>char.charCodeAt(0))
+    const samples=new Int16Array(wav.buffer,44)
+    expect(samples.some(value=>value>0)).toBe(true)
+    expect(samples.some(value=>value<0)).toBe(false)
     if (transcript === '停止全部监听') {
       expect(stop).toHaveBeenCalled()
       expect(microphone.autoStart).toBe(false)
@@ -460,6 +479,228 @@ describe('workspace cloud voice routing', () => {
     else await act(async () => { view.rerender(<SessionWorkspace key="s-b" initial={{ ...initial, session: { ...initial.session, session_id: 's-b', child_id: 'b' } }} childName="另一位合成同学" childGrade="四年级" onBack={vi.fn()} />) })
     await act(async () => { late.resolve(decision({ route: 'onboarding', action: 'name_candidate', candidate: '小汁' })); await task })
     expect(desktop.saveWakeWordSettings).not.toHaveBeenCalled(); expect(desktop.saveVoiceOnboarding).not.toHaveBeenCalled()
+  })
+
+  async function paperEntry(options: {paused?: boolean; unbound?: boolean; named?: boolean; entry?: boolean; denied?: boolean} = {}) {
+    const updatedAt = '2026-10-10T12:00:00Z'
+    const id = 's-a', hash='a'.repeat(64)
+    nativeRuntime = undefined
+    if (options.named) {
+      desktop.getWakeWordSettings.mockResolvedValue({childId:'a',wakeWord:'小知',enabled:true,inactivitySeconds:60,updatedAt})
+      desktop.getVoiceOnboarding.mockResolvedValue({childId:'a',version:1,step:'document_practice',updatedAt})
+    }
+    vi.stubGlobal('desktop',ownedVoiceRuntimePolicyDesktop({...desktop,
+      getQwenRealtimeSettings: async () => ({configured:true,enabled:true,model:'qwen3.8-omni-flash-realtime'}),
+      forwardQwenNativeRuntime:vi.fn()}))
+    const monitor={session_id:id,latest_revision:null,latest_event:null}
+    vi.spyOn(localApi,'documentMonitorStatus').mockResolvedValue({...monitor,status:options.paused?'paused':'not_started'})
+    const start = vi.spyOn(localApi,'startDocumentMonitor').mockResolvedValue({...monitor,status:'active'})
+    if (options.denied) start.mockRejectedValue(new Error('synthetic policy denied'))
+    vi.spyOn(localApi,'pendingDocumentReceipts').mockResolvedValue([])
+    vi.spyOn(localApi,'deviceBindings').mockResolvedValue(options.unbound?[]:[{
+      device_type:'document_camera',label:'Fic760',system_id_hash:hash,capabilities:{},updated_at:updatedAt,verified_at:updatedAt,
+    }])
+    const device={kind:'videoinput' as const,deviceId:'paper',label:'Fic760',groupId:'usb'}
+    const track={readyState:'live',enabled:true,muted:false,addEventListener:vi.fn(),stop:vi.fn()}
+    Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{
+      enumerateDevices:vi.fn().mockResolvedValue([device]),addEventListener:vi.fn(),removeEventListener:vi.fn(),
+    }})
+    vi.spyOn(media,'resolveBoundVideoDevice').mockResolvedValue({device,method:'system_id_hash'})
+    vi.spyOn(media,'openDocumentCameraStream').mockResolvedValue({getTracks:()=>[track],getVideoTracks:()=>[track]} as unknown as MediaStream)
+    vi.spyOn(media,'configureDocumentCameraAutofocus').mockResolvedValue({exposed:false,applied:false,requested_mode:null,active_mode:null})
+    vi.spyOn(media,'mediaDeviceRegistration').mockResolvedValue({systemIdHash:hash,capabilities:{}})
+    vi.spyOn(HTMLMediaElement.prototype,'play').mockResolvedValue()
+    vi.spyOn(HTMLMediaElement.prototype,'readyState','get').mockReturnValue(4)
+    vi.spyOn(HTMLVideoElement.prototype,'videoWidth','get').mockReturnValue(1280)
+    vi.spyOn(HTMLVideoElement.prototype,'videoHeight','get').mockReturnValue(720)
+    const lease={lease_id:'lease-paper',status:'active' as const,expires_at:updatedAt}
+    vi.spyOn(localApi,'registerDevice').mockResolvedValue(lease)
+    vi.spyOn(localApi,'confirmDeviceFrame').mockResolvedValue({...lease,status:'frame_confirmed',resolved_incidents:0})
+    vi.spyOn(localApi,'releaseDeviceLease').mockResolvedValue({lease_id:lease.lease_id,status:'released'})
+    const workspace={...initial,session:{...initial.session,state:'homework_capture' as const,paper_entry:options.entry!==false}}
+    await act(async()=>{render(<SessionWorkspace initial={workspace} childName="测试孩子" childGrade="四年级" onBack={vi.fn()}/>)})
+    return track
+  }
+
+  it.each([false,true])('automatic paper entry starts page analysis without check-in or spoken onboarding, named=%s', async named=>{
+    const track=await paperEntry({named})
+    await waitFor(()=>expect(localApi.confirmDeviceFrame).toHaveBeenCalledWith('lease-paper',1280,720))
+    expect(localApi.startDocumentMonitor).toHaveBeenCalledExactlyOnceWith('s-a')
+    expect(localApi.registerDevice).toHaveBeenCalledExactlyOnceWith('s-a','document_camera','a'.repeat(64),expect.any(Object))
+    expect(screen.getByText(/等待页面稳定后识别/)).toBeInTheDocument()
+    const rail=screen.getByRole('navigation',{name:'今日学习进度'})
+    expect(rail).not.toHaveTextContent(/报到|课堂复盘/)
+    expect(rail.querySelector('.is-done')).toBeNull()
+    expect(rail.querySelector('.is-current')).toHaveTextContent('1作业')
+    expect(screen.queryByText(/先给学习伙伴起一个唤醒词/)).not.toBeInTheDocument()
+    expect(desktop.saveVoiceOnboarding).not.toHaveBeenCalled()
+    expect(inputs.speakLocally).not.toHaveBeenCalled()
+    await waitFor(()=>expect(nativeRuntime).toBeDefined())
+    await act(async()=>{ window.dispatchEvent(new Event('hsc-privacy-pause')) })
+    expect(track.stop).toHaveBeenCalled()
+    expect(localApi.startDocumentMonitor).toHaveBeenCalledOnce()
+  })
+  it.each(['paused','unbound'])('automatic paper entry respects a %s camera', async reason=>{
+    await paperEntry({paused:reason==='paused',unbound:reason==='unbound'})
+    await waitFor(()=>expect(localApi.documentMonitorStatus).toHaveBeenCalledWith('s-a'))
+    if(reason==='paused'){
+      expect(localApi.startDocumentMonitor).not.toHaveBeenCalled()
+      expect(screen.getByText(/高拍仪监控已暂停/)).toBeInTheDocument()
+    }else expect(screen.getByText(/家长尚未绑定高拍仪/)).toBeInTheDocument()
+    expect(media.openDocumentCameraStream).not.toHaveBeenCalled()
+    expect(localApi.registerDevice).not.toHaveBeenCalled()
+    expect(screen.queryByText(/等待页面稳定后识别/)).not.toBeInTheDocument()
+    expect(inputs.speakLocally).not.toHaveBeenCalled()
+  })
+  it('keeps camera access closed for a restored privacy stop, even on automatic paper entry', async()=>{
+    localStorage.setItem(privacyStopKey('s-a'),'pending')
+    await paperEntry()
+    expect(localApi.startDocumentMonitor).not.toHaveBeenCalled()
+    expect(media.openDocumentCameraStream).not.toHaveBeenCalled()
+    expect(localApi.registerDevice).not.toHaveBeenCalled()
+    expect(inputs.speakLocally).not.toHaveBeenCalled()
+  })
+  it('does not open the camera before the backend has authorized the monitor', async()=>{
+    await paperEntry({denied:true})
+    await waitFor(()=>expect(localApi.startDocumentMonitor).toHaveBeenCalledWith('s-a'))
+    expect(media.openDocumentCameraStream).not.toHaveBeenCalled()
+    expect(localApi.registerDevice).not.toHaveBeenCalled()
+    expect(screen.queryByText(/等待页面稳定后识别/)).not.toBeInTheDocument()
+  })
+  it('does not wait for the wake word settings or a voice response to start paper analysis',async()=>{
+    const pending=deferred<null>()
+    desktop.getWakeWordSettings.mockReturnValueOnce(pending.promise)
+    await paperEntry()
+    await waitFor(()=>expect(localApi.confirmDeviceFrame).toHaveBeenCalledWith('lease-paper',1280,720))
+    expect(nativeRuntime).toBeUndefined()
+    expect(inputs.speakLocally).not.toHaveBeenCalled()
+    await act(async()=>{pending.resolve(null);await pending.promise})
+    await waitFor(()=>expect(nativeRuntime).toBeDefined())
+    expect(localApi.startDocumentMonitor).toHaveBeenCalledOnce()
+  })
+  it.each(['tutor','recall'])('accepts a first %s utterance on paper entry without naming or switching phase', async route=>{
+    await paperEntry()
+    await waitFor(()=>expect(nativeRuntime).toBeDefined())
+    const forward=vi.mocked(window.desktop!.forwardQwenNativeRuntime!)
+    const dispatch={version:1 as const,subject:'数学',action_id:'curriculum-tutor-'+'c'.repeat(64)}
+    const text=route==='tutor'?'为什么要用路程除以时间？':'今天数学课学了角的分类'
+    const args={subject:'数学',summary:'角的分类'}
+    forward.mockImplementation(async request=>{
+      if(request.operation==='input')return {voice_input_id:'voice',...(route==='tutor'?{curriculum_tutor:dispatch}:{})}
+      if(request.operation==='proposal' && route==='recall')return {version:1,proposal_status:'admitted',
+        execution:{status:'completed',location:'server'},public_result:{status:'recall_saved'}}
+      throw Error('unexpected native request')
+    })
+    const catalog={version:1 as const,protocol:'qwen_runtime_capability_v1' as const,capabilities:[{
+      name:'recall.add',tool_name:'runtime_recall_add',description:'Save a classroom recall.',
+      required_arguments:['subject','summary'],arguments_schema:{type:'object',properties:{subject:{type:'string'},summary:{type:'string'}}},
+    }]}
+    const ledger=new QwenNativeConversation('supplier',{...nativeRuntime!,catalog},()=>true,'host')
+    const capture={sessionId:'s-a',reference:{child_id:'a',question_reference:null},localInputId:'input',capturedAt:Date.now(),
+      source:'accepted_onset' as const,carryoverConfirmationId:null}
+    const ask=vi.spyOn(localApi,'askTutor').mockResolvedValue({session_id:'s-a',child_id:'a',turn_id:'turn',
+      question:text,subject:'数学',answer:'一分钟内走过的路程表示什么？',status:'completed'} as TutorTurn)
+    const refresh=vi.spyOn(localApi,'sessionWorkspace').mockResolvedValue({...initial,
+      session:{...initial.session,state:'homework_capture',paper_entry:true},
+      recalls:[{...args,recall_id:'recall',confirmation_status:'confirmed',record_kind:'child_statement',candidate_nodes:[],
+        created_at:'2026-10-10T12:00:00Z',evidence_sources:[],confidence:1,textbook_mapping:null}]})
+    await act(async()=>{
+      expect(ledger.startInput('item',capture)).toBe(true)
+      const saved=await ledger.completeInput('item',text)
+      expect(saved?.voice_input_id).toBe('voice')
+      expect(voiceProps.onWorkspaceInput?.(text,capture,'voice')).toBe(false)
+      if(route==='tutor'){
+        expect(voiceProps.onCurriculumTutor?.(text,saved!.curriculum_tutor!,()=>true,new AbortController().signal)).toBe(true)
+      }else{
+        expect(ledger.bindResponse('reply','item')).toBe(true)
+        const receipt=await ledger.propose('reply','call','runtime_recall_add',JSON.stringify({args}))
+        expect(receipt.execution.status).toBe('completed')
+      }
+    })
+    expect(forward.mock.calls.filter(([call])=>call.operation==='input')).toHaveLength(1)
+    if(route==='tutor'){
+      expect(ask).toHaveBeenCalledExactlyOnceWith('s-a','数学',text,6,undefined,dispatch.action_id)
+      expect(vi.mocked(inputs.speakLocally).mock.calls.map(([message])=>message)).toEqual(['一分钟内走过的路程表示什么？'])
+    }else{
+      expect(forward).toHaveBeenCalledWith(expect.objectContaining({operation:'proposal',session_id:'s-a',
+        body:expect.objectContaining({voice_input_id:'voice',capability_name:'recall.add',args})}))
+      expect(refresh).toHaveBeenCalledWith('s-a')
+      expect(ask).not.toHaveBeenCalled()
+    }
+    expect(screen.getByRole('heading',{name:'写作业'})).toBeInTheDocument()
+    expect(localApi.startDocumentMonitor).toHaveBeenCalledOnce()
+    expect(desktop.saveVoiceOnboarding).not.toHaveBeenCalled()
+    expect(desktop.saveWakeWordSettings).not.toHaveBeenCalled()
+    expect(localApi.voiceInteraction).not.toHaveBeenCalled()
+  })
+
+  it('retains legacy check-in progression and onboarding for a conventional homework session',async()=>{
+    await paperEntry({entry:false,paused:true})
+    expect(screen.getByRole('navigation',{name:'今日学习进度'})).toHaveTextContent(/报到.*课堂复盘.*作业/)
+    expect(vi.mocked(inputs.speakLocally).mock.calls.some(([text])=>text.includes('先给我起个短名字'))).toBe(true)
+  })
+
+  async function mountCurriculum() {
+    nativeRuntime = undefined
+    const updatedAt = '2026-10-10T12:00:00Z'
+    desktop.getWakeWordSettings.mockResolvedValue({childId:'a',wakeWord:'小知',enabled:true,inactivitySeconds:60,updatedAt})
+    desktop.getVoiceOnboarding.mockResolvedValue({childId:'a',version:1,step:'completed',updatedAt})
+    vi.stubGlobal('desktop', ownedVoiceRuntimePolicyDesktop({...desktop,
+      getQwenRealtimeSettings: async () => ({configured:true,enabled:true,model:'qwen3.8-omni-flash-realtime'}),
+      forwardQwenNativeRuntime: vi.fn()}))
+    await mount()
+    await waitFor(() => expect(nativeRuntime).toBeDefined())
+    const ask=vi.spyOn(localApi,'askTutor')
+    const begin = async (key:string) => {
+      const request=deferred<TutorTurn>(), controller=new AbortController()
+      const action='curriculum-tutor-'+key.repeat(64)
+      const question=key==='a'?'怎样判断除数？':'这道题的单位是什么？'
+      const turn={session_id:'s-a',child_id:'a',turn_id:'turn-'+key,question,
+        subject:'数学',answer:'合成讲解-'+key,status:'completed'} as TutorTurn
+      ask.mockReturnValueOnce(request.promise)
+      await act(async () => {
+        expect(voiceProps.onCurriculumTutor?.(question,{version:1,subject:'数学',action_id:action},
+          ()=>!controller.signal.aborted,controller.signal)).toBe(true)
+      })
+      expect(ask).toHaveBeenLastCalledWith('s-a','数学',question,6,undefined,action)
+      return {controller,turn,settle:(response=turn)=>act(async()=>{request.resolve(response);await request.promise})}
+    }
+    return {ask,begin}
+  }
+  const preparing = '正在准备这节课的讲解。'
+  it('retires a pending curriculum hint on interruption without waiting for its late result', async () => {
+    const {begin}=await mountCurriculum()
+    const first=await begin('a')
+    expect(screen.getByText(preparing)).toBeInTheDocument()
+    expect(voiceProps.explicitReplyBusy?.()).toBe(true)
+    await act(async()=>first.controller.abort())
+    expect(screen.queryByText(preparing)).not.toBeInTheDocument()
+    expect(voiceProps.explicitReplyBusy?.()).toBe(false)
+    await first.settle()
+    expect(vi.mocked(inputs.speakLocally).mock.calls.some(([text])=>text===first.turn.answer)).toBe(false)
+  })
+  it.each(['older_first','newer_first'])('only its own curriculum response may replace the pending hint or speech, %s',async order=>{
+    const {ask,begin}=await mountCurriculum()
+    const first=await begin('a'), next=await begin('b')
+    if(order==='older_first'){
+      await first.settle()
+      expect(screen.getByText(preparing)).toBeInTheDocument()
+      expect(voiceProps.explicitReplyBusy?.()).toBe(true)
+    }
+    await next.settle()
+    if(order==='newer_first') await first.settle()
+    expect(screen.queryByText(preparing)).not.toBeInTheDocument()
+    expect(voiceProps.explicitReplyBusy?.()).toBe(false)
+    expect(ask).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(inputs.speakLocally).mock.calls.map(([text])=>text).filter(text=>text.startsWith('合成讲解-'))).toEqual([next.turn.answer])
+  })
+  it('discards a mismatched curriculum result and releases its pending hint and busy state', async ()=>{
+    const {begin}=await mountCurriculum()
+    const first=await begin('a')
+    await first.settle({...first.turn,child_id:'other-child'})
+    expect(screen.queryByText(preparing)).not.toBeInTheDocument()
+    expect(voiceProps.explicitReplyBusy?.()).toBe(false)
+    expect(vi.mocked(inputs.speakLocally).mock.calls.some(([text])=>text===first.turn.answer)).toBe(false)
   })
 
   it.each(['failed', 'saved'] as const)('handles a native voice rename and durable confirmation: %s', async outcome => {

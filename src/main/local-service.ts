@@ -474,8 +474,15 @@ export class LocalServiceManager {
     catch (error) {
       const state = this.childClosure
       if (!retryClosedStartup || !this.desiredRunning || this.protectedStartupFailure || !this.recoveryTimer
-          || !state || state.shutdownRequested || state.forceRequested || !this.childClosureConfirmed(state)
-          || this.childGracefulClosureConfirmed(state)) throw error
+          || !state?.exit || state.shutdownRequested || state.forceRequested) throw error
+      // An exit aborts the health poll immediately. Node can still be draining
+      // the child's stdio before close. Do not lose the protected launch, or
+      // attach it to a replacement started by another owner during this wait.
+      const epoch = this.startupEpoch
+      if (!this.childClosureConfirmed(state)) await this.waitForChildClosure(state, LOCAL_SERVICE_CLOSE_ACK_TIMEOUT_MS)
+      if (this.childClosure !== state || epoch !== this.startupEpoch || !this.desiredRunning
+          || !this.recoveryTimer || this.protectedStartupFailure || state.shutdownRequested || state.forceRequested
+          || !this.childClosureConfirmed(state) || this.childGracefulClosureConfirmed(state)) throw error
       await this.startOnce()
     }
   }
@@ -896,8 +903,16 @@ export class LocalServiceManager {
               || (body as Record<string, unknown>).build_version !== app.getVersion()) {
               throw new Error('本地学习服务与客户端版本不一致，请重新安装完整版本。')
             }
-            if (((body as Record<string, unknown>).status === 'rotation_auth_only') !== this.rotationAuthOnly) throw new Error('ROTATION_AUTH_MODE_MISMATCH')
-            if (this.rotationAuthOnly && (body as Record<string, unknown>).normal_business_ready !== false) throw new Error('ROTATION_AUTH_MODE_MISMATCH')
+            const { status, normal_business_ready: ready } = body as Record<string, unknown>
+            if ((status === 'rotation_auth_only') !== this.rotationAuthOnly) throw new Error('ROTATION_AUTH_MODE_MISMATCH')
+            if (this.rotationAuthOnly && ready !== false) throw new Error('ROTATION_AUTH_MODE_MISMATCH')
+            // The restricted data recovery screen needs a live service, even
+            // though the ordinary learning workspace must remain unavailable.
+            const normal = status === 'ok' && (ready === undefined || ready === true)
+            const recovery = status === 'recovery_only' && ready === false
+            if (!this.rotationAuthOnly && !normal && !recovery) {
+              throw new Error('本地学习服务尚未就绪，请稍后重试。')
+            }
             return
           }
         } finally {

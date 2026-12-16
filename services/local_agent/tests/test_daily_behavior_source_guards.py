@@ -11,7 +11,7 @@ from home_study_agent.parent_reports import ParentReportService, SnapshotStateEr
 from home_study_agent.period_reports import PeriodReportService
 from home_study_agent.reports import build_daily_report
 from home_study_agent.repository import StudyRepository
-from test_daily_report_evidence_versions import flow, CHILD
+from test_daily_report_evidence_versions import flow, CHILD, prepare_daily_report
 
 
 @pytest.mark.parametrize('kind', ['daily', 'weekly', 'monthly'])
@@ -44,18 +44,21 @@ def test_behavior_policy_alone_invalidates_approved_report_and_requires_new_draf
         assert original['parent_edit_json'] == frozen['parent_edit_json']
 
 
-def test_daily_retraction_refreshes_actual_behavior_and_keeps_approved_history(flow):
-    db, repo, daily, delivery = flow
-    sid = daily['session_id']
+def save_intervention_during_study(db, repo, sid):
     service = BehaviorModelService(db)
     service.initialize()
     at = datetime.fromisoformat(repo.get_session(sid)['started_at'])
-    event = ObservableEvent(child_id=CHILD, session_id=sid, occurred_at=at.isoformat(),
+    event = ObservableEvent(child_id=CHILD, session_id=sid, occurred_at=at.isoformat(), event_id='daily-stall',
         event_type='work.stall', source='local_vision', confidence=.95)
     service.ingest(event)
     intervention = service.decide_intervention(CHILD, sid, (at + timedelta(minutes=1)).isoformat())
     service.record_feedback(intervention['intervention_id'], True, (at + timedelta(minutes=2)).isoformat(),
         client_action_id='daily-behavior-feedback', child_id=CHILD, session_id=sid)
+
+
+def test_daily_retraction_refreshes_actual_behavior_and_keeps_approved_history(tmp_path):
+    db, repo, daily, delivery = prepare_daily_report(tmp_path, while_studying=save_intervention_during_study)
+    service = BehaviorModelService(db)
     current = repo.get_daily_report(daily['report_id'])
     assert current['evidence']['behavior_intervention_feedback']
     parents = delivery.snapshots
@@ -64,7 +67,7 @@ def test_daily_retraction_refreshes_actual_behavior_and_keeps_approved_history(f
     parents.approve(snapshot['snapshot_id'])
     with db.connect() as c:
         frozen = dict(c.execute('SELECT * FROM parent_report_snapshot WHERE snapshot_id=?', (snapshot['snapshot_id'],)).fetchone())
-    service.retract_event(event.event_id, CHILD, 'daily-behavior-retract', 'Correction')
+    service.retract_event('daily-stall', CHILD, 'daily-behavior-retract', 'Correction')
     with db.connect() as c:
         c.execute('PRAGMA query_only=ON')
         assert not parents.snapshot_source_current(c, frozen)

@@ -15,6 +15,16 @@ function fixture(saved: VoiceOnboardingProgress | null = null, name = '小知') 
 }
 
 describe('voice tutorial progress', () => {
+  it.each(['', '小知'])('keeps tutorial progress intact on paper entry and supports explicit restart, name=%s',async name=>{
+    const {runtime,bridge}=fixture(record('document_practice'),name)
+    runtime.waitForRequest()
+    expect(runtime.snapshot).toEqual({phase:'idle',step:null,prompt:'',silent:true})
+    expect(bridge.saveVoiceOnboarding).not.toHaveBeenCalled()
+    expect(await runtime.restart()).toBe(true)
+    expect(bridge.saveVoiceOnboarding).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({childId:'child-a',step:'wake_practice'}))
+    expect(runtime.snapshot).toMatchObject({phase:name?'active':'naming',silent:false})
+  })
+
   it('persists the exact prepared deferral before advancing and retains its timestamp after disk failure', async () => {
     const { runtime, bridge } = fixture(record('study_practice'))
     await runtime.load()

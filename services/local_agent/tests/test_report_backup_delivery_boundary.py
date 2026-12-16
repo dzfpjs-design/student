@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import threading
 
 from home_study_agent.database import Database, ExternalEffectBusyError
+from home_study_agent.family_clock import family_today
 from home_study_agent.privacy_lifecycle import PrivacyLifecycleService
 from home_study_agent.report_delivery import DeliveryStateError, ReportDeliveryService
 from home_study_agent.report_followup import ReportFollowupService
@@ -24,7 +25,7 @@ def test_restoring_pre_send_backup_cannot_automatically_send_a_report_again(flow
     queued = delivery.enqueue(snapshot["snapshot_id"], recipient["recipient_id"])
     reviewed = delivery.snapshots.record_feedback(snapshot['snapshot_id'], 4, 2, '合成家长反馈', 'before-restore-feedback')
     assert reviewed['feedback_current_status'] == 'active'
-    planning_date = (datetime.now().date() + timedelta(days=1)).isoformat()
+    planning_date = (family_today() + timedelta(days=1)).isoformat()
     followup = ReportFollowupService(db)
     assert any(item['evidence_kind'] == 'report_experience' for item in followup.project_for_plan(report['child_id'], planning_date)['items'])
     assert repository.report_evidence(report['session_id'])['coaching_decisions']

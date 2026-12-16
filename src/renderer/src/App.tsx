@@ -23,7 +23,7 @@ type ScreenState =
   | { kind: 'loading' }
   | { kind: 'parent_recovery' }
   | { kind: 'rotation_recovery' }
-  | { kind: 'error'; message: string }
+  | { kind: 'error'; message: string; entryRetry?: boolean }
   | { kind: 'ready'; data: BootstrapState }
 
 type RecoveryDestination =
@@ -43,6 +43,19 @@ function setupIncomplete(setup: InstallationSetupStatus, secretReady: boolean): 
 
 function requiresInstallationSetup(setup: InstallationSetupStatus, secretReady: boolean): boolean {
   return setupIncomplete(setup, secretReady) && !(setup.existing_family === true && setup.parent_pin_configured === true)
+}
+
+function boundDocumentCamera(data: BootstrapState): boolean {
+  return data.devices.some(device => device.device_type === 'document_camera' && !!device.historical_binding?.verified_at)
+}
+
+function launchChild(data: BootstrapState): ChildProfile | undefined {
+  // A shared installation needs an identified child. Never infer one by order or grade.
+  const { active_session: active, children } = data
+  if (active) return children.find(item => item.child_id === active.child_id)
+  if (children.length !== 1 || data.privacy_paused || data.recovery?.unclean_restart_detected
+      || data.recovery?.sensors_forced_paused || !boundDocumentCamera(data)) return
+  return children[0]
 }
 
 function AppContent(): React.JSX.Element {
@@ -72,6 +85,7 @@ function AppContent(): React.JSX.Element {
   const [deliverySetupPending, setDeliverySetupPending] = useState(false)
   const [installationSmtpSecretConfigured, setInstallationSmtpSecretConfigured] = useState(false)
   const initialResumeChecked = useRef(false)
+  const launchRetry = useRef<{ childId: string; sessionId?: string } | null>(null)
   const automaticRuntimeRecoveryAttempted = useRef(false)
   const handoffInFlight = useRef<symbol | null>(null)
   const viewGeneration = useRef(0)
@@ -126,9 +140,16 @@ function AppContent(): React.JSX.Element {
       const secret = setup?.smtp_secret_check_required
         ? await window.desktop?.getReportDeliverySecretStatus?.().catch(() => null) ?? null
         : null
-      const readiness = await readTrialReadiness(data)
-      const pending = readProfileSwitchHandoff()
+      const setupRequired = setup && requiresInstallationSetup(setup, Boolean(secret?.smtpPasswordConfigured))
+      const settings = setupRequired
+        ? { allowed: false, missing: ['请先完成安装初始化'], unconfirmed: false }
+        : await readTrialReadiness(data)
       if (!isCurrent()) return
+      const pending = settings.allowed ? readProfileSwitchHandoff() : null
+      const missingTarget = pending && !pending.activated && !data.children.some(child => child.child_id === pending.targetChildId)
+      const readiness = missingTarget
+        ? { allowed: false, missing: ['上次切换的学生档案不在当前家庭中，请家长核对后重试。'], unconfirmed: true }
+        : settings
       window.dispatchEvent(new Event('hsc-rotation-pending-changed'))
       publishTrialReadiness(readiness)
       if (!readiness.allowed) setWorkspace(null)
@@ -146,7 +167,7 @@ function AppContent(): React.JSX.Element {
       } else if (readiness.allowed && pending) void acknowledgeProfileSwitch(pending)
       setInstallationSmtpSecretConfigured(Boolean(secret?.smtpPasswordConfigured))
       setDeliverySetupPending(Boolean(setup && setupIncomplete(setup, Boolean(secret?.smtpPasswordConfigured))))
-      setInstallationSetup(setup && requiresInstallationSetup(setup, Boolean(secret?.smtpPasswordConfigured)) ? setup : null)
+      setInstallationSetup(setupRequired ? setup : null)
       setScreen({ kind: 'ready', data })
     } catch (error) {
       if (!isCurrent()) return
@@ -212,14 +233,14 @@ function AppContent(): React.JSX.Element {
         setWorkspaceRecoveryHeld(false)
       } else if (destination.kind === 'profile_transition' && !privacyHeld.current) {
         const pending = readProfileSwitchHandoff()
-        if (!sameProfileTransition(pending, destination)) throw new Error('RECOVERY_PROFILE_TRANSITION_CHANGED')
+        if (!sameProfileTransition(pending, destination)
+          || !data.children.some(child => child.child_id === destination.targetChildId)) throw new Error('RECOVERY_PROFILE_TRANSITION_CHANGED')
         const restored = await resolveProfileSwitchDestination(pending)
         if (!current() || privacyHeld.current) return
         const latest = readProfileSwitchHandoff()
         if (!sameProfileTransition(latest, destination)
           || latest.receipt?.output.target_session_id !== restored.handoff.receipt?.output.target_session_id
-          || restored.workspace.session.child_id !== destination.targetChildId
-          || !data.children.some(child => child.child_id === destination.targetChildId)) throw new Error('RECOVERY_PROFILE_TRANSITION_CHANGED')
+          || restored.workspace.session.child_id !== destination.targetChildId) throw new Error('RECOVERY_PROFILE_TRANSITION_CHANGED')
         markProfileSwitchActivated(restored.handoff)
         void acknowledgeProfileSwitch(restored.handoff)
         recoveryDestination.current = { kind: 'workspace', sessionId: restored.workspace.session.session_id, childId: restored.workspace.session.child_id }
@@ -263,9 +284,15 @@ function AppContent(): React.JSX.Element {
     void load()
     const retry = (): void => {
       try {
+        // Neither a timer nor reconnecting should consume a handoff or reset
+        // the parent's setup form while the child entry is explicitly locked.
+        if (trialReadinessRef.current?.allowed === false) return
         const pending = readProfileSwitchHandoff()
         // An activated receipt only acknowledges the same result; no view change.
-        if (pending?.activated) { void acknowledgeProfileSwitch(pending); return }
+        if (pending?.activated) {
+          if (trialReadinessRef.current?.allowed) void acknowledgeProfileSwitch(pending)
+          return
+        }
         if (handoffInFlight.current || automaticRecoveryActive.current) return
         if (navigationVersion.current === 0) { if (pending) void load(); return }
         if (!privacyHeld.current && sameProfileTransition(pending, recoveryDestination.current)) {
@@ -287,7 +314,7 @@ function AppContent(): React.JSX.Element {
   }, [])
 
   useEffect(() => {
-    if (screen.kind !== 'error' || !window.desktop?.getRuntimeConfig) return
+    if (screen.kind !== 'error' || screen.entryRetry || !window.desktop?.getRuntimeConfig) return
     // Handoffs have their own bounded retry loop; service-ready polling must
     // not turn a rejected switch into an immediate retry/render loop.
     try { if (readProfileSwitchHandoff()) return } catch { return }
@@ -388,7 +415,8 @@ function AppContent(): React.JSX.Element {
     }
   }, [])
 
-  const start = async (child: ChildProfile, voiceCommand?: string, wakeOnly = false,householdEntry?:import('./types').HouseholdNativeEntry): Promise<void> => {
+  const start = async (child: ChildProfile, voiceCommand?: string, wakeOnly = false,
+    householdEntry?: import('./types').HouseholdNativeEntry, coldStart = false): Promise<void> => {
     if (!trialReadinessRef.current?.allowed) return
     navigate({ kind: 'transition' })
     privacyHeld.current = false
@@ -401,10 +429,18 @@ function AppContent(): React.JSX.Element {
     try {
       const pending = readProfileSwitchHandoff()
       if (pending && !pending.activated) { await load(); return }
-      const session = screen.kind === 'ready' && screen.data.active_session?.child_id === child.child_id
-        ? screen.data.active_session
-        : await localApi.startSession(child.child_id)
+      const active = screen.kind === 'ready' ? screen.data.active_session : null
+      const session = active?.child_id === child.child_id ? active : await localApi.startSession(child.child_id)
       if (!isCurrent()) return
+      if (session.child_id !== child.child_id || session.status !== 'active') throw new Error('WORKSPACE_SCOPE_CHANGED')
+      if (session === active && screen.kind === 'ready' && boundDocumentCamera(screen.data)
+          && !screen.data.privacy_paused && !screen.data.recovery?.sensors_forced_paused
+          && session.observation_status === 'enabled' && (coldStart || session.state === 'check_in')) {
+        const entered = await localApi.enterPaperWorkspace(session.session_id, child.child_id, coldStart)
+        if (!isCurrent()) return
+        if (entered.session_id !== session.session_id || entered.child_id !== child.child_id || entered.status !== 'active')
+          throw new Error('WORKSPACE_SCOPE_CHANGED')
+      }
       const restored = await localApi.sessionWorkspace(session.session_id)
       if (isCurrent()) {
         if (restored.session.session_id !== session.session_id || restored.session.child_id !== child.child_id) throw new Error('WORKSPACE_SCOPE_CHANGED')
@@ -413,8 +449,15 @@ function AppContent(): React.JSX.Element {
       }
     } catch (error) {
       if (!isCurrent()) return
+      // Retry from a fresh bootstrap. A lost response may already have opened the session.
+      const retryExhausted = coldStart && launchRetry.current !== null
+      if (coldStart) {
+        initialResumeChecked.current = false
+        launchRetry.current ??= { childId: child.child_id,
+          sessionId: screen.kind === 'ready' ? screen.data.active_session?.session_id : undefined }
+      }
       setScreen({
-        kind: 'error',
+        kind: 'error', entryRetry: retryExhausted,
         message: error instanceof ApiError ? error.message : '今天的学习会话未能创建。'
       })
     } finally {
@@ -496,11 +539,13 @@ function AppContent(): React.JSX.Element {
         setScreen({ kind: 'ready', data })
         return
       }
+      if (!data.children.some(child => child.child_id === original.childId)) throw new Error('PARENT_RETURN_SCOPE_CHANGED')
       const restored = await localApi.sessionWorkspace(original.sessionId)
       if (!isCurrent()) return
       if (restored.session.session_id !== original.sessionId || restored.session.child_id !== original.childId) throw new Error('PARENT_RETURN_SCOPE_CHANGED')
       parentReturn.current = null
       setParentOpen(false)
+      setScreen({ kind: 'ready', data })
       setWorkspace(restored)
       setWorkspaceRecoveryHeld(privacyHeld.current)
     } catch {
@@ -518,10 +563,14 @@ function AppContent(): React.JSX.Element {
     if (initialResumeChecked.current || screen.kind !== 'ready' || installationSetup || !trialReadiness?.allowed
       || parentOpen || parentRequested.current || recoveryDestination.current.kind === 'parent') return
     initialResumeChecked.current = true
-    const active = screen.data.active_session
-    if (!active) return
-    const child = screen.data.children.find((item) => item.child_id === active.child_id)
-    if (child) void start(child)
+    const child = launchChild(screen.data)
+    const pending = launchRetry.current
+    if (pending && (child?.child_id !== pending.childId || (pending.sessionId
+      && screen.data.active_session?.session_id !== pending.sessionId))) {
+      setScreen({ kind: 'error', entryRetry: true, message: '学习档案或会话已变化，未自动切换。请核对后再进入。' })
+      return
+    }
+    if (child) void start(child, undefined, false, undefined, true)
   }, [screen, installationSetup, trialReadiness, parentOpen])
 
   const leaveWorkspace = async (sessionActive: boolean, saved?: ReflectionSavedReceipt): Promise<void> => {
@@ -649,14 +698,22 @@ function AppContent(): React.JSX.Element {
   if (screen.kind === 'error') {
     return (
       <CenteredStatus title="暂时无法进入" detail={screen.message} tone="error">
-        <button className="primary-button" onClick={() => void recover()}>
+        {screen.entryRetry ? <button className="primary-button" onClick={() => {
+          launchRetry.current = null
+          initialResumeChecked.current = false
+          void load()
+        }}><RefreshCw size={18} />重新核对学习档案</button> : <button className="primary-button" onClick={() => void recover()}>
           <RefreshCw size={18} />重启本地服务
-        </button>
+        </button>}
       </CenteredStatus>
     )
   }
 
   const { data } = screen
+  if ((!initialResumeChecked.current && launchChild(data) && boundDocumentCamera(data))
+      || (startingChildId && boundDocumentCamera(data))) {
+    return <CenteredStatus title="正在打开学习空间" detail="正在核对学习档案和高拍仪设置。" />
+  }
   const homeVoiceEnabled = !data.privacy_paused && !data.recovery?.sensors_forced_paused && !privacyHeld.current
   return (
     <main className="app-shell child-home-surface">
@@ -764,7 +821,7 @@ export function App(): React.JSX.Element {
     let requestVersion = 0
     const refresh = (): void => {
       const version = ++requestVersion
-      void window.desktop?.getRuntimeConfig().then(runtime => {
+      void window.desktop?.getRuntimeConfig?.().then(runtime => {
         if (active && version === requestVersion && runtime.status === 'ready') setPending(runtime.rotationKeyUpdatePending === true)
       }).catch(() => undefined)
     }

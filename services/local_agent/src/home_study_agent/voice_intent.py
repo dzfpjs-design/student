@@ -33,6 +33,7 @@ STATE_INTENTS: dict[str, tuple[str, ...]] = {
         "plan_status",
     ),
     "homework_capture": (
+        "add_classroom_recall",
         "add_homework",
         "revise_last_homework_minutes",
         "carryover_continue_today",

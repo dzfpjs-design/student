@@ -62,12 +62,43 @@ def _answer_hash(fields, reported_assisted, independent):
     return _hash([*fields, {'reported_assisted': reported_assisted, 'independent': independent}])
 
 
+def _issued_material(row):
+    return [row[k] for k in ('item_id', 'plan_id', 'day_number', 'child_id', 'position', 'level',
+                             'node_id', 'question', 'reference_json')]
+
+
+def _check_issued_material(row):
+    validation = json.loads(row['validation_json'])
+    if 'issued_digest' in validation and validation['issued_digest'] != _hash(_issued_material(row)):
+        raise ProactivePracticeError('PRACTICE_SOURCE_CHANGED')
+
+
 def saved_answer_hash(row, validation):
     fields = [row['child_id'], row['submit_session'], row['plan_id'], row['day_number'],
               row['item_id'], row['answer'], row['artifact_ref']]
     if 'reported_assisted' in validation:
+        if validation.get('receipt_version') == 2:
+            # A request fingerprint alone cannot attest to the level, task, score
+            # or lesson time that future instruction will rely on.
+            return _hash(['course_answer_v2', _issued_material(row), fields, row['submit_key'],
+                          row['independent'], row['judgement'], row['feedback'], validation])
         return _answer_hash(fields, validation['reported_assisted'], row['independent'])
     return _hash([*fields, not bool(row['independent'])])
+
+
+def valid_graded_item(c, row):
+    # The submission hash freezes a session id, not its present owner after
+    # restore. A child may legitimately resume a sheet from a closed session.
+    if not c.execute("SELECT 1 FROM daily_session WHERE session_id=? AND child_id=?",
+                     (row['submit_session'], row['child_id'])).fetchone():
+        return False
+    try:
+        check = json.loads(row['validation_json'])['answer_check']
+        return bool(row['submit_key'] and row['submit_hash'] and row['judgement'] in ('correct', 'incorrect', 'partial')
+                    and check.get('method') in ('local_exact', 'two_assessments')
+                    and row['submit_hash'] == saved_answer_hash(row, check))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
 
 
 def answer_independence(row):
@@ -263,6 +294,9 @@ class ProactivePractice:
                                ORDER BY position""", (plan_id,day_number,child_id))
             items = []
             for row in rows:
+                _check_issued_material(row)
+                if row['judgement'] and not valid_graded_item(c, row):
+                    raise ProactivePracticeError('PRACTICE_SOURCE_CHANGED')
                 entry = {k:row[k] for k in ('item_id','position','level','node_id','question','judgement','feedback')}
                 validation = json.loads(row['validation_json'])
                 layout = validation.get('workload')
@@ -404,10 +438,11 @@ class ProactivePractice:
                     item_id = str(uuid4())
                     while c.execute('SELECT 1 FROM proactive_practice_item WHERE substr(item_id,1,8)=?',(item_id[:8],)).fetchone():
                         item_id = str(uuid4())
+                    material = [item_id,plan_id,day_number,child_id,pos,level,goal['node_id'],v['prompt'],
+                                _json(v['expected_answer'])]
                     c.execute("""INSERT INTO proactive_practice_item(item_id,plan_id,day_number,child_id,position,level,
                         node_id,question,reference_json,validation_json) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                        (item_id,plan_id,day_number,child_id,pos,level,goal['node_id'],v['prompt'],
-                         _json(v['expected_answer']),_json({'validation':v['validation'],'check':proof, 'workload':{
+                        (*material, _json({'issued_digest':_hash(material), 'validation':v['validation'],'check':proof, 'workload':{
                              'estimated_minutes': slots[pos-1]['estimated_minutes'], 'answer_lines': answer_space(slots[pos-1], v),
                              'time_budget':budget}})))
                 c.execute("UPDATE proactive_practice_batch SET state='ready',claim=NULL WHERE claim=?", (claim,))
@@ -531,13 +566,14 @@ class ProactivePractice:
             if (fields != [row['child_id'],row['submit_session'],row['plan_id'],row['day_number'],
                            row['item_id'],row['answer'],row['artifact_ref']]
                     or (assisted is not reported and not (assisted is None and reported is False))
-                    or row['submit_hash'] != saved_answer_hash(row, saved)):
+                    or not valid_graded_item(c, row)):
                 raise ProactivePracticeError('PRACTICE_ACTION_CONFLICT')
             return self._answer_view(c,scope,row)
         def source(c):
             row = _item(c,scope,item_id)
             if row['judgement']:
                 raise ProactivePracticeError('PRACTICE_ALREADY_ANSWERED')
+            _check_issued_material(row)
             if row['answer_claim'] != claim:
                 raise ProactivePracticeError('PRACTICE_SOURCE_CHANGED')
             if artifact_id:
@@ -565,7 +601,6 @@ class ProactivePractice:
             # disclosure of help on this same worksheet item.
             helped = bool(row['pending_assisted'] or assisted or _current_help_disclosure(_passages(answer)))
             independent = 0 if helped else 1 if assisted is False else None
-            digest = _answer_hash(fields, assisted, independent)
             validation = json.loads(row['validation_json'])
             validation['pending_independent'] = independent == 1
             validation['pending_submitted_at'] = _now()
@@ -575,11 +610,11 @@ class ProactivePractice:
                       (answer,artifact_id,True if helped else assisted,session_id,pending_validation,item_id))
             c.commit()
             receipt = _receipt(c,scope,day_context(c, **scope, include_learning_state=False)) if local is None else None
-            material_hash = _hash([row['question'],row['reference_json'],pending_validation])
+            material_hash = _hash([_issued_material(row),pending_validation])
         def fresh(c):
             self._guard(scope,receipt)(c)
             row = source(c)
-            if _hash([row['question'],row['reference_json'],row['validation_json']]) != material_hash:
+            if _hash([_issued_material(row),row['validation_json']]) != material_hash:
                 raise ProactivePracticeError('PRACTICE_SOURCE_CHANGED')
         checks = None
         model_calls = {}
@@ -623,13 +658,19 @@ class ProactivePractice:
             validation.pop('pending_independent')
             validation.pop('pending_submitted_at')
             validation['answer_check'] = {'method':'two_assessments' if local is None else 'local_exact','checks':checks,
-                                          'calls':model_calls,'submitted_at':_now(), 'reported_assisted':assisted}
+                                          'calls':model_calls,'submitted_at':_now(), 'reported_assisted':assisted,
+                                          'receipt_version':2}
+            graded = dict(row, answer=answer, judgement=judgement, feedback=feedback, independent=independent,
+                          submit_session=session_id, submit_key=client_action_id, artifact_ref=artifact_id)
+            digest = saved_answer_hash(graded, validation['answer_check'])
             c.execute("""UPDATE proactive_practice_item SET answer=?,judgement=?,feedback=?,independent=?,
                       submit_session=?,submit_key=?,submit_hash=?,artifact_ref=?,validation_json=?,
                       pending_answer=NULL,pending_artifact_ref=NULL,pending_assisted=NULL,pending_session=NULL WHERE item_id=?""",
                       (answer,judgement,feedback,independent,session_id,client_action_id,digest,artifact_id,_json(validation),item_id))
-            rows = list(c.execute("""SELECT node_id,judgement,independent,position,level,answer,validation_json FROM proactive_practice_item
+            rows = list(c.execute("""SELECT * FROM proactive_practice_item
                       WHERE plan_id=? AND day_number=? AND child_id=? ORDER BY position""",(plan_id,day_number,child_id)))
+            if any(r['judgement'] and not valid_graded_item(c, r) for r in rows):
+                raise ProactivePracticeError('PRACTICE_SOURCE_CHANGED')
             if all(r['judgement'] for r in rows):
                 record_day_result(c,**scope,results=[dict(node_id=r['node_id'],judgement=r['judgement'],
                     independent=answer_independence(r),level=r['level'],position=r['position']) for r in rows])

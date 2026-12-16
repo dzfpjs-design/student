@@ -1,3 +1,4 @@
+import { beginOrdinaryResponse, registerOrdinarySession } from './ordinaryResponseGrant'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { localApi } from './api'
 import { cancelLocalSpeech, localPlaybackOverlap, queueLocalPcm, speakLocally } from './LocalInputs'
@@ -14,6 +15,19 @@ describe('local and managed playback provenance', () => {
   })
   afterEach(() => { cancelLocalSpeech(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
   const start = () => utterance.onstart?.(new Event('start') as SpeechSynthesisEvent)
+
+  it('cancelling an old public key leaves the current child’s prompt intact until a global stop', () => {
+    const owner = {sessionId:'current',childId:'child',state:'study'}
+    const dispose = registerOrdinarySession(owner)
+    try {
+      const prompt = beginOrdinaryResponse({...owner,prompt:{},text,isCurrent:()=>true})
+      expect(prompt.playbackCurrent()).toBe(true)
+      cancelLocalSpeech('runtime-public-other')
+      expect(prompt.playbackCurrent()).toBe(true)
+      cancelLocalSpeech()
+      expect(prompt.playbackCurrent()).toBe(false)
+    } finally { dispose() }
+  })
 
   it('registers only actual local-only playback and orders ended after started acknowledgement', async () => {
     let acknowledge!: (value: { playback_id: string }) => void

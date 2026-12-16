@@ -47,7 +47,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 25
+OCR_PIPELINE_VERSION = 26
 
 
 def _incomplete_reread(reading: dict) -> bool:
@@ -1309,10 +1309,19 @@ def _segment_questions(lines: list[dict], page_width: int | None = None, page_he
             marker = False
         section = bool(re.match(r"^[一二三四五六七八九十百]+[、．.]", text))
         column = int(line.get("_column", 0))
-        if current and (column != current_column or section or (marker and not matching_section)):
+        switched_band = bool(current and current[-1].get("_peripheral") != line.get("_peripheral"))
+        # A missed exercise number must not make a complete subquestion
+        # swallow the next paragraph. Leave the new paragraph unnumbered.
+        paragraph = False
+        if (len(current) == 1 and not marker and not matching_section and not section_context
+                and re.fullmatch(r"\s*[(（]\d{1,2}[）)].+[?？]\s*", current[0]["text"])
+                and current[0]["_bbox"] and line["_bbox"]):
+            gap = line["_reading_y"] - current[0]["_reading_y"]
+            paragraph = gap > 2.2 * max(current[0]["_bbox"][3], line["_bbox"][3])
+        if current and (column != current_column or switched_band or paragraph or section or (marker and not matching_section)):
             blocks.append(_block(current, page_width, page_height, section_context, matching_section))
             current = []
-        if column != current_column:
+        if column != current_column or switched_band:
             section_context = ""
             section_bank_open = False
             matching_section = False
@@ -1444,7 +1453,7 @@ def _reading_order(lines: list[dict], page_width: int | None, page_height: int |
         projected = line.get("_layout_x_range", (0.0, 0.0))
         center_x = sum(projected) / 2
         line["_column"] = int(column_split is not None and center_x >= column_split)
-        line["_page_layout_unresolved"] = unresolved
+        line["_page_layout_unresolved"] = unresolved or line.get("_peripheral", False)
         line["_page_boundary"] = ({"offset_x": column_split, "x_per_y": -gutter_slope,
                                   "coordinate_space": "oriented_prepared_image"}
                                  if column_split is not None else None)
@@ -1453,8 +1462,10 @@ def _reading_order(lines: list[dict], page_width: int | None, page_height: int |
         line["_page_x_range"] = [max(0, split_limits[0]) if line["_column"] else 0,
                                   page_width if line["_column"] or split_limits is None else min(page_width, split_limits[1])]
     ordered = []
-    for column in sorted({line["_column"] for line in enriched}):
-        page_lines = [line for line in enriched if line["_column"] == column]
+    def lane(line):
+        return line.get("_peripheral", False), line["_column"]
+    for band in sorted({lane(line) for line in enriched}):
+        page_lines = [line for line in enriched if lane(line) == band]
         slopes = []
         heights = []
         for line in page_lines:
@@ -1490,18 +1501,40 @@ def _page_gutter(lines: list[dict], page_width: int | None) -> float | None:
     A question or section heading spanning internal matching/option columns
     rules out that split. No midpoint fallback may bisect a recognized line.
     """
-    ranges = sorted(line["_layout_x_range"] for line in lines if line.get("_layout_x_range"))
-    if not page_width or len(ranges) < 4:
+    located = sorted((line for line in lines if line.get("_layout_x_range")),
+                     key=lambda line: line["_layout_x_range"])
+    if not page_width or len(located) < 4:
         return None
+    ranges = [line["_layout_x_range"] for line in located]
+    # A book spine, a neighbouring sheet or a margin note can leave a
+    # wider empty strip than the actual gutter. Prefer the split supported
+    # by multiple long lines on *both* sides. Never split through a line.
+    body = [end-start >= page_width*.09 and len(line.get("text", "").strip()) >= 10
+            for (start, end), line in zip(ranges, located)]
+    body_count = sum(body)
+    left_count = 0
     right = ranges[0][1]
     gaps = []
     for index, (x, end) in enumerate(ranges[1:], 1):
+        left_count += body[index-1]
         middle = (right + x) / 2
         if (x - right >= page_width * .01 and page_width * .25 < middle < page_width * .75
                 and index >= 2 and len(ranges) - index >= 2):
-            gaps.append((x - right, middle))
+            gaps.append((min(left_count, body_count-left_count) >= 2, x-right, middle, index))
         right = max(right, end)
-    return max(gaps)[1] if gaps else None
+    if not gaps:
+        return None
+    supported, width, middle, _ = max(gaps)
+    if supported:
+        for _, gap, boundary, index in gaps:
+            if gap <= width or gap < .08 * page_width:
+                continue
+            outside = located[:index] if boundary < middle else located[index:]
+            outside_body = body[:index] if boundary < middle else body[index:]
+            if not any(outside_body):
+                for line in outside:
+                    line["_peripheral"] = True
+    return middle
 
 
 def _line_bbox(line: dict) -> tuple[int, int, int, int] | None:

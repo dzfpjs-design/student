@@ -256,7 +256,10 @@ class SpecializedProgramService:
         occurred_at: str | None = None,
         source_ref: str | None = None,
         notes: str | None = None,
+        _exam_index: bool = False,
     ) -> dict[str, Any]:
+        if client_action_id.startswith("exam-assessment:") != _exam_index:
+            raise SpecializedProgramError("整卷记录只能由原考试提交，请另存家长录入的参考成绩。")
         self.ensure_schema()
         allowed = self.tracks_for_child(child_id)
         if track not in allowed:
@@ -680,17 +683,11 @@ class SpecializedProgramService:
                 (child_id, track, _now()),
             ).fetchall()
             exam_results = {}
-            if connection.execute("SELECT 1 FROM sqlite_master WHERE name='specialized_exam_run'").fetchone():
-                from .exam_simulation import ExamSimulationService
-                for assessment in assessments:
-                    if not assessment['client_action_id'].startswith('exam-assessment:'):
-                        continue
-                    run = connection.execute('SELECT * FROM specialized_exam_run WHERE run_id=? AND child_id=? AND track=? AND subject=?',
-                        (assessment['source_ref'],child_id,track,assessment['subject'])).fetchone()
-                    if (run and run['status'] in {'completed','timed_out'}
-                            and assessment['client_action_id']=='exam-assessment:'+run['run_id']
-                            and assessment['assessment_type']==f"{run['assessment_scope'] or run['mode']}_paper_{run['status']}"):
-                        exam_results[assessment['assessment_id']] = ExamSimulationService.project_current_result(connection,run)
+            from .exam_simulation import ExamSimulationService
+            for assessment in assessments:
+                current = ExamSimulationService.current_assessment_result(connection, assessment)
+                if current is not None:
+                    exam_results[assessment['assessment_id']] = current
             from .learning_feedback import build_learning_feedback
             learning = build_learning_feedback(connection, child_id)
             from .specialized_stages import project_specialized_stages

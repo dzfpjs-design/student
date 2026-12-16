@@ -522,3 +522,24 @@ def test_http_keeps_reading_past_32_captures_with_a_bounded_provenance_window(tm
         assert HIDDEN_RIGHT[0] in latest['text']
         assert len(client.get(route).json()['items']) == 10
         assert client.get(route).json()['items'][0] == latest
+
+
+def test_registered_writing_accepts_width_variants_without_erasing_operator_conflicts():
+    from home_study_agent.document_preview_accumulator import build_page_draft
+
+    def source(text, right):
+        return dict(frame_size=[1000., 1000.], frame_sha256=sha256(text.encode()).hexdigest(),
+                    lines=[dict(text=text, confidence=.98,
+                                original_polygon=[[.2,.3],[right,.3],[right,.33],[.2,.33]])])
+
+    first = source('２４＋１２＝', .38)
+    draft = build_page_draft(PAGE, 'first', first, visual_anchor=True)
+    for name, text in [('filled', '24+12=36'), ('repeat', '２４＋１２＝３６'), ('revision', '２４－１２＝３６')]:
+        draft = build_page_draft(PAGE, name, source(text, .45), anchor_id='first', anchor=first,
+                                 previous=draft, visual_matrix=np.eye(2,3), registration={'status':'verified'})
+        assert draft['merged']
+        if name == 'revision':
+            assert {line['text'] for line in draft['lines']} == {text, '２４＋１２＝３６'}
+            assert all(line['conflict'] for line in draft['lines'])
+        else:
+            assert [(line['text'],line['conflict']) for line in draft['lines']] == [(text,False)]

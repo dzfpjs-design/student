@@ -7,16 +7,18 @@ vi.mock('./LocalInputs', () => ({ HouseholdStandbyVoiceInput: (props: { onWake: 
 vi.mock('./SessionWorkspace', () => ({ SessionWorkspace: () => <div>真实身份已选择，等待初始化</div> }))
 vi.mock('./DeviceAvailabilityStrip', () => ({ DeviceAvailabilityStrip: () => null }))
 import { App } from './App'
+import { installedTrial, readyTrialConfig, trialDesktop } from './test/installedTrial'
 
 describe('spoken first-entry identity', () => {
   afterEach(() => { cleanup(); delete window.desktop; vi.restoreAllMocks() })
   it('uses an unconfigured nickname only to select the child, never silently as their chosen wake word', async () => {
     const child = { child_id: 'child-4', nickname: '小语', grade: '四年级', status: 'active' }
-    doubles.bootstrap.mockResolvedValue({ children: [child], active_session: null, devices: [], model: { configured: false }, privacy_paused: false })
-    doubles.startSession.mockResolvedValue({ session_id: 'session-1', child_id: child.child_id })
-    doubles.sessionWorkspace.mockResolvedValue({ session: { session_id: 'session-1', child_id: child.child_id } })
+    doubles.bootstrap.mockResolvedValue({ ...readyTrialConfig, children: [child], active_session: null, devices: [] })
+    doubles.installationSetupStatus.mockResolvedValue(installedTrial(1))
+    doubles.startSession.mockResolvedValue({ session_id: 'session-1', child_id: child.child_id, status: 'active' })
+    doubles.sessionWorkspace.mockResolvedValue({ session: { session_id: 'session-1', child_id: child.child_id, status: 'active' } })
     const saveWakeWordSettings = vi.fn()
-    window.desktop = { getWakeWordSettings: vi.fn().mockResolvedValue(null), saveWakeWordSettings } as never
+    window.desktop = { ...trialDesktop, getWakeWordSettings: vi.fn().mockResolvedValue(null), saveWakeWordSettings } as never
     render(<App />)
     await screen.findByText('小语')
     await waitFor(() => expect(doubles.onWake).not.toBeNull())

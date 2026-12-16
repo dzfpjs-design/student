@@ -557,3 +557,102 @@ def test_explained_answer_scored_only_with_two_evidence_based_reviews(classroom,
         evidence=json.loads(c.execute('SELECT validation_json FROM proactive_practice_item WHERE item_id=?',(item['item_id'],)).fetchone()[0])
         assert evidence['answer_check']['checks'][1]['response_quotes']==['三个']
         assert set(evidence['answer_check']['calls'])=={'rubric','assessment','verify'}
+
+
+@pytest.mark.parametrize('field,changed', [('judgement','incorrect'), ('question','换过题干'),
+                                         ('level','提高题'), ('reference_json','{}')])
+def test_changed_graded_task_cannot_advance_or_change_later_lessons(classroom,field,changed):
+    from home_study_agent.learner_state import project_learner_state
+    db, plans, cloud, svc, (scope, _) = classroom
+    items = run(svc.generate(**scope,client_action_id='start-day'))['items']
+    def answer(i):
+        return run(svc.answer(**scope, item_id=items[i]['item_id'], answer=['3','6','17'][i],
+                              assisted=False, client_action_id='response-'+str(i)))
+    assert answer(0)['judgement']=='correct'
+    assert answer(1)['judgement']=='correct'
+    ident = items[0]['item_id']
+    with db.connect() as c:
+        before = c.execute(f'SELECT {field} FROM proactive_practice_item WHERE item_id=?',(ident,)).fetchone()[0]
+        assert before != changed
+        c.execute(f'UPDATE proactive_practice_item SET {field}=? WHERE item_id=?',(changed,ident))
+        c.commit()
+    svc = ProactivePractice(Database(db.path),cloud)
+    with db.connect() as c:
+        state = project_learner_state(c,child_id=scope['child_id'],session_id=scope['session_id'])
+        assert not any('course:'+ident in s['evidence_refs'] for s in state['skills'])
+    day = plans.get(child_id=scope['child_id'],plan_id=scope['plan_id'])['days'][0]
+    assert day['practice_progress']==dict(total=3,checked=1,awaiting_review=1)
+    with pytest.raises(ProactivePracticeError, match='PRACTICE_ACTION_CONFLICT'):
+        answer(0)
+    with pytest.raises(ProactivePracticeError, match='PRACTICE_SOURCE_CHANGED'):
+        answer(2)
+    assert plans.get(child_id=scope['child_id'],plan_id=scope['plan_id'])['completed_days']==0
+    with db.connect() as c:
+        c.execute(f'UPDATE proactive_practice_item SET {field}=? WHERE item_id=?',(before,ident))
+        c.commit()
+    assert svc.list_items(**scope)['items'][2]['pending_answer']=='17'
+    assert answer(2)['day_completed']
+
+
+@pytest.mark.parametrize('foreign', [False, True])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_resume_grades_requires_same_child_but_not_same_active_session(classroom, foreign, legacy):
+    from home_study_agent.proactive_plan import export_course_data
+    from home_study_agent.proactive_practice import _hash
+    db, plans, cloud, svc, (scope, _) = classroom
+    items = run(svc.generate(**scope, client_action_id='resume-sheet'))['items']
+    def answer(i):
+        return run(svc.answer(**scope, item_id=items[i]['item_id'], answer=['3','6','17'][i],
+                              assisted=False, client_action_id='answer-'+str(i)))
+    assert answer(0)['judgement'] == 'correct'
+    first = items[0]['item_id']
+    with db.connect() as c:
+        if legacy:
+            old_hash = _hash(['student','a',scope['plan_id'],1,first,'3',None,False])
+            c.execute("""UPDATE proactive_practice_item SET validation_json=json_remove(validation_json,
+                '$.answer_check.reported_assisted','$.answer_check.receipt_version','$.issued_digest'),
+                submit_hash=? WHERE item_id=?""", (old_hash, first))
+        c.execute("INSERT INTO child_profile VALUES('other','小海','四年级','南京','active','now','now')")
+        c.execute("UPDATE daily_session SET child_id=?,status='completed',state='completed' WHERE session_id='a'",
+                  ('other' if foreign else 'student',))
+        c.execute("""INSERT INTO daily_session(session_id,child_id,status,state,started_at,last_checkpoint_at,
+            client_action_id,observation_status) VALUES('b','student','active','study','now','now','start-b','enabled')""")
+        c.commit()
+    scope = {**scope, 'session_id':'b'}
+    svc = ProactivePractice(Database(db.path), cloud)
+    def course():
+        return plans.get(child_id='student',plan_id=scope['plan_id'])
+    assert course()['days'][0]['practice_progress'] == dict(total=3, checked=int(not foreign), awaiting_review=int(foreign))
+    with db.connect() as c:
+        exported = export_course_data(c, 'student')['practice_items']
+        assert any(r['item_id']==first and r['answer']=='3' for r in exported) is (not foreign)
+    if foreign:
+        with pytest.raises(ProactivePracticeError, match='PRACTICE_SOURCE_CHANGED'):
+            svc.list_items(**scope)
+        with pytest.raises(ProactivePracticeError, match='PRACTICE_SOURCE_CHANGED'):
+            answer(1)
+        assert course()['completed_days']==0
+        with db.connect() as c:
+            c.execute("UPDATE daily_session SET child_id='student' WHERE session_id='a'")
+            c.commit()
+    original = svc.list_items(**scope)['items'][0]
+    assert original['reviewed_answer']=='3' and original['independent'] is (None if legacy else True)
+    assert answer(1)['judgement']=='correct'
+    assert answer(2)['day_completed']
+    assert course()['completed_days']==1
+
+
+def test_issued_reference_must_still_match_before_first_grading(classroom):
+    db, _, cloud, svc, (scope, _) = classroom
+    first = run(svc.generate(**scope,client_action_id='issue'))['items'][0]
+    with db.connect() as c:
+        c.execute("UPDATE proactive_practice_item SET question='换题' WHERE item_id=?", (first['item_id'],))
+        c.commit()
+    reopened = ProactivePractice(Database(db.path),cloud)
+    with pytest.raises(ProactivePracticeError,match='PRACTICE_SOURCE_CHANGED'):
+        reopened.list_items(**scope)
+    with pytest.raises(ProactivePracticeError,match='PRACTICE_SOURCE_CHANGED'):
+        run(reopened.answer(**scope,item_id=first['item_id'],answer='3',assisted=False,client_action_id='answer-after-change'))
+    with db.connect() as c:
+        row = c.execute("SELECT answer,judgement,answer_claim FROM proactive_practice_item WHERE item_id=?",(first['item_id'],)).fetchone()
+        assert tuple(row)==(None,None,None)

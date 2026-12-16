@@ -154,6 +154,12 @@ const STEPS = [
   ['completed', '完成']
 ] as const
 
+// The server records a direct paper session separately. Never infer that
+// check-in and recall happened merely because the active stage is homework.
+function isPaperEntry(session: SessionWorkspaceState['session']): boolean {
+  return session.paper_entry === true && session.state !== 'check_in' && session.state !== 'classroom_recall'
+}
+
 const DOCUMENT_REVIEW_REVISION_EVENT = 'hsc-document-review-revision'
 
 const homeworkTypeLabels: Record<string, string> = {
@@ -678,6 +684,9 @@ export function SessionWorkspace({
   onBack: (sessionActive: boolean, saved?: ReflectionSavedReceipt) => void
 }): React.JSX.Element {
   const [workspace, setWorkspace] = useState(initial)
+  const directPaper = isPaperEntry(workspace.session)
+  const steps = directPaper ? STEPS.slice(2) : STEPS
+  const currentStep = stepIndex(workspace.session.state, steps)
   const nativeReflectionHandoff = useRef(false)
   const [mistakeWorkspaceOpen,setMistakeWorkspaceOpen]=useState(false)
   useLayoutEffect(()=>mistakeWorkspaceOpen?pauseHiddenLearningReceivers():undefined,[mistakeWorkspaceOpen])
@@ -995,23 +1004,20 @@ export function SessionWorkspace({
         </button>
         <div>
           <span>{childName}</span>
-          <h1>{stateTitle(workspace.session.state)}</h1>
+          <h1>{directPaper && workspace.session.state === 'homework_capture' ? '写作业' : stateTitle(workspace.session.state)}</h1>
         </div>
         <div className="save-indicator"><Check size={17} />会话已保存</div>
       </header>
 
       {awakeWarning && <p className="inline-notice" role="status">{awakeWarning}</p>}
 
-      <nav className="step-rail" aria-label="今日学习进度">
-        {STEPS.map(([state, label], index) => {
-          const current = stepIndex(workspace.session.state)
-          return (
-            <div className={`step ${index === current ? 'is-current' : ''} ${index < current ? 'is-done' : ''}`} key={state}>
-              <i>{index < current ? <Check size={13} /> : index + 1}</i>
-              <span>{label}</span>
-            </div>
-          )
-        })}
+      <nav className="step-rail" aria-label="今日学习进度" style={{gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))`}}>
+        {steps.map(([state, label], index) => (
+          <div className={`step ${index === currentStep ? 'is-current' : ''} ${index < currentStep ? 'is-done' : ''}`} key={state}>
+            <i>{index < currentStep ? <Check size={13} /> : index + 1}</i>
+            <span>{label}</span>
+          </div>
+        ))}
       </nav>
 
       {error && <div className="inline-error">{error}</div>}
@@ -1277,6 +1283,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
     return () => { current = false }
   }, [workspace.session.child_id, workspace.session.session_id])
   const onboardingDesktop = window.desktop as (NonNullable<typeof window.desktop> & Partial<VoiceOnboardingBridge>) | undefined
+  const directPaper = isPaperEntry(workspace.session)
   const onboardingSupported = Boolean(onboardingDesktop?.getVoiceOnboarding && onboardingDesktop?.saveVoiceOnboarding)
   const onboardingRef = useRef<VoiceOnboardingRuntime | null>(null)
   const [onboarding, setOnboarding] = useState<VoiceOnboardingSnapshot | null>(onboardingSupported ? { phase: 'loading', step: null, prompt: '', silent: true } : null)
@@ -1605,13 +1612,14 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
     const runtime = new VoiceOnboardingRuntime(workspace.session.child_id, wakeSettings?.wakeWord ?? '', bridge, setOnboarding, childGrade)
     onboardingRef.current = runtime
     setOnboarding(runtime.snapshot)
-    void runtime.load()
+    if (directPaper) runtime.waitForRequest()
+    else void runtime.load()
     return () => {
       runtime.dispose()
       if (onboardingRef.current === runtime) onboardingRef.current = null
       tutorialSpeechGeneration.current += 1
     }
-  }, [childGrade, onboardingSupported, privacyStopped, wakeSettingsLoaded, wakeSettingsReadError, workspace.session.child_id])
+  }, [childGrade, directPaper, onboardingSupported, privacyStopped, wakeSettingsLoaded, wakeSettingsReadError, workspace.session.child_id])
 
   useEffect(() => {
     if (!onboarding || privacyStopped || speechSuppressedRef.current) return
@@ -1664,7 +1672,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
     const runtime = onboardingRef.current
     const pendingName = pendingNameRef.current
     const wakeWord = savedWakeSettingsRef.current?.wakeWord
-    const naming = runtime?.snapshot.phase === 'naming' || (!onboardingSupported && !wakeWord && Boolean(window.desktop?.saveWakeWordSettings)) || editingWakeWordRef.current
+    const naming = runtime?.snapshot.phase === 'naming' || (!directPaper && !onboardingSupported && !wakeWord && Boolean(window.desktop?.saveWakeWordSettings)) || editingWakeWordRef.current
     return {
       phase: pendingName ? 'confirm_name' : naming ? 'naming' : 'tutorial',
       ...(runtime?.snapshot.step ? { step: runtime.snapshot.step } : {}),
@@ -1747,10 +1755,11 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
       const value = await readVoiceHandoff(controller.signal, current)
       if (!current() || !value || ['none', 'invalidated'].includes(value.status)) return
       const message = handoffMessage(value)
-      setReply(message); speakReply(message, undefined, { localOnly: true }, true)
+      setReply(message)
+      if (!directPaper) speakReply(message, undefined, { localOnly: true }, true)
     })().catch(() => { /* An unread pointer never authorizes a replay. Explicit retry will read it again. */ })
     return () => { controller.abort(); voiceHandoffEpoch.current += 1 }
-  }, [wakeSettingsLoaded, wakeSettingsReadError, privacyStopped, onboardingSupported, Boolean(onboarding),
+  }, [directPaper, wakeSettingsLoaded, wakeSettingsReadError, privacyStopped, onboardingSupported, Boolean(onboarding),
     workspace.session.session_id, workspace.session.child_id])
 
   const readTutorialRecovery = async (context: VoiceInteractionContext, signal: AbortSignal, current: () => boolean): Promise<VoiceInteractionRecovery | null> => {
@@ -1834,7 +1843,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
       }
       let pendingName = pendingNameRef.current
       const wakeWord = savedWakeSettingsRef.current?.wakeWord
-      const naming = runtime?.snapshot.phase === 'naming' || (!onboardingSupported && !wakeWord && Boolean(window.desktop?.saveWakeWordSettings)) || editingWakeWordRef.current
+      const naming = runtime?.snapshot.phase === 'naming' || (!directPaper && !onboardingSupported && !wakeWord && Boolean(window.desktop?.saveWakeWordSettings)) || editingWakeWordRef.current
       if (!pendingName && !naming && (!onboardingSupported || runtime?.snapshot.phase === 'idle')) return false
       if (onboardingSupported && !runtime) throw new Error('ONBOARDING_NOT_READY')
       cancelLocalSpeech()
@@ -2228,18 +2237,42 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
     }
   }, [stopGlobalTutorTimeline, workspace.session.session_id, tutorPlayback])
 
-  const curriculumTutorPendingRef = useRef<(() => boolean) | null>(null)
-  const receiveCurriculumTutor = (utterance: string, dispatch: QwenCurriculumTutorDispatch, voiceCurrent: () => boolean): boolean => {
+  const curriculumTutorPendingRef = useRef<{current: () => boolean; release: () => void} | null>(null)
+  const curriculumTutorGeneration = useRef(0)
+  useLayoutEffect(() => () => {
+    curriculumTutorGeneration.current++
+    curriculumTutorPendingRef.current?.release()
+  }, [learningSurfaceVisible, workspace.session.state, workspace.session.session_id, workspace.session.child_id])
+  const receiveCurriculumTutor = (utterance: string, dispatch: QwenCurriculumTutorDispatch, voiceCurrent: () => boolean, signal: AbortSignal): boolean => {
     const { session_id: sessionId, child_id: childId } = workspace.session
-    const current = () => voiceCurrent() && mountedRef.current && !speechSuppressedRef.current && !privacyStopPending(sessionId)
-    if (!current()) return false
-    curriculumTutorPendingRef.current = current
-    setTutorSyncStatus('正在准备这节课的讲解。')
+    const generation = commandGenerationRef.current
+    const authorized = () => !signal.aborted && voiceCurrent() && mountedRef.current && !speechSuppressedRef.current
+      && !privacyStopPending(sessionId) && generation === commandGenerationRef.current
+    if (!authorized()) return false
+    curriculumTutorPendingRef.current?.release()
+    const turn = ++curriculumTutorGeneration.current
+    // Presentation and local speech can outlive the request. Their authority
+    // survives releasing the busy flag, but never another turn or surface.
+    const current = () => turn === curriculumTutorGeneration.current && authorized()
+    const preparing = '正在准备这节课的讲解。'
+    const release = () => {
+      signal.removeEventListener('abort', release)
+      if (curriculumTutorPendingRef.current?.current !== current) return
+      curriculumTutorPendingRef.current = null
+      if (mountedRef.current) setTutorSyncStatus(value => value === preparing ? '' : value)
+    }
+    curriculumTutorPendingRef.current = {current, release}
+    signal.addEventListener('abort', release, {once: true})
+    setTutorSyncStatus(preparing)
     void (async () => {
       try {
         const taught = await localApi.askTutor(sessionId, dispatch.subject, utterance.trim(), 6, undefined, dispatch.action_id)
-        if (!current() || taught.session_id !== sessionId || taught.child_id !== childId) return
-        setTutorSyncStatus('')
+        if (!current()) return
+        if (taught.session_id !== sessionId || taught.child_id !== childId) {
+          setTutorSyncStatus('这次讲解和当前课堂不匹配，请重新提问。')
+          return
+        }
+        release()
         await presentGlobalTutorTurn(taught, { localOnly: true, isCurrent: current })
       } catch {
         if (!current()) return
@@ -2248,7 +2281,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
         setReply(message)
         speakReply(message, undefined, { localOnly: true, skipPublicReplyProvider: true, isCurrent: current })
       } finally {
-        if (curriculumTutorPendingRef.current === current) curriculumTutorPendingRef.current = null
+        release()
       }
     })()
     return true
@@ -2383,14 +2416,14 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
         if (current) {
           setWakeSettingsReadError(true)
           setWakeSettingsMessage(cause instanceof Error ? cause.message : '唤醒词设置暂时无法读取。')
-          if (onboardingSupported) setOnboarding({ phase: 'error', step: null, prompt: '名字设置还没能读到。请说“重试”，不会覆盖原来的名字。', silent: false })
+          if (onboardingSupported) setOnboarding({ phase: 'error', step: null, prompt: '名字设置还没能读到。请说“重试”，不会覆盖原来的名字。', silent: directPaper })
         }
       } finally {
         if (current) setWakeSettingsLoaded(true)
       }
     })()
     return () => { current = false }
-  }, [workspace.session.child_id, wakeSettingsReadAttempt, onboardingSupported])
+  }, [workspace.session.child_id, wakeSettingsReadAttempt, onboardingSupported, directPaper])
 
   const saveWakeWord = async (spokenCandidate?: string): Promise<boolean> => {
     if (!mountedRef.current || savingWakeWord.current || speechSuppressedRef.current) return false
@@ -2461,11 +2494,11 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
   }, [workspace.session.session_id])
 
   useEffect(() => {
-    if (onboardingSupported || !window.desktop?.saveWakeWordSettings || !wakeSettingsLoaded || wakeSettings || editingWakeWord || tutorRecovery) return
+    if (directPaper || onboardingSupported || !window.desktop?.saveWakeWordSettings || !wakeSettingsLoaded || wakeSettings || editingWakeWord || tutorRecovery) return
     const message = '先给我起一个唤醒名字吧。直接说一个两到十二个字的短名字，例如“小知”。'
     setReply(message)
     speakReply(message)
-  }, [editingWakeWord, onboardingSupported, tutorRecovery, wakeSettings, wakeSettingsLoaded])
+  }, [directPaper, editingWakeWord, onboardingSupported, tutorRecovery, wakeSettings, wakeSettingsLoaded])
 
   useEffect(() => {
     if ((!tutorRecovery && !pendingTutorCompletion) || busyRef.current || pendingTutorCompletion?.presentationStarted || tutorialSpeechOwners.has(workspace.session.session_id)) return
@@ -2935,7 +2968,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
   const hasVoiceInteractionContext = (): boolean => Boolean(
     wakeSettingsReadError || voiceHandoffReadUnconfirmed.current || voiceHandoffRef.current || pendingNameRef.current || editingWakeWordRef.current
     || (onboardingSupported && onboardingRef.current?.snapshot.phase !== 'idle')
-    || (!onboardingSupported && !savedWakeSettingsRef.current && window.desktop?.saveWakeWordSettings)
+    || (!directPaper && !onboardingSupported && !savedWakeSettingsRef.current && window.desktop?.saveWakeWordSettings)
   )
 
   const isLocalPrivacyStop = (value: string): boolean => {
@@ -4951,7 +4984,13 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
         }
         return
       }
-      const response = resumeCheck && !persistedTurn
+      const intakeUnconfirmed = outcomeOwnedByRuntime && persistedTurn?.runtime_execution_location === 'server'
+        && ['homework.add', 'homework.add_batch', 'recall.add', 'recall.add_batch'].includes(persistedTurn.runtime_capability ?? '')
+        && (cause instanceof VoiceActionTimeoutError || cause instanceof TypeError
+          || (cause instanceof ApiError && (cause.status === undefined || cause.status >= 500)))
+      const response = intakeUnconfirmed
+        ? '这次录入还没收到确认。可以说“重试”，我会先核对刚才的记录。'
+        : resumeCheck && !persistedTurn
         ? '原话的续接结果还未确认，原编号和原话仍保留，没有自动重做。可以先核对刚才请求，不用重复提交答案。'
         : diagnosticReplayReadFailed ? DIAGNOSTIC_READ_FAILURE_MESSAGE : cause instanceof ProfileSwitchPendingError ? cause.message : cause instanceof VoiceActionTimeoutError
         ? '这一步没有收到处理回执，不能确认是否保存，也没有自动重试。可以说“重试加载错题”核对原记录，或“继续当前任务”；高拍仪可以再说“查看当前页面”。请不要直接重复提交刚才的答案。'
@@ -5553,7 +5592,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
         {qwenRealtimeActive ? <QwenRealtimeVoiceInput
           explicitControlsVisible={!collapsed}
           onKeyboardCaptureStart={() => setCollapsed(false)}
-          explicitReplyBusy={() => !!tutorPresentationOwnerRef.current || curriculumTutorPendingRef.current?.() === true}
+          explicitReplyBusy={() => !!tutorPresentationOwnerRef.current || curriculumTutorPendingRef.current?.current() === true}
           onExplicitPlaybackInterrupt={() => {
             if (!globalTutorPlayingRef.current) return false
             stopGlobalTutorTimeline()
@@ -5635,7 +5674,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
         /> : segmentedVoiceActive ? <>
           <HandsFreeVoiceInput
             sessionId={workspace.session.session_id}
-            purpose={tutorialActive || voiceWakeNameSetup || (!onboardingSupported && !wakeSettings) ? 'wake_word_setup' : 'agent_command'}
+            purpose={tutorialActive || voiceWakeNameSetup || (!directPaper && !onboardingSupported && !wakeSettings) ? 'wake_word_setup' : 'agent_command'}
             childId={workspace.session.child_id} audioDeviceId={boundAudioDeviceId}
             onTranscript={receiveHandsFreeTranscript} onRuntimeStatusChange={receiveRuntimeStatus}
             wakeWord={!editingWakeWord && wakeSettings?.enabled
@@ -5662,7 +5701,7 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
           setVoiceDelivery('interrupted')
         }}><VolumeX size={18} /></button>
       </div>
-      {wakeSettingsLoaded && (!wakeSettings || editingWakeWord) && <div className="wake-word-setup" aria-label="初始化唤醒词"><strong>{wakeSettings ? '修改唤醒词' : onboarding?.phase === 'idle' ? '暂未设置唤醒词' : '先给学习伙伴起一个唤醒词'}</strong><span>{wakeSettings ? '家长可以在这里维护设置。' : onboarding?.phase === 'idle' ? '可以直接说学习请求。' : '请说一个短名字，确认后才会保存。'}</span>{editingWakeWord && <div className="wake-word-entry"><input aria-label="唤醒词" value={wakeWordDraft} maxLength={12} placeholder="例如：小知" onChange={(event) => setWakeWordDraft(event.target.value)} /><select aria-label="连续对话静默时间" value={wakeInactivitySeconds} onChange={(event) => setWakeInactivitySeconds(Number(event.target.value))}><option value={30}>30秒</option><option value={45}>45秒</option><option value={60}>60秒</option><option value={90}>90秒</option><option value={120}>2分钟</option></select><button className="primary-button" disabled={!wakeWordDraft.trim() || savingWakeWord.current} onClick={() => void saveWakeWord()}>保存并开始监听</button>{wakeSettings && <button className="secondary-button" onClick={() => { setEditingWakeWord(false); setWakeWordDraft(wakeSettings.wakeWord) }}>取消</button>}</div>}</div>}
+      {wakeSettingsLoaded && (editingWakeWord || (!wakeSettings && (!directPaper || onboarding?.phase === 'naming'))) && <div className="wake-word-setup" aria-label="初始化唤醒词"><strong>{wakeSettings ? '修改唤醒词' : onboarding?.phase === 'idle' ? '暂未设置唤醒词' : '先给学习伙伴起一个唤醒词'}</strong><span>{wakeSettings ? '家长可以在这里维护设置。' : onboarding?.phase === 'idle' ? '可以直接说学习请求。' : '请说一个短名字，确认后才会保存。'}</span>{editingWakeWord && <div className="wake-word-entry"><input aria-label="唤醒词" value={wakeWordDraft} maxLength={12} placeholder="例如：小知" onChange={(event) => setWakeWordDraft(event.target.value)} /><select aria-label="连续对话静默时间" value={wakeInactivitySeconds} onChange={(event) => setWakeInactivitySeconds(Number(event.target.value))}><option value={30}>30秒</option><option value={45}>45秒</option><option value={60}>60秒</option><option value={90}>90秒</option><option value={120}>2分钟</option></select><button className="primary-button" disabled={!wakeWordDraft.trim() || savingWakeWord.current} onClick={() => void saveWakeWord()}>保存并开始监听</button>{wakeSettings && <button className="secondary-button" onClick={() => { setEditingWakeWord(false); setWakeWordDraft(wakeSettings.wakeWord) }}>取消</button>}</div>}</div>}
       {wakeSettingsLoaded && wakeSettings && !editingWakeWord && <div className="wake-word-status">{!qwenRealtimeActive && <span>{wakeListenerMessage(realtimeVoiceStatus, wakeSettings, privacyStopped)}</span>}<button className="secondary-button" onClick={() => setEditingWakeWord(true)}>修改唤醒词</button></div>}
       {wakeSettingsMessage && <small className="wake-word-message">{wakeSettingsMessage}</small>}
       <div className="agent-calibration"><VoiceCalibrationPanel childId={workspace.session.child_id} sessionId={workspace.session.session_id} sessionScoped onBoundAudioDeviceIdChange={receiveBoundAudioDeviceId} onMicrophoneBindingReadyChange={setMicrophoneBindingReady} /></div>
@@ -6952,7 +6991,7 @@ function HomeworkStep({
     <div className="form-layout">
       <div className="form-main">
         <span className="section-kicker">今日作业</span>
-        <h2>把要完成的事情列清楚</h2>
+        <h2>{isPaperEntry(workspace.session) ? '可以直接写作业，需要时再问我。' : '把要完成的事情列清楚'}</h2>
         {workspace.carryover_candidates.length > 0 && (
           <section className="carryover-review" aria-label="处理上次延期任务">
             <div>
@@ -8667,9 +8706,9 @@ function SavedList({ title, empty, items }: { title: string; empty: string; item
   )
 }
 
-function stepIndex(state: string): number {
+function stepIndex(state: string, steps: ReadonlyArray<typeof STEPS[number]>): number {
   const normalized = state === 'break' ? 'study' : state === 'evolving' ? 'reflection' : state
-  const index = STEPS.findIndex(([candidate]) => candidate === normalized)
+  const index = steps.findIndex(([candidate]) => candidate === normalized)
   return index === -1 ? 0 : index
 }
 

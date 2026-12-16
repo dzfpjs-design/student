@@ -439,14 +439,36 @@ class ParentActionEvidenceService:
                 "updated_at": row["created_at"], "binding_status": "bound",
                 "evidence_kind": "parent_reported_action"}
 
+    @staticmethod
+    def _feedback_chain(c, child_id, report_id, snapshot_id):
+        """Check the whole journal. Filtering out a bad withdrawal would revive stale feedback."""
+        rows = c.execute("SELECT * FROM parent_action_feedback_event WHERE snapshot_id=? ORDER BY revision",
+                         (snapshot_id,)).fetchall()
+        for revision, row in enumerate(rows, 1):
+            try:
+                payload = json.loads(row['payload_json'])
+                if (row['child_id'] != child_id or row['revision'] != revision or not isinstance(payload, dict)
+                        or set(payload) != {'executed','executed_at','effectiveness','stress_rating','notes_summary','reason'}
+                        or row['request_json'] != _json({**payload, 'snapshot_id': snapshot_id, 'report_id': report_id,
+                            'operation': row['operation'], 'expected_revision': revision - 1})):
+                    return None
+                _time(row['created_at'])
+            except (ValueError, TypeError, OverflowError):
+                return None
+        return rows
+
     def _get(self, c, child_id, snapshot_id, *, _active_cache=None):
         row = c.execute("SELECT * FROM parent_action_snapshot WHERE snapshot_id=? AND child_id=?", (snapshot_id, child_id)).fetchone()
         if not row:
             raise ValueError("PARENT_ACTION_NOT_FOUND_OR_NOT_OWNED")
-        latest = c.execute("SELECT * FROM parent_action_feedback_event WHERE snapshot_id=? ORDER BY revision DESC LIMIT 1", (snapshot_id,)).fetchone()
+        chain = self._feedback_chain(c, child_id, row['report_id'], snapshot_id)
+        latest = chain[-1] if chain else None
         frozen = json.loads(row["payload_json"])
         feedback_eligibility = ({"feedback_eligibility": self._historical_feedback_eligibility(c, row, frozen, _active_cache=_active_cache)}
             if frozen.get("review_binding") else {})
+        if chain is None:
+            feedback_eligibility = {"feedback_eligibility": {"record_allowed": False, "approval_witness_valid": False,
+                "current_execution_granted": False, "reason": "invalid_approval_witness"}}
         return {**frozen, **feedback_eligibility, "snapshot_id": snapshot_id,
                 "version": row["version"], "fingerprint": row["fingerprint"],
                 "created_at": row["created_at"], "binding_status": "bound", "feedback": self._event(latest, row["report_id"], dict(row).get('period_report_id'))}
@@ -507,7 +529,8 @@ class ParentActionEvidenceService:
             if not self._available(c):
                 raise ValueError("PARENT_ACTION_SNAPSHOT_UNAVAILABLE")
             snapshot = self._get(c, child_id, snapshot_id)
-            return [self._event(row, snapshot["report_id"], snapshot.get('period_report_id')) for row in c.execute("SELECT * FROM parent_action_feedback_event WHERE snapshot_id=? ORDER BY revision", (snapshot_id,))]
+            chain = self._feedback_chain(c, child_id, snapshot['report_id'], snapshot_id)
+            return [self._event(row, snapshot["report_id"], snapshot.get('period_report_id')) for row in chain or ()]
 
     def list_actions(self, child_id, report_id):
         with self.database.connect() as c:
@@ -556,6 +579,8 @@ class ParentActionEvidenceService:
             snapshot = self._get(c, child_id, snapshot_id)
             if snapshot["report_id"] != report_id:
                 raise ValueError("PARENT_ACTION_REPORT_MISMATCH")
+            if self._feedback_chain(c, child_id, report_id, snapshot_id) is None:
+                raise ValueError("PARENT_ACTION_REVISION_CONFLICT")
             prior = c.execute("SELECT * FROM parent_action_feedback_event WHERE child_id=? AND client_action_id=?", (child_id, client_action_id)).fetchone()
             if prior:
                 if prior["request_json"] != request:
@@ -594,9 +619,11 @@ class ParentActionEvidenceService:
             FROM parent_action_feedback_event e JOIN parent_action_snapshot s ON s.snapshot_id=e.snapshot_id AND s.child_id=e.child_id
             WHERE e.child_id=? AND e.operation='record' AND e.revision=(
               SELECT MAX(revision) FROM parent_action_feedback_event WHERE snapshot_id=e.snapshot_id)
-            ORDER BY e.created_at DESC,e.rowid DESC""", (child_id,)).fetchall()
+            ORDER BY julianday(e.created_at) DESC,e.rowid DESC""", (child_id,)).fetchall()
         items = []
         for row in rows:
+            if self._feedback_chain(c, child_id, row['report_id'], row['snapshot_id']) is None:
+                continue
             frozen = json.loads(row["snapshot_json"])
             if frozen.get('review_binding') and (not self._review_current(c, frozen) or frozen.get('execution_allowed') is False):
                 continue

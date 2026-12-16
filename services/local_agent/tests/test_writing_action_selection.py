@@ -192,6 +192,23 @@ def test_intervening_actual_answer_blocks_old_packet_including_borrowed_transact
         c.rollback()
 
 
+def test_cancelled_shown_prompt_is_not_independent_but_another_reviewed_original_is(supplied):
+    w, service, _, published, _, _ = supplied
+    packet = service.resolve_next_action(w[1], prompt_id=w[3]['prompt_id'], item_version=w[3]['item_version'],
+        kind='independent_check', diagnostic_item_id='diag-pet-writing-2')
+    assert packet['status'] == 'ready'
+    shown = w[2].prepare(w[1], track='pet', preferred_item_id=packet['action']['diagnostic_item_id'],
+        client_action_id='shown-then-cancelled')['prompt']
+    w[2].cancel(w[1],prompt_id=shown['prompt_id'],item_version=shown['item_version'])
+    reopened = WritingTeachingService(Database(w[0].path))
+    assert recheck(reopened, w, packet)['status'] == 'blocked'
+    next_packet = select(reopened, w)
+    assert next_packet['status'] == 'ready'
+    assert next_packet['action']['diagnostic_item_id'] == published['diagnostic_item_id']
+    with w[0].connect() as c:
+        assert c.execute('SELECT COUNT(*) FROM diagnostic_attempt').fetchone()[0] == 1
+
+
 def test_assessment_revision_recheck_preserves_support_and_original_question(writing):
     service, _, _ = ready(writing)
     packet = service.resolve_next_action(writing[1], prompt_id=writing[3]['prompt_id'],

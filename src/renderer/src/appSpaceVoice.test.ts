@@ -169,3 +169,40 @@ it('shares one keyboard listener and removes it after the last binding', () => {
   expect(detach.mock.calls.filter(([type]) => type === 'keydown')).toHaveLength(1)
   expect(down()).toBe(true)
 })
+
+it('releases a live hold when a nested surface swallows keyup, then accepts the next question', () => {
+  const surface = binding()
+  const paper = document.createElement('section')
+  paper.addEventListener('keyup', event => event.stopPropagation())
+  document.body.appendChild(paper)
+  fireEvent.keyDown(paper, space)
+  fireEvent.keyUp(paper, space)
+  expect(surface.finish).toHaveBeenCalledTimes(1)
+  down()
+  up()
+  expect(surface.begin).toHaveBeenCalledTimes(2)
+  expect(surface.finish).toHaveBeenCalledTimes(2)
+})
+
+it.each([{ isComposing: true }, { key: 'Process' }])(
+  'cancels a held dictation when the IME owns the release %o', extra => {
+    const surface = binding()
+    down()
+    fireEvent.keyUp(window, { ...space, ...extra })
+    expect(surface.finish).not.toHaveBeenCalled()
+    expect(surface.cancel).toHaveBeenCalledTimes(1)
+    down()
+    up()
+    expect(surface.finish).toHaveBeenCalledTimes(1)
+  },
+)
+
+it('discards a dictation as soon as composition starts even when it ends before keyup', () => {
+  const surface = binding()
+  down()
+  fireEvent.compositionStart(document.body)
+  fireEvent.compositionEnd(document.body)
+  up()
+  expect(surface.cancel).toHaveBeenCalledTimes(1)
+  expect(surface.finish).not.toHaveBeenCalled()
+})

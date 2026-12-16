@@ -22,7 +22,7 @@ it('managed restart passes only reviewed PET environment, tracks applied identit
   vi.spyOn(Date, 'now').mockReturnValue(Date.parse(PET_AUDIO_TARIFF.verifiedAt) + 3600000)
   vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
     if (String(input).endsWith('/v1/runtime/shutdown')) children.at(-1)!.child.kill()
-    return new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}', { status: 200 })
+    return new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}', { status: 200 })
   })
   try {
     manager.setDataEncryptionKey('synthetic-encryption-key')

@@ -103,6 +103,30 @@ def _item_source(c, child_id, raw, now):
             "assessment_modality": modality}, None
 
 
+def cancelled_question_exposures(c, child_id, identities, as_of):
+    """An explicitly cancelled, already shown prompt is not a new question.
+
+    Selection alone, a live prompt being resumed and unshown invalidations
+    are not cancellations. Look up the frozen wording, not just its item id.
+    """
+    from .diagnostic_history_identity import historical_identity, HistoryIdentityUnavailable
+    if not _exists(c, "diagnostic_prompt"):
+        return
+    for prompt in c.execute('''SELECT p.* FROM diagnostic_prompt p JOIN daily_session s
+            ON s.session_id=p.origin_session_id AND s.child_id=p.child_id
+            WHERE p.child_id=? AND p.status='cancelled' AND p.reason='cancelled' ''', (child_id,)):
+        at = _time(prompt["updated_at"])
+        if not at or at > as_of:
+            continue
+        try:
+            identity = historical_identity(c, child_id, prompt, None)
+        except HistoryIdentityUnavailable:
+            # A damaged legacy snapshot still disqualifies that specific item.
+            identity = identities.get(prompt["diagnostic_item_id"])
+        if identity:
+            yield identity, at, "cancelled_prompt:" + prompt["prompt_id"]
+
+
 def _history(c, child_id, now):
     catalog, identities = _question_catalog(c)
     first = {}
@@ -113,6 +137,9 @@ def _history(c, child_id, now):
             if at and at <= now and identity and (identity not in first or at < first[identity][0]):
                 first[identity] = (at, row["evidence_id"])
     exact, bound = _tutor_exposure_index(c, child_id, catalog, identities)
+    for identity, at, reference in cancelled_question_exposures(c,child_id,identities,now):
+        if identity not in first or at <= first[identity][0]:
+            first[identity] = (at, reference)
     for item_id, item in catalog.items():
         identity = identities.get(item_id)
         matches = list(bound.get(identity, []))

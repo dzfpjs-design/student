@@ -161,7 +161,7 @@ def prepare_grade(connection, child_id, session_id, mistake_id, question, uttera
         return ('uncertain', '这道题还缺少可核对的答案依据，可以先请小知讲思路。', ''), cloud_basis
     results = {_compare(value, group, question, modality) for group in groups} if value else {None}
     if results == {True}:
-        return ('correct', '这次独立做对了，过一段时间再复测。', ''), None
+        return ('correct', '这次答案对了，过一段时间再复测。', ''), None
     if results == {False}:
         if arithmetic is not None and '÷' in question and '/' in question:
             hint = '把这道分数除法改写成乘法时，你准备取哪个数的倒数？'

@@ -6,6 +6,7 @@ vi.mock('./SessionWorkspace', () => ({ SessionWorkspace: (props: NonNullable<typ
 vi.mock('./ParentCenter', () => ({ ParentCenter: () => <div>家长操作区</div> }))
 vi.mock('./DeviceAvailabilityStrip', () => ({ DeviceAvailabilityStrip: () => null }))
 import { App } from './App'
+import { installedTrial, readyTrialConfig, trialDesktop } from './test/installedTrial'
 import { resetRuntimeCache } from './api'
 import { acknowledgeProfileSwitch, prepareProfileSwitch, readProfileSwitchHandoff, recordProfileSwitchDestination } from './profileSwitchHandoff'
 const old = { status: 'ready' as const, localApiUrl: 'http://127.0.0.1:19121', sessionToken: 'PUBLIC-A' }
@@ -20,12 +21,12 @@ afterEach(() => { cleanup(); delete window.desktop; resetRuntimeCache(); vi.unst
 async function mount(mode: 'lost-ack' | 'identity-during-target-read') {
   const calls: { path: string; port: string; body?: unknown }[] = []
   let outcomeCalls = 0, identityChanged = false, switchCalls = 0
-  window.desktop = { getRuntimeConfig: vi.fn(async () => identityChanged ? fresh : old) } as unknown as Window['desktop']
+  window.desktop = { ...trialDesktop, getRuntimeConfig: vi.fn(async () => identityChanged ? fresh : old) } as unknown as Window['desktop']
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     const { pathname: path, port } = new URL(url)
     calls.push({ path, port, body: init?.body ? JSON.parse(String(init.body)) : undefined })
-    if (path === '/v1/bootstrap') return response({ children, active_session: identityChanged ? target : source, devices: [], model: {}, privacy_paused: false })
-    if (path === '/v1/install-setup/status') return response({})
+    if (path === '/v1/bootstrap') return response({ ...readyTrialConfig, children, active_session: identityChanged ? target : source, devices: [] })
+    if (path === '/v1/install-setup/status') return response(installedTrial(children.length))
     if (path === '/v1/sessions/' + source.session_id) return response({ session: source })
     if (path === '/v1/sessions/' + source.session_id + '/switch-child') { switchCalls++; return response(target) }
     if (path === '/v1/sessions/' + target.session_id) {

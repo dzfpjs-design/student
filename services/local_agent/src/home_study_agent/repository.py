@@ -534,7 +534,51 @@ class StudyRepository:
             connection.commit()
         return self.get_family_rule(child_id)
 
-    def start_session(self, child_id: str, client_action_id: str) -> dict:
+    @staticmethod
+    def _paper_entry_enabled(connection, requested: bool) -> bool:
+        return requested and connection.execute(
+            "SELECT 1 FROM device_binding WHERE device_type='document_camera' AND verified_at<>''"
+        ).fetchone() is not None
+
+    def enter_paper_workspace(self, session_id: str, child_id: str, *, launch_cutoff: str | None = None) -> dict:
+        """Reconcile an existing workspace before its first render. Never simulate a child answer."""
+        with self._write_transaction() as connection:
+            session = self.get_session(session_id, connection=connection)
+            if (session['child_id'] != child_id or session['status'] != 'active'
+                    or not connection.execute("SELECT 1 FROM child_profile WHERE child_id=? AND status='active'",
+                                              (child_id,)).fetchone()):
+                raise RepositoryConflictError('workspace ownership changed')
+            if (session['observation_status'] != 'enabled' or not self._paper_entry_enabled(connection, True)
+                    or session['state'] not in {'check_in', 'homework_capture', 'plan_review', 'study'}):
+                return session
+            now = utc_now()
+            if session['state'] == 'check_in':
+                # No fabricated check-in, recall declaration, or deleted drafts.
+                connection.execute("""UPDATE daily_session SET state='homework_capture',last_checkpoint_at=?
+                    WHERE session_id=? AND child_id=? AND status='active' AND state='check_in'""",
+                    (now, session_id, child_id))
+                connection.execute("""INSERT INTO session_transition
+                    (transition_id,session_id,from_state,to_state,reason,occurred_at)
+                    VALUES (?,?,'check_in','homework_capture','automatic_paper_entry',?)""",
+                    (str(uuid4()), session_id, now))
+            if launch_cutoff:
+                # Only a prior run's document-only pause. A newer pause always wins,
+                # even if the initial response is delayed or repeated after navigation.
+                resumed = connection.execute("""UPDATE document_monitor_session
+                    SET status='active',generation=generation+1,updated_at=?,generation_started_at=?
+                    WHERE child_id=? AND session_id=? AND status='paused' AND ended_at IS NULL
+                    AND julianday(updated_at)<julianday(?)
+                    AND (SELECT release_reason FROM sensor_lease WHERE session_id=?
+                         AND device_type='document_camera' ORDER BY rowid DESC LIMIT 1)='child_paused_document_monitor'""",
+                    (now,now,child_id,session_id,launch_cutoff,session_id)).rowcount
+                if resumed:
+                    connection.execute("""INSERT INTO audit_event
+                        (audit_id,actor,action,child_id,summary_json,occurred_at)
+                        VALUES (?,'system','document_launch_resumed',?,?,?)""",
+                        (str(uuid4()),child_id,json.dumps({'session_id':session_id}),now))
+            return self.get_session(session_id, connection=connection)
+
+    def start_session(self, child_id: str, client_action_id: str, *, paper_entry: bool = False) -> dict:
         now = utc_now()
         session_id = str(uuid4())
         transition_id = str(uuid4())
@@ -542,10 +586,12 @@ class StudyRepository:
             with self.database.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 existing_action = connection.execute(
-                    "SELECT session_id FROM daily_session WHERE client_action_id = ?",
+                    "SELECT session_id, child_id FROM daily_session WHERE client_action_id = ?",
                     (client_action_id,),
                 ).fetchone()
                 if existing_action:
+                    if existing_action["child_id"] != child_id:
+                        raise RepositoryConflictError("session action reused for another child")
                     connection.rollback()
                     return self.get_session(existing_action["session_id"])
 
@@ -580,21 +626,23 @@ class StudyRepository:
                     (now, child_id),
                 )
 
+                direct = self._paper_entry_enabled(connection, paper_entry)
+                initial_state = "homework_capture" if direct else "check_in"
                 connection.execute(
                     """
                     INSERT INTO daily_session(
                       session_id, child_id, status, state, started_at, last_checkpoint_at, client_action_id
-                    ) VALUES (?, ?, 'active', 'check_in', ?, ?, ?)
+                    ) VALUES (?, ?, 'active', ?, ?, ?, ?)
                     """,
-                    (session_id, child_id, now, now, client_action_id),
+                    (session_id, child_id, initial_state, now, now, client_action_id),
                 )
                 connection.execute(
                     """
                     INSERT INTO session_transition(
                       transition_id, session_id, from_state, to_state, reason, occurred_at
-                    ) VALUES (?, ?, NULL, 'check_in', 'child_started', ?)
+                    ) VALUES (?, ?, NULL, ?, ?, ?)
                     """,
-                    (transition_id, session_id, now),
+                    (transition_id, session_id, initial_state, "automatic_paper_entry" if direct else "child_started", now),
                 )
                 connection.commit()
         except sqlite3.IntegrityError as error:
@@ -602,7 +650,7 @@ class StudyRepository:
         return self.get_session(session_id)
 
     def switch_active_session_child(
-        self, session_id: str, target_child_id: str, client_action_id: str
+        self, session_id: str, target_child_id: str, client_action_id: str, *, paper_entry: bool = False
     ) -> dict:
         now = utc_now()
         new_session_id = str(uuid4())
@@ -665,21 +713,23 @@ class StudyRepository:
                 """,
                 (str(uuid4()), session_id, source["state"], now),
             )
+            direct = self._paper_entry_enabled(connection, paper_entry)
+            initial_state = "homework_capture" if direct else "check_in"
             connection.execute(
                 """
                 INSERT INTO daily_session(
                   session_id, child_id, status, state, started_at, last_checkpoint_at, client_action_id
-                ) VALUES (?, ?, 'active', 'check_in', ?, ?, ?)
+                ) VALUES (?, ?, 'active', ?, ?, ?, ?)
                 """,
-                (new_session_id, target_child_id, now, now, client_action_id),
+                (new_session_id, target_child_id, initial_state, now, now, client_action_id),
             )
             connection.execute(
                 """
                 INSERT INTO session_transition(
                   transition_id, session_id, from_state, to_state, reason, occurred_at
-                ) VALUES (?, ?, NULL, 'check_in', 'voice_child_profile_switch', ?)
+                ) VALUES (?, ?, NULL, ?, ?, ?)
                 """,
-                (str(uuid4()), new_session_id, now),
+                (str(uuid4()), new_session_id, initial_state, "automatic_paper_entry" if direct else "voice_child_profile_switch", now),
             )
             connection.execute(
                 """
@@ -702,7 +752,10 @@ class StudyRepository:
                 f"""
                 SELECT session_id, child_id, status, state, started_at, last_checkpoint_at,
                        observation_status, observation_revision, snooze_until, recall_declared_empty,
-                       homework_declared_empty, {generation_sql} AS observation_storage_generation
+                       homework_declared_empty, {generation_sql} AS observation_storage_generation,
+                       EXISTS(SELECT 1 FROM session_transition entry
+                              WHERE entry.session_id=daily_session.session_id
+                              AND entry.reason='automatic_paper_entry' AND entry.to_state='homework_capture') AS paper_entry
                 FROM daily_session WHERE session_id = ?
                 """,
                 (session_id,),
@@ -710,6 +763,8 @@ class StudyRepository:
         if not row:
             raise UnknownSessionError(session_id)
         result = dict(row)
+        if result.pop("paper_entry"):
+            result["paper_entry"] = True
         storage = result.pop("observation_storage_generation")
         # Domain separation keeps the parent operation generation private, while
         # the existing staged restore rotation invalidates every older intent.
@@ -1443,17 +1498,22 @@ class StudyRepository:
         return self.get_session(session_id)
 
     def add_recall(
-        self, session_id: str, subject: str, summary: str, client_action_id: str
+        self, session_id: str, subject: str, summary: str, client_action_id: str, *, connection=None
     ) -> dict:
-        session = self._require_intake_state(session_id)
         recall_id = str(uuid4())
         now = utc_now()
-        with self.database.connect() as connection:
+        with self._write_transaction(connection) as connection:
+            session = self._require_intake_state(session_id, connection=connection)
             existing = connection.execute(
-                "SELECT recall_id FROM classroom_recall WHERE client_action_id = ?",
+                "SELECT recall_id, session_id, record_kind, subject, summary "
+                "FROM classroom_recall WHERE client_action_id = ?",
                 (client_action_id,),
             ).fetchone()
             if existing:
+                if (existing["session_id"], existing["record_kind"], existing["subject"], existing["summary"]) != (
+                    session_id, "child_statement", subject, summary
+                ):
+                    raise PlanInputError("课堂记录请求已用于不同的会话或内容。")
                 return self._get_recall(connection, existing["recall_id"])
             connection.execute(
                 """
@@ -1582,7 +1642,6 @@ class StudyRepository:
                     now, f"{client_action_id}:candidate",
                 ),
             )
-            connection.commit()
             return self._get_recall(connection, recall_id)
 
     @staticmethod
@@ -1606,15 +1665,17 @@ class StudyRepository:
         decision: str,
         client_action_id: str,
     ) -> dict:
-        self._require_active_state(session_id, "classroom_recall")
         if decision not in {"confirm", "reject"}:
             raise PlanInputError("不支持这种课堂候选处理。")
-        with self.database.connect() as connection:
+        with self._write_transaction() as connection:
+            self._require_active_state(session_id, "classroom_recall", connection=connection)
             existing = connection.execute(
-                "SELECT recall_id FROM recall_review WHERE client_action_id = ?",
+                "SELECT recall_id, session_id, decision FROM recall_review WHERE client_action_id = ?",
                 (client_action_id,),
             ).fetchone()
             if existing:
+                if (existing["session_id"], existing["recall_id"], existing["decision"]) != (session_id, recall_id, decision):
+                    raise PlanInputError("课堂核对请求已用于不同的记录或选择。")
                 return self._get_recall(connection, existing["recall_id"])
             recall = connection.execute(
                 """
@@ -1646,7 +1707,6 @@ class StudyRepository:
                     recall["confirmation_status"], resulting_status, utc_now(), client_action_id,
                 ),
             )
-            connection.commit()
             return self._get_recall(connection, recall_id)
 
     @staticmethod
@@ -1673,12 +1733,12 @@ class StudyRepository:
         source_artifact_id: str | None,
         ocr_confidence: float | None,
         client_action_id: str,
+        *, connection=None,
     ) -> dict:
-        session = self._require_intake_state(session_id)
         homework_id = str(uuid4())
         now = utc_now()
-        with self.database.connect() as connection:
-            connection.execute('BEGIN IMMEDIATE')
+        with self._write_transaction(connection) as connection:
+            session = self._require_intake_state(session_id, connection=connection)
             existing = connection.execute(
                 "SELECT homework_id,child_id,session_id,source_artifact_id FROM homework_item WHERE client_action_id = ?",
                 (client_action_id,),
@@ -1719,7 +1779,6 @@ class StudyRepository:
                 "UPDATE daily_session SET homework_declared_empty = 0 WHERE session_id = ?",
                 (session_id,),
             )
-            connection.commit()
             return self._get_homework(connection, homework_id)
 
     def review_deferred_task(
@@ -4651,9 +4710,10 @@ class StudyRepository:
                     raise PlanInputError("任务操作标识与原操作不匹配。")
                 suspect = connection.execute('''SELECT 1 FROM plan_item p JOIN capture_artifact a
                     ON a.artifact_id=p.completion_artifact_id
-                    WHERE p.plan_item_id=? AND a.artifact_type='document_ocr_candidate' ''', (plan_item_id,)).fetchone()
+                    WHERE p.plan_item_id=? AND a.artifact_type IN ('document_ocr_candidate','document_ocr_history') ''',
+                    (plan_item_id,)).fetchone()
                 if suspect:
-                    raise PlanInputError('原任务引用了未确认的多帧候选，请先核对该证据。')
+                    raise PlanInputError('原任务引用了未确认的纸面读值，请先核对该证据。')
                 return self._get_plan_item_by_id(existing_event["plan_item_id"], connection=connection)
             item = connection.execute(
                 """
@@ -4832,7 +4892,7 @@ class StudyRepository:
                     not artifact
                     or artifact["child_id"] != item["child_id"]
                     or artifact["session_id"] != item["session_id"]
-                    or artifact["artifact_type"] == 'document_ocr_candidate'
+                    or artifact["artifact_type"] in {'document_ocr_candidate', 'document_ocr_history'}
                     or artifact["status"] not in {"completed", "quality_warning"}
                 ):
                     raise PlanInputError("完成页证据与当前孩子或学习会话不匹配，请重新采集。")
@@ -5337,14 +5397,14 @@ class StudyRepository:
             raise UnknownPlanItemError(plan_item_id)
         return item
 
-    def _require_active_state(self, session_id: str, state: str) -> dict:
-        session = self.get_session(session_id)
+    def _require_active_state(self, session_id: str, state: str, *, connection=None) -> dict:
+        session = self.get_session(session_id, connection=connection)
         if session["status"] != "active" or session["state"] != state:
             raise StaleSessionStateError(state, session["state"])
         return session
 
-    def _require_intake_state(self, session_id: str) -> dict:
-        session = self.get_session(session_id)
+    def _require_intake_state(self, session_id: str, *, connection=None) -> dict:
+        session = self.get_session(session_id, connection=connection)
         if session["status"] != "active" or session["state"] not in {"check_in", "classroom_recall", "homework_capture"}:
             raise StaleSessionStateError("homework_capture", session["state"])
         return session

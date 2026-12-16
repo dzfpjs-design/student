@@ -219,7 +219,11 @@ class DocumentOperationReceipts:
                 WHERE r.client_action_id=? AND r.session_id=? AND r.operation=?
                 AND r.child_id=s.child_id AND a.session_id=r.session_id AND a.child_id=r.child_id''',
                 (action_id, session_id, operation)).fetchone()
-            if not row or row['artifact_type'] != 'document_ocr' or row['artifact_status'] not in {'completed', 'quality_warning'}:
+            # A completed OCR delivered before the page moved remains
+            # acknowledgeable, but can never satisfy a revision receipt.
+            if (not row or row['artifact_status'] not in {'completed', 'quality_warning'}
+                    or not (row['artifact_type'] == 'document_ocr'
+                            or (operation == 'ocr' and row['artifact_type'] == 'document_ocr_history'))):
                 return result
             digest = hashlib.sha256(DocumentMonitoringService._normalized_text(row['extracted_text'] or '').encode()).hexdigest()
             if digest != row['content_sha256']:

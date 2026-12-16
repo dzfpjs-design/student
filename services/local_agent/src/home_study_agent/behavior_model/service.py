@@ -46,6 +46,19 @@ INTERVENTION_SOURCE_OWNER = """(source_event_id IS NULL OR EXISTS(
     SELECT 1 FROM observable_event source WHERE source.event_id=intervention.source_event_id
     AND source.child_id=intervention.child_id AND source.session_id IS intervention.session_id))"""
 
+# A background retraction can be delayed by a locked database or an interrupted
+# upgrade. Never offer an old OCR-only or shadow observation during that gap.
+PROMPT_ELIGIBLE_EVENT = """oe.source != 'local_document_progress'
+    AND (oe.source != 'local_vision' OR ? AND CASE WHEN json_valid(oe.payload_json) THEN
+        json_type(oe.payload_json, '$.shadow') IS NULL OR json_type(oe.payload_json, '$.shadow')='false'
+        ELSE 0 END)"""
+
+PENDING_PROMPT_SOURCE = f"""EXISTS(
+    SELECT 1 FROM observable_event oe
+    WHERE oe.event_id=intervention.source_event_id AND oe.child_id=intervention.child_id
+      AND oe.session_id IS intervention.session_id AND {PROMPT_ELIGIBLE_EVENT}
+      AND NOT EXISTS(SELECT 1 FROM behavior_retraction br WHERE br.event_id=oe.event_id))"""
+
 HABIT_EXPERIMENTS = {
     "blocked_candidate": {
         "title": "圈出卡点再求助",
@@ -784,17 +797,39 @@ class BehaviorModelService:
                 connection.execute('RELEASE SAVEPOINT ' + savepoint)
             raise
 
+    def _prompt_block(self, db, child_id, session_id, now):
+        if self.database is None:  # Historical standalone behavior databases have no session table.
+            return None
+        row = db.execute("SELECT status,snooze_until FROM daily_session WHERE session_id=? AND child_id=?",
+                         (session_id, child_id)).fetchone()
+        if row is None:
+            return "session_scope_mismatch"
+        if row["status"] != "active":
+            return "session_inactive"
+        if row["snooze_until"] is not None:
+            try:
+                if _parse_time(row["snooze_until"]) > now:
+                    return "child_snoozed"
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                return "snooze_time_unavailable"
+        return None
+
+    def _camera_evidence_allowed(self, db, child_id, session_id):
+        # Reading a legacy behavior database never opens a camera. In the app,
+        # a restore pause must also block its previously queued camera reminders.
+        return self.database is None or db.execute(
+            "SELECT 1 FROM daily_session WHERE child_id=? AND session_id=? AND observation_status='enabled'",
+            (child_id, session_id)).fetchone() is not None
+
     def _decide_intervention(self, child_id: str, session_id: str | None, now: str, *, connection=None, guarded=False) -> dict:
         now_dt = _parse_time(now)
         with self._connect(connection) as db, (db if connection is None else nullcontext()):
             if connection is None:
                 db.execute("BEGIN IMMEDIATE")
-            if self.database is not None:
-                session = db.execute(
-                    "SELECT child_id FROM daily_session WHERE session_id=?", (session_id,)
-                ).fetchone()
-                if session is None or session["child_id"] != child_id:
-                    return {"status": "no_action", "reason": "session_scope_mismatch"}
+            blocked = self._prompt_block(db, child_id, session_id, now_dt)
+            if blocked:
+                return {"status": "no_action", "reason": blocked}
+            camera_allowed = self._camera_evidence_allowed(db, child_id, session_id)
             from .habit_formation import synchronize_habit_formation
             for experiment in db.execute(
                 """SELECT experiment_id FROM habit_experiment
@@ -806,9 +841,11 @@ class BehaviorModelService:
                 )
             pending = db.execute(
                 f"""SELECT * FROM intervention WHERE child_id = ? AND session_id IS ?
-                   AND {INTERVENTION_SOURCE_OWNER}
-                   AND status = 'active' AND feedback IS NULL AND decided_at >= ? ORDER BY decided_at DESC LIMIT 1""",
-                (child_id, session_id, (now_dt - timedelta(minutes=15)).isoformat()),
+                   AND {PENDING_PROMPT_SOURCE}
+                   AND status = 'active' AND feedback IS NULL
+                   AND julianday(decided_at) > julianday(?) AND julianday(decided_at) <= julianday(?)
+                   ORDER BY julianday(decided_at) DESC LIMIT 1""",
+                (child_id, session_id, camera_allowed, (now_dt - timedelta(minutes=15)).isoformat(), now_dt.isoformat()),
             ).fetchone()
             from .habit_formation import auto_stop_pending_for_state
             if pending and auto_stop_pending_for_state(db, child_id, pending['candidate_state']):
@@ -816,14 +853,15 @@ class BehaviorModelService:
             if pending and not self._withdraw_stale_optional_support(db, pending, now_dt, guarded=guarded):
                 return {"status": "suppressed", "reason": "awaiting_child_feedback"}
             recent = db.execute(
-                """SELECT ps.event_id, ps.state, ps.probability, ps.evidence_json, ps.alternatives_json, ps.occurred_at
+                f"""SELECT ps.event_id, ps.state, ps.probability, ps.evidence_json, ps.alternatives_json, ps.occurred_at
                    FROM probabilistic_state ps
                    JOIN observable_event oe ON oe.event_id=ps.event_id
                      AND oe.child_id=ps.child_id AND oe.session_id IS ps.session_id
                    LEFT JOIN behavior_retraction br ON br.event_id = ps.event_id
-                   WHERE ps.child_id = ? AND ps.session_id IS ? AND ps.occurred_at >= ?
-                     AND br.event_id IS NULL ORDER BY ps.occurred_at DESC""",
-                (child_id, session_id, (now_dt - timedelta(minutes=8)).isoformat()),
+                   WHERE ps.child_id = ? AND ps.session_id IS ? AND julianday(ps.occurred_at) >= julianday(?)
+                     AND {PROMPT_ELIGIBLE_EVENT} AND br.event_id IS NULL
+                   ORDER BY julianday(ps.occurred_at) DESC, ps.rowid DESC""",
+                (child_id, session_id, (now_dt - timedelta(minutes=8)).isoformat(), camera_allowed),
             ).fetchall()
             candidates = []
             for row in recent:
@@ -844,8 +882,8 @@ class BehaviorModelService:
                 corrected = db.execute(
                     """SELECT 1 FROM behavior_stop_condition sc
                        JOIN probabilistic_state ps ON ps.event_id = sc.source_event_id
-                       WHERE sc.child_id = ? AND sc.session_id IS ? AND sc.expires_at > ?
-                         AND ps.occurred_at >= ? LIMIT 1""",
+                       WHERE sc.child_id = ? AND sc.session_id IS ? AND julianday(sc.expires_at) > julianday(?)
+                         AND julianday(ps.occurred_at) >= julianday(?) LIMIT 1""",
                     (child_id, session_id, now_dt.isoformat(), (now_dt - timedelta(minutes=8)).isoformat()),
                 ).fetchone()
                 if corrected:
@@ -857,7 +895,7 @@ class BehaviorModelService:
                 return {'status':'suppressed','reason':'habit_support_withdrawal_pending'}
             stop = db.execute(
                 """SELECT 1 FROM behavior_stop_condition WHERE child_id = ? AND session_id IS ?
-                   AND candidate_state = ? AND expires_at > ? LIMIT 1""",
+                   AND candidate_state = ? AND julianday(expires_at) > julianday(?) LIMIT 1""",
                 (child_id, session_id, candidate["state"], now_dt.isoformat()),
             ).fetchone()
             if stop:
@@ -884,10 +922,10 @@ class BehaviorModelService:
                 if optional_support:
                     policy["strategy"] = "contextual_habit_ask_first"
                     policy["explanation"].append("仅在已有来源支持的同情境下提供孩子接受过的可选行动，不作为任务完成条件，也不表示习惯成功。")
-            last = db.execute("SELECT decided_at FROM intervention WHERE child_id = ? ORDER BY decided_at DESC LIMIT 1", (child_id,)).fetchone()
+            last = db.execute("SELECT decided_at FROM intervention WHERE child_id = ? ORDER BY julianday(decided_at) DESC LIMIT 1", (child_id,)).fetchone()
             if last and _parse_time(last["decided_at"]) > now_dt - timedelta(minutes=10):
                 return {"status": "suppressed", "reason": "cooldown"}
-            candidate_last = db.execute("SELECT decided_at FROM intervention WHERE child_id = ? AND candidate_state = ? ORDER BY decided_at DESC LIMIT 1", (child_id, candidate["state"])).fetchone()
+            candidate_last = db.execute("SELECT decided_at FROM intervention WHERE child_id = ? AND candidate_state = ? ORDER BY julianday(decided_at) DESC LIMIT 1", (child_id, candidate["state"])).fetchone()
             if candidate_last and _parse_time(candidate_last["decided_at"]) > now_dt - timedelta(minutes=policy["cooldown_minutes"]):
                 return {"status": "suppressed", "reason": "personalized_cooldown", "explanation": policy["explanation"]}
             day_start = family_time(now_dt).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -968,11 +1006,13 @@ class BehaviorModelService:
         now_dt = _parse_time(now)
         with self._connect() as db, db:
             db.execute("BEGIN IMMEDIATE" if guarded else "BEGIN")
+            if self._prompt_block(db, child_id, session_id, now_dt):
+                return {"status": "no_pending"}
             row = db.execute(
                 f"""SELECT * FROM intervention WHERE child_id = ? AND session_id = ? AND status = 'active' AND feedback IS NULL
-                   AND {INTERVENTION_SOURCE_OWNER}
-                   ORDER BY decided_at DESC LIMIT 1""",
-                (child_id, session_id),
+                   AND {PENDING_PROMPT_SOURCE} AND julianday(decided_at)<=julianday(?)
+                   ORDER BY julianday(decided_at) DESC LIMIT 1""",
+                (child_id, session_id, self._camera_evidence_allowed(db, child_id, session_id), now_dt.isoformat()),
             ).fetchone()
             from .habit_formation import auto_stop_pending_for_state
             if row and auto_stop_pending_for_state(db, child_id, row['candidate_state']):
@@ -1660,7 +1700,7 @@ class BehaviorModelService:
         rows = db.execute("""SELECT oe.occurred_at FROM observable_event oe
             LEFT JOIN behavior_retraction br ON br.event_id=oe.event_id
             WHERE oe.child_id=? AND oe.session_id IS ? AND oe.event_type='interaction.switch'
-              AND oe.occurred_at>=? AND br.event_id IS NULL""",
+              AND julianday(oe.occurred_at)>=julianday(?) AND br.event_id IS NULL""",
             (child_id, session_id, (end-timedelta(minutes=5)).isoformat())).fetchall()
         return sum(end-timedelta(minutes=5) <= _parse_time(row['occurred_at']) <= end for row in rows)
 

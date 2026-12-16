@@ -20,7 +20,7 @@ function manager(){const events:any[]=[];const value=new LocalServiceManager(eve
   value.setDataEncryptionKey('public-synthetic-data-key');managers.push(value);return {value,events}}
 function result(promise:Promise<void>){let state:any={status:'pending'};void promise.then(()=>{state={status:'resolved'}},error=>{state={status:'rejected',error}});return ()=>state}
 function mockFetch(health:(init:RequestInit|undefined)=>Promise<Response>){return vi.spyOn(globalThis,'fetch').mockImplementation((url,init)=>{
-  if(String(url).endsWith('/v1/runtime/shutdown')){const child=fixture.children.at(-1);if(child && child.exitCode===null){child.exitCode=0;child.emit('exit', 0, null);child.emit('close', 0, null)}return Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200}))}
+  if(String(url).endsWith('/v1/runtime/shutdown')){const child=fixture.children.at(-1);if(child && child.exitCode===null){child.exitCode=0;child.emit('exit', 0, null);child.emit('close', 0, null)}return Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200}))}
   return health(init)
 })}
 beforeEach(()=>{vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date','performance']});vi.stubEnv('HSC_LOCAL_AGENT_PYTHON',process.execPath);vi.stubEnv('HSC_RUNTIME_MODE','formal');vi.stubEnv('HSC_LOCAL_API_URL','');vi.stubEnv('HSC_SESSION_TOKEN','');fixture.children.length=0;fixture.ports.length=0;fixture.holdPort=false})
@@ -39,12 +39,47 @@ describe('fixed local-service health deadline and startup ownership',()=>{
     expect(outcome().error.message).toContain('版本不一致')
     expect(events.filter(e=>e.event==='service_ready')).toHaveLength(0)
   })
+  it.each([
+    {}, {status: 'error'}, {status: 'recovery_only'}, {status: 'recovery_only', normal_business_ready: true},
+    {status: 'ok', normal_business_ready: false}, {status: 'ok', normal_business_ready: 'true'},
+  ])('does not advertise an unavailable same-version backend as ready (%j)', async body => {
+    mockFetch(async () => new Response(JSON.stringify({
+      build_component: 'home-study-local-agent', build_version: '0.1.4', ...body,
+    })))
+    const { value, events } = manager(), outcome = result(value.start())
+    await flush()
+    expect(outcome().status).toBe('rejected')
+    expect(events.filter(e => e.event === 'service_ready')).toHaveLength(0)
+  })
   it('accepts a same-version recovery-only backend so its restricted surface remains reachable',async()=>{
     mockFetch(()=>Promise.resolve(new Response(JSON.stringify({status:'recovery_only',normal_business_ready:false,
       build_version:'0.1.4',build_component:'home-study-local-agent'}),{status:200})))
     const {value}=manager(),outcome=result(value.start());await flush()
     expect(outcome().status).toBe('resolved')
   })
+  it('waits for the original close after exit and retries the protected launch once', async () => {
+    mockFetch(async () => fixture.children.length === 1
+      ? new Promise<Response>(() => {})
+      : new Response(JSON.stringify({ status: 'ok', build_component: 'home-study-local-agent', build_version: '0.1.4' })))
+    const { value } = manager()
+    const outcome = result(value.start({ retryClosedStartup: true }))
+    await flush()
+    const original = fixture.children[0]
+    original.exitCode = 7
+    original.emit('exit', 7, null)
+    await flush()
+    expect(outcome().status).toBe('pending')
+    expect(fixture.children).toHaveLength(1)
+    original.emit('close', 7, null)
+    await flush()
+    expect(outcome().status).toBe('resolved')
+    expect(fixture.children).toHaveLength(2)
+    expect(value.getRuntime().status).toBe('ready')
+    await value.stop()
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(fixture.children).toHaveLength(2)
+  })
+
   it('keeps a stalled health body within the existing total deadline',async()=>{
     mockFetch(()=>Promise.resolve({ok:true,json:()=>new Promise(()=>{})} as unknown as Response))
     const {value,events}=manager(),outcome=result(value.start());await flush()
@@ -67,7 +102,7 @@ describe('fixed local-service health deadline and startup ownership',()=>{
     expect(fixture.children[0].exitCode).toBe(0)
   })
   it('keeps slow failed requests inside the same monotonic sixty seconds despite a wall-clock rollback',async()=>{
-    mockFetch(()=>new Promise(resolve=>setTimeout(()=>resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:503})),200)))
+    mockFetch(()=>new Promise(resolve=>setTimeout(()=>resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:503})),200)))
     const {value,events}=manager();const outcome=result(value.start());await flush();await vi.advanceTimersByTimeAsync(59000)
     vi.setSystemTime(Date.now()-86400000);await vi.advanceTimersByTimeAsync(1000);await flush()
     expect(outcome().status).toBe('rejected');expect(events.find(e=>e.event==='startup_failed').at).toBe(60000)
@@ -77,16 +112,16 @@ describe('fixed local-service health deadline and startup ownership',()=>{
     let resolveHealth!:(r:Response)=>void;let signal!:AbortSignal
     mockFetch(init=>{signal=init!.signal as AbortSignal;return new Promise(resolve=>{resolveHealth=resolve})})
     const {value,events}=manager();const outcome=result(value.start());await flush();await value.stop();await flush()
-    resolveHealth(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200}));await flush()
+    resolveHealth(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200}));await flush()
     expect(outcome().status).toBe('rejected');expect(value.getRuntime().status).toBe('stopped')
     expect(signal?.aborted).toBe(true)
     expect(events.filter(e=>e.event==='service_ready'||e.event==='recovery_scheduled')).toHaveLength(0)
   })
   it('does not mark an exited child ready and allows its actual recovery child to become ready',async()=>{
     let resolveOld!:(r:Response)=>void;let calls=0
-    mockFetch(()=>++calls===1?new Promise(resolve=>{resolveOld=resolve}):Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200})))
+    mockFetch(()=>++calls===1?new Promise(resolve=>{resolveOld=resolve}):Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200})))
     const {value,events}=manager();const outcome=result(value.start());await flush();const old=fixture.children[0]
-    old.exitCode=7;old.emit('exit', 7, null);old.emit('close', 7, null);resolveOld(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200}));await flush()
+    old.exitCode=7;old.emit('exit', 7, null);old.emit('close', 7, null);resolveOld(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200}));await flush()
     expect(outcome().status).toBe('rejected');expect(events.filter(e=>e.event==='service_ready')).toHaveLength(0)
     await vi.advanceTimersByTimeAsync(1000);await flush();expect(fixture.children).toHaveLength(2)
     expect(value.getRuntime().status).toBe('ready');expect(events.filter(e=>e.event==='service_ready')).toHaveLength(1)
@@ -94,22 +129,22 @@ describe('fixed local-service health deadline and startup ownership',()=>{
     await value.stop();expect(fixture.children[1].exitCode).toBe(0)
   })
   it('rejects port allocation that finishes after stop without spawning an orphan',async()=>{
-    fixture.holdPort=true;mockFetch(()=>Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200})))
+    fixture.holdPort=true;mockFetch(()=>Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200})))
     const {value}=manager();const outcome=result(value.start());await flush();const stopping=value.stop()
     fixture.ports.shift()!();await stopping;await flush()
     expect(outcome().status).toBe('rejected');expect(fixture.children).toHaveLength(0);expect(value.getRuntime().status).toBe('stopped')
   })
   it('retains successful cold starts and a fresh restart after cancelling the old generation',async()=>{
     let resolveOld!:(r:Response)=>void;let calls=0
-    mockFetch(()=>++calls===1?new Promise(resolve=>{resolveOld=resolve}):Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200})))
+    mockFetch(()=>++calls===1?new Promise(resolve=>{resolveOld=resolve}):Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200})))
     const {value,events}=manager();const old=result(value.start());await flush();await value.restart();await flush()
-    resolveOld(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200}));await flush()
+    resolveOld(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200}));await flush()
     expect(old().status).toBe('rejected');expect(fixture.children).toHaveLength(2)
     expect(value.getRuntime().status).toBe('ready');expect(events.filter(e=>e.event==='service_ready')).toHaveLength(1)
     expect(JSON.stringify(events)).not.toContain(fixture.children[0].sessionToken)
   })
   it('permits a healthy response during the unchanged measured cold-start window',async()=>{
-    mockFetch(()=>Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:performance.now()>=59500?200:503})))
+    mockFetch(()=>Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:performance.now()>=59500?200:503})))
     const {value,events}=manager();const outcome=result(value.start());await flush();await vi.advanceTimersByTimeAsync(59750)
     expect(outcome().status).toBe('resolved');expect(value.getRuntime().status).toBe('ready')
     expect(events.find(e=>e.event==='service_ready').at).toBe(59500)
@@ -117,7 +152,7 @@ describe('fixed local-service health deadline and startup ownership',()=>{
   it('cancels an external-runtime health request without leaking its header token or restoring ready',async()=>{
     vi.stubEnv('HSC_LOCAL_API_URL','http://127.0.0.1:32145');vi.stubEnv('HSC_SESSION_TOKEN','synthetic-header-secret')
     let resolveHealth!:(r:Response)=>void;mockFetch(()=>new Promise(resolve=>{resolveHealth=resolve}))
-    const {value,events}=manager();const outcome=result(value.start());await flush();await value.stop();resolveHealth(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200}));await flush()
+    const {value,events}=manager();const outcome=result(value.start());await flush();await value.stop();resolveHealth(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200}));await flush()
     expect(outcome().status).toBe('rejected');expect(value.getRuntime().status).toBe('stopped')
     expect(events.filter(e=>e.event==='service_ready')).toHaveLength(0);expect(JSON.stringify(events)).not.toContain('synthetic-header-secret')
   })
@@ -129,7 +164,7 @@ describe('fixed local-service health deadline and startup ownership',()=>{
     expect(JSON.stringify(events)).not.toContain('synthetic-header-secret');expect(fixture.children[0].exitCode).toBe(0)
   })
   it('accepts an actual health response taking 750ms without confusing the poll interval with a request limit',async()=>{
-    mockFetch(()=>new Promise(resolve=>setTimeout(()=>resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200})),750)))
+    mockFetch(()=>new Promise(resolve=>setTimeout(()=>resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200})),750)))
     const {value,events}=manager();const outcome=result(value.start());await flush();await vi.advanceTimersByTimeAsync(750)
     expect(outcome().status).toBe('resolved');expect(value.getRuntime().status).toBe('ready')
     expect(events.find(e=>e.event==='service_ready').at).toBe(750)
@@ -137,9 +172,9 @@ describe('fixed local-service health deadline and startup ownership',()=>{
   it('rejects a 750ms response that would exceed the remaining total deadline and never marks its late success ready',async()=>{
     let lateSignal!:AbortSignal
     mockFetch(init=>{
-      if(performance.now()<59500)return Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:503}))
+      if(performance.now()<59500)return Promise.resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:503}))
       lateSignal=init!.signal as AbortSignal
-      return new Promise(resolve=>setTimeout(()=>resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200})),750))
+      return new Promise(resolve=>setTimeout(()=>resolve(new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200})),750))
     })
     const {value,events}=manager();const outcome=result(value.start());await flush();await vi.advanceTimersByTimeAsync(60000)
     expect(outcome().status).toBe('rejected');expect(outcome().error.message).toBe('本地学习服务在60秒内没有就绪')
@@ -151,7 +186,7 @@ describe('fixed local-service health deadline and startup ownership',()=>{
 
 describe('bounded graceful closure of the same original child',()=>{
   function liveOriginal(){
-    const requests=vi.spyOn(globalThis,'fetch').mockImplementation(async()=>new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4"}',{status:200}))
+    const requests=vi.spyOn(globalThis,'fetch').mockImplementation(async()=>new Response('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}',{status:200}))
     const actual=manager();return {...actual,requests}
   }
   function shutdownCalls(requests:any){return requests.mock.calls.filter((call:any[])=>String(call[0]).endsWith('/v1/runtime/shutdown'))}
@@ -193,7 +228,7 @@ describe('bounded graceful closure of the same original child',()=>{
     expect(child.kill).toHaveBeenCalledTimes(1)
     await expect(value.stop()).rejects.toMatchObject({ code: 'LOCAL_SERVICE_SHUTDOWN_ABNORMAL' })
 
-    mockFetch(async () => new Response(JSON.stringify({ build_component: 'home-study-local-agent', build_version: '0.1.4' })))
+    mockFetch(async () => new Response(JSON.stringify({ build_component: 'home-study-local-agent', build_version: '0.1.4', status: 'ok' })))
     await value.restart()
     expect(value.getRuntime().status).toBe('ready')
     expect(fixture.children).toHaveLength(2)

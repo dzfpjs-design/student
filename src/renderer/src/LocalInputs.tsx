@@ -1774,9 +1774,13 @@ export function cancelKeyedLocalSpeech(speechKey: string): void {
 }
 
 export function cancelLocalSpeech(speechKey?: string): void {
-  cancelListenReady()
-  revokeOnboardingResponses()
-  revokeOrdinaryResponses()
+  // A keyed retirement belongs to its own arbiter entry. Its onNotDelivered
+  // releases the associated response, never another child's current grant.
+  if (speechKey === undefined) {
+    cancelListenReady()
+    revokeOnboardingResponses()
+    revokeOrdinaryResponses()
+  }
   companionSpeechArbiter.cancel(speechKey)
 }
 

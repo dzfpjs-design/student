@@ -181,17 +181,25 @@ def test_historical_formal_proof_never_borrows_other_targets_or_execution(second
 
 
 @pytest.mark.parametrize('second_draft', ['independent_check'], indirect=True)
-@pytest.mark.parametrize('exposure', ['answer','tutor'])
+@pytest.mark.parametrize('exposure', ['answer','tutor','prompt'])
 @pytest.mark.parametrize('after_answer', [False, True])
 def test_independent_followup_uses_original_admission_time_not_rolling_exposure_window(second_draft, exposure, after_answer):
     f = second_draft
     scope = dict(child_id=f['scope']['child_id'],session_id=f['case'][1],prompt_id=f['target']['prompt_id'],
         item_version=f['target']['item_version'],attempt_id=f['saved']['attempt']['attempt_id'])
+    if exposure == 'prompt':
+        prompts = f['case'][2]
+        shown = prompts.prepare(scope['session_id'], track='pet', client_action_id='cancelled-repetition',
+            preferred_item_id=f['target']['item']['diagnostic_item_id'])['prompt']
+        prompts.cancel(scope['session_id'], prompt_id=shown['prompt_id'], item_version=shown['item_version'])
     with f['case'][0].connect() as c:
         c.execute('BEGIN')
         attempt = dict(c.execute('SELECT * FROM diagnostic_attempt WHERE attempt_id=?',(scope['attempt_id'],)).fetchone())
         at = (datetime.fromisoformat(attempt['created_at']) + timedelta(days=1 if after_answer else -30)).isoformat()
-        if exposure == 'answer':
+        if exposure == 'prompt':
+            c.execute('UPDATE diagnostic_prompt SET created_at=?,updated_at=? WHERE prompt_id=?',
+                      (at,at,shown['prompt_id']))
+        elif exposure == 'answer':
             evidence = dict(c.execute('SELECT * FROM learning_evidence WHERE evidence_id=?',(attempt['evidence_id'],)).fetchone())
             evidence.update(evidence_id='other-answer-evidence',client_action_id='other-answer-evidence',occurred_at=at)
             attempt.update(attempt_id='other-answer',evidence_id=evidence['evidence_id'],client_action_id='other-answer',created_at=at)
@@ -206,5 +214,5 @@ def test_independent_followup_uses_original_admission_time_not_rolling_exposure_
         if after_answer:
             assert validate_formal_followup_evaluation(c,**scope)['packet']==f['heard']['action']['writing_followup_binding']
         else:
-            with pytest.raises(ValueError,match='FOLLOWUP_PRIOR_'+('ANSWER' if exposure=='answer' else 'TUTOR')+'_EXPOSURE'):
+            with pytest.raises(ValueError,match='FOLLOWUP_PRIOR_'+exposure.upper()+'_EXPOSURE'):
                 validate_formal_followup_evaluation(c,**scope)

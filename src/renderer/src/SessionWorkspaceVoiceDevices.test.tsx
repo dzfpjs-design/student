@@ -4,6 +4,14 @@ import { ownedVoiceRuntimePolicyDesktop } from './test/ownedVoiceRuntimePolicy'
 // This test host explicitly admits original epoch-bound capture policy.
 beforeOwnedVoiceRuntimePolicyCase(() => { vi.stubGlobal('desktop', ownedVoiceRuntimePolicyDesktop()) })
 
+// These cases exercise a segmented transcript consumer. A default native-only
+// workspace without a configured realtime host intentionally mounts no input.
+vi.mock('./voiceCaptureMode', async (original) => {
+  const actual = await original<typeof import('./voiceCaptureMode')>()
+  return { ...actual, selectVoiceCaptureMode: (input: Parameters<typeof actual.selectVoiceCaptureMode>[0]) =>
+    actual.selectVoiceCaptureMode(input.realtimeConfigured ? input : { ...input, nativeDialogueRequired: false }) }
+})
+
 import { act, cleanup, render, screen } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -23,7 +31,13 @@ let capture: ComponentProps<typeof DocumentCameraCapture>
 vi.mock('./LocalInputs', async (original) => ({ ...await original<typeof import('./LocalInputs')>(),
   HandsFreeVoiceInput: (props: typeof microphone) => { microphone = props; return null }, VoiceInputButton: () => null }))
 vi.mock('./DocumentCameraCapture', () => ({ DocumentCameraCapture: (props: typeof capture) => { capture = props; return null } }))
-vi.mock('./VoiceCalibrationPanel', () => ({ VoiceCalibrationPanel: () => null }))
+vi.mock('./VoiceCalibrationPanel', async () => {
+  const { useEffect } = await import('react')
+  return { VoiceCalibrationPanel: ({ onMicrophoneBindingReadyChange }: { onMicrophoneBindingReadyChange: (ready: boolean) => void }) => {
+    useEffect(() => { onMicrophoneBindingReadyChange(true) }, [onMicrophoneBindingReadyChange])
+    return null
+  } }
+})
 const initial = { session: { session_id: 'synthetic-device-session', child_id: 'synthetic-child', status: 'active', state: 'check_in', observation_status: 'paused' },
   plan_items: [], recalls: [], homework: [], carryover_candidates: [], carryover_decisions: [], drafts: {}, planning_context: {}, family_rule: {}, sensor_release: { active_leases: 0, by_device: {} } } as unknown as SessionWorkspaceState
 
@@ -51,7 +65,12 @@ describe('voice device and missing receiver execution contracts', () => {
       child_id: initial.session.child_id, reference: null })
   })
   afterEach(() => { cleanup(); clearVoiceCaptureContext(); localStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
-  const mount = async () => { await act(async () => { render(<SessionWorkspace initial={initial} childName="合成孩子" childGrade="四年级" onBack={vi.fn()} />) }) }
+  const mount = async () => {
+    await act(async () => { render(<SessionWorkspace initial={initial} childName="合成孩子" childGrade="四年级" onBack={vi.fn()} />) })
+    expect(microphone).toMatchObject({
+      sessionId: initial.session.session_id, childId: initial.session.child_id, spaceEnabled: true,
+    })
+  }
   const mountForLegacyDeviceRequest = async () => {
     await mount()
     const { session_id, child_id } = initial.session

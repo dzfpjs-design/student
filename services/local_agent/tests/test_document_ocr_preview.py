@@ -50,6 +50,76 @@ def image_request(generation, *, signed=False, diagonal=False):
     return body
 
 
+def test_flicker_read_and_interrupted_ocr_survive_restart_without_live_authority(tmp_path, monkeypatch):
+    with client_for(tmp_path, session_token='synthetic-session-token') as client:
+        client.headers.update({'X-HSC-Session': 'synthetic-session-token'})
+        configure(client)
+        root, db, generation = start_homework(client)
+        route = root + '/previews'
+        source = image_request(generation, signed=True)
+        body = {**source, 'expected_phase': 'homework_capture', 'history_only': True}
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError('historical read crossed a cloud boundary')
+
+        monkeypatch.setattr(client.app.state.document_vision, 'stage_preview', forbidden)
+        monkeypatch.setattr(client.app.state.document_vision, 'analyze_page', forbidden)
+        for overrides in ({'inspection_turn_id': 'wrong-turn'}, {'expected_phase': 'study'},
+                          {'page_token': '2aa167cf-18c0-4115-87fd-25d9c4f9db3e'}, {'expected_lease_id': 'old'}):
+            assert client.post(route, json={**body, **overrides}).status_code == 409
+        answer = client.post(route, json=body)
+        assert answer.status_code == 200, answer.text
+        preview = answer.json()
+        assert preview['history_reason'] == 'fixed_flicker' and preview['text'] == '1. Calculate the perimeter.'
+        assert 'page_draft' not in preview and 'cloud_vision_fallback' not in preview
+        assert client.post(route, json=body).json() == preview
+        assert client.post(route, json=source).status_code == 409
+        resolve = route + '/' + source['client_action_id'] + '/resolve'
+        assert client.post(resolve, json={key: body[key] for key in ('expected_phase', 'expected_generation',
+                                                                   'expected_lease_id')}).status_code == 409
+        with db.connect() as c:
+            from home_study_agent.document_vision import _preview_job
+            assert _preview_job(c, 'child-primary-4', preview['preview_id']) is None
+            assert c.execute('SELECT count(*) FROM capture_artifact').fetchone()[0] == 0
+
+        captured = client.post(root + '/ocr', json={'image_base64': source['image_base64'],
+                                                    'client_action_id': 'interrupted-homework-artifact'})
+        assert captured.status_code == 200, captured.text
+        artifact = captured.json()['artifact_id']
+        archive = dict(artifact_id=artifact, expected_generation=generation, expected_lease_id='preview-lease')
+        for override in ({'expected_generation': generation + 1}, {'expected_lease_id': 'wrong-lease'},
+                         {'artifact_id': preview['preview_id']}):
+            assert client.post(route + '/interrupted', json={**archive, **override}).status_code == 409
+        archived = client.post(route + '/interrupted', json=archive)
+        assert archived.status_code == 200, archived.text
+        assert archived.headers['Cache-Control'] == 'no-store'
+        history = archived.json()
+        assert history['history_reason'] == 'interrupted' and history['text'] == preview['text']
+        assert client.post(route + '/interrupted', json=archive).json() == history
+        assert client.get(root + '/receipts/ocr/interrupted-homework-artifact/result').status_code == 409
+        assert client.post(root + '/ocr', json={'image_base64': source['image_base64'],
+                                                 'client_action_id': 'interrupted-homework-artifact'}).status_code == 409
+        assert client.post('/v1/capture-artifacts/' + artifact + '/mistake-candidates/prepare', json={
+            'child_id': 'child-primary-4', 'client_action_id': 'history-mistake-denied',
+        }).status_code in {404, 409}
+        for index, source_id in enumerate((preview['preview_id'], history['preview_id'], artifact)):
+            response = client.post(root + '/revisions', json={'artifact_id': source_id, 'content_signature': 'rewritten',
+                                                              'client_action_id': f'upgrade-history-{index}'})
+            assert response.status_code == 409, response.text
+
+    with client_for(tmp_path, session_token='synthetic-session-token') as restarted:
+        restarted.headers.update({'X-HSC-Session': 'synthetic-session-token'})
+        assert restarted.get(route).json()['items'] == [history, preview]
+        with db.connect() as c:
+            assert c.execute('SELECT count(*) FROM document_page_revision').fetchone()[0] == 0
+            assert c.execute('SELECT count(*) FROM observed_answer_evidence').fetchone()[0] == 0
+            assert c.execute('SELECT count(*) FROM document_ocr_preview WHERE page_token IS NOT NULL').fetchone()[0] == 0
+            assert c.execute("SELECT count(*) FROM capture_artifact WHERE artifact_type='document_ocr'").fetchone()[0] == 0
+            c.execute('DELETE FROM capture_artifact WHERE artifact_id=?', (artifact,))
+            c.commit()
+        assert restarted.get(route).json()['items'] == [preview]
+
+
 def test_preview_persists_locally_without_formal_artifact_and_obeys_erasure(tmp_path, monkeypatch):
     with client_for(tmp_path, session_token='synthetic-session-token') as client:
         client.headers.update({'X-HSC-Session': 'synthetic-session-token'})

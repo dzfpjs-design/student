@@ -1100,6 +1100,10 @@ def build_planner_messages(context: dict[str, Any], transcript: str, registry: C
     if state == "homework_capture" and not continuation:
         system += (
             "当前session.state为homework_capture，本轮可能是对当前作业采集问题的回答。"
+            "已直接进入作业时，不要求签到、命名或回忆课堂；高拍仪记录不代表孩子已回答。"
+            "如果孩子主动要求记下自己今天课堂学了什么，按原话用recall.add或recall.add_batch保存，"
+            "分别核对recall_saved或recalls_saved，保留当前作业阶段。课堂所学不能当待办作业。"
+            "否定、不确定、转述别人或向你提问时不代写课堂记录，也不虚构空回忆。"
             "孩子在这个对话中明确给出自己的学科和待做任务时，应先用homework.add保存一项，"
             "多项用homework.add_batch；不要求孩子重复“作业”或“请保存”，也不能只聊天而漏掉保存。"
             "例如回答数学练习要做哪几题、英语练习册几页时，按本轮明确学科和任务保存；"
@@ -1414,6 +1418,12 @@ def _validate_activity_feedback_arguments(arguments, transcript=None):
 
 
 class AgentRuntimeStore:
+    INTAKE_CAPABILITIES = frozenset({"recall.add", "recall.add_batch", "homework.add", "homework.add_batch"})
+
+    @classmethod
+    def needs_learning_input_receipt(cls, capability: str) -> bool:
+        return capability in cls.INTAKE_CAPABILITIES or capability.startswith("learning_inputs.")
+
     def __init__(self, database: Database, *, page_source_store=None, speaking_candidate_assessor=None):
         self.database = database
         self.page_source_store = page_source_store
@@ -5707,24 +5717,31 @@ class AgentRuntimeStore:
             raise InvalidAgentPlanError('ANSWER_SOURCE_BINDING_CHANGED')
 
     @staticmethod
-    def input_revision_execution_receipt(connection, turn_id: str) -> dict[str, Any] | None:
+    def learning_input_execution_receipt(connection, turn_id: str) -> dict[str, Any] | None:
         row = connection.execute("""SELECT s.status,s.result_json,s.capability_name,p.status AS plan_status,
+            s.arguments_json,s.idempotency_key,t.intent,p.context_manifest_json,
             p.child_id,p.session_id,t.child_id AS turn_child,t.session_id AS turn_session,ds.child_id AS session_child
             FROM agent_step s JOIN agent_plan p USING(plan_id) JOIN agent_turn t ON t.agent_turn_id=p.agent_turn_id
             JOIN daily_session ds ON ds.session_id=p.session_id
-            WHERE t.agent_turn_id=? AND s.step_index=0 AND s.execution_location='server'
-              AND s.capability_name LIKE 'learning_inputs.%'""", (turn_id,)).fetchone()
-        if not row:
+            WHERE t.agent_turn_id=? AND s.step_index=0 AND s.execution_location='server'""", (turn_id,)).fetchone()
+        if not row or not AgentRuntimeStore.needs_learning_input_receipt(row["capability_name"]):
             return None
         receipt = None
         if (row["status"] == "completed" and row["plan_status"] != "cancelled"
                 and row["child_id"] == row["turn_child"] == row["session_child"]
                 and row["session_id"] == row["turn_session"] and row["result_json"]):
-            saved = json.loads(row["result_json"])
+            try:
+                saved = json.loads(row["result_json"])
+            except (ValueError, TypeError):
+                saved = None
             if (isinstance(saved, dict) and saved.get("capability") == row["capability_name"]
                     and not saved.get("superseded") and isinstance(saved.get("response_text"), str)
                     and saved["response_text"].strip()):
                 receipt = saved
+                if row['capability_name'] in AgentRuntimeStore.INTAKE_CAPABILITIES:
+                    from .intake_retry import receipt_matches
+                    if not receipt_matches(connection, row, saved):
+                        receipt = None
         return {"status": row["status"], "plan_status": row["plan_status"], "result": receipt}
 
     @staticmethod
@@ -5771,11 +5788,11 @@ class AgentRuntimeStore:
         self.validate_writing_reference_execution(connection, turn_id)
         from .school_oral_reference import validate as validate_oral_reference
         validate_oral_reference(connection,turn_id,result=result,completion=succeeded)
-        server = self.input_revision_execution_receipt(connection, turn_id)
+        server = self.learning_input_execution_receipt(connection, turn_id)
         if server is not None:
             if server["result"] is not None:
                 result, succeeded, error_code = server["result"], True, None
-            elif succeeded or server["status"] == "cancelled" or server["plan_status"] == "cancelled":
+            elif succeeded or server["status"] in {"completed", "cancelled"} or server["plan_status"] == "cancelled":
                 raise InvalidAgentPlanError("INPUT_REVISION_SERVER_RECEIPT_REQUIRED")
         row = connection.execute(
             """

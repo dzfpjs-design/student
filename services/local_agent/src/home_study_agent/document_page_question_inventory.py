@@ -1131,6 +1131,69 @@ def _course_readings(source, text, course, events):
     return items
 
 
+def _shared_stem(blocks, start, by_text):
+    """Read contiguous, same-column subquestions with a measured common stem.
+
+    No numbering is inferred. A single view remains a review fragment. A
+    second original must independently contain the stem and *all* its parts.
+    """
+    stem, example = blocks[start]
+    text = stem["text"].strip()
+    if (example or stem.get("block_kind") != "fragment"
+            or set(stem.get("boundary_review_reasons") or ()) - {"missing_question_start"}
+            or not re.search(r"问\s*[:：]$", text) or len(_VALUE.findall(_key(text))) < 2
+            or _MAIN.match(text) or _DEPENDENT.match(text) or _SECTION.match(text)
+            or _QEND.search(text) or _NEXT_NUMBER.search(text)):
+        return None
+    column = stem.get("page_index", 0)
+    parts = [text]
+    for idx in range(start + 1, len(blocks)):
+        block, example = blocks[idx]
+        part = block["text"].strip()
+        match = _PART.match(part)
+        if not match:
+            break
+        if (example or int(match[1]) != len(parts) or block.get("page_index", 0) != column
+                or block.get("block_kind") != "question" or block.get("needs_manual_boundary_check") is not False
+                or block.get("boundary_review_reasons") or len(_QEND.findall(part)) != 1
+                or not _QEND.search(part[-1:]) or _NEXT_NUMBER.search(part)):
+            return None
+        parts.append(part)
+    full = '\n'.join(parts)
+    if (len(parts) < 3 or len(full) > _MAX_PROMPT or _EMBEDDED.search(full) or _SOLUTION.search(full)
+            or re.search(r'[=＝□…]|\.{3}|参考答案|答案解析|看不清|未识别', full)):
+        return None
+    boxes = []
+    selected = set()
+    for j, part in enumerate(parts):
+        block = blocks[start + j][0]
+        for raw in part.splitlines():
+            hits = by_text.get(raw.strip(), ())
+            if len(hits) != 1:
+                return None
+            row = hits[0]
+            box = _line_box(row)
+            if (row.get("local_reread_conflict") or not _confidence(row.get("confidence"))
+                    or row["confidence"] < .90 or not _near(box, _box(block.get("bbox_xywh")))):
+                return None
+            boxes.append(box)
+            selected.add(id(row))
+    if not _wrapped_rows(boxes):
+        return None
+    x, y, w, h = region = _union(boxes)
+    for rows in by_text.values():
+        for row in rows:
+            if id(row) in selected:
+                continue
+            other = _line_box(row)
+            if other is None:
+                return None
+            u, v, a, b = other
+            if x <= u+a/2 <= x+w and y <= v+b/2 <= y+h:
+                return None
+    return full, region, len(parts)
+
+
 def _read_source(source, course, events, partials):
     result=source['result']
     blocks=result.get('question_blocks')
@@ -1164,10 +1227,21 @@ def _read_source(source, course, events, partials):
                 items.append(_make(source,section,number,text,_union(boxes),'incomplete'))
         current=None
 
-    for block,explicit_example in _example_blocks(source,blocks):
+    observations = _example_blocks(source,blocks)
+    skip_until = 0
+    for index, (block,explicit_example) in enumerate(observations):
+        if index < skip_until:
+            continue
         text=block['text'].strip()
         column=block.get('page_index',0)
         section=sections.get(column,'')
+        shared = _shared_stem(observations, index, by_text)
+        if shared:
+            finish()
+            body, region, count = shared
+            items.append(_make(source, section, None, body, region, 'fragment'))
+            skip_until = index + count
+            continue
         kind=block.get('block_kind')
         part=_PART.match(text)
         head=_MAIN.match(text)

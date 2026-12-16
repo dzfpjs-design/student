@@ -8,6 +8,7 @@ vi.mock('./DeviceAvailabilityStrip', () => ({ DeviceAvailabilityStrip: () => nul
 vi.mock('./SessionWorkspace', () => ({ SessionWorkspace: ({ initial }: { initial: { marker: string } }) => <div>原学习：{initial.marker}</div> }))
 vi.mock('./ParentCenter', () => ({ ParentCenter: ({ onClose }: { onClose: () => void }) => <div>家长 PIN 门禁<button onClick={onClose}>返回原学习</button></div> }))
 import { App } from './App'
+import { installedTrial, readyTrialConfig, trialDesktop } from './test/installedTrial'
 
 const child = { child_id: 'primary', nickname: '同学', grade: '四年级', status: 'active' }
 const session = { session_id: 'original-session', child_id: child.child_id, status: 'active', state: 'study' }
@@ -16,9 +17,10 @@ let open: (() => void) | undefined
 let unsubscribe: ReturnType<typeof vi.fn>
 beforeEach(() => {
   localStorage.clear(); vi.clearAllMocks(); open = undefined; unsubscribe = vi.fn()
-  api.bootstrap.mockResolvedValue({ children: [child], active_session: session, devices: [], model: { configured: false } })
+  api.bootstrap.mockResolvedValue({ ...readyTrialConfig, children: [child], active_session: session, devices: [] })
+  api.installationSetupStatus.mockResolvedValue(installedTrial(1))
   api.sessionWorkspace.mockResolvedValue(workspace)
-  window.desktop = { onOpenParentCenter: (callback: () => void) => { open = callback; return unsubscribe } } as unknown as Window['desktop']
+  window.desktop = { ...trialDesktop, onOpenParentCenter: (callback: () => void) => { open = callback; return unsubscribe } } as unknown as Window['desktop']
 })
 afterEach(() => { cleanup(); delete window.desktop })
 async function ready() { render(<App />); await screen.findByText('原学习：原任务与待答'); expect(open).toBeTypeOf('function') }
@@ -49,12 +51,14 @@ it('does not restore a late close read after a new menu request and does not dup
   expect(api.startSession).not.toHaveBeenCalled()
 })
 
-it.each(['wrong-child', 'unavailable'])('retains the parent boundary when the original return is %s', async (mode) => {
+it.each(['wrong-child', 'unavailable', 'removed-profile'])('retains the parent boundary when the original return is %s', async (mode) => {
   await ready(); act(() => open!())
   if (mode === 'wrong-child') api.sessionWorkspace.mockResolvedValueOnce({ ...workspace, session: { ...session, child_id: 'other' } })
+  else if (mode === 'removed-profile') api.bootstrap.mockResolvedValueOnce({ ...readyTrialConfig, children: [], active_session: null, devices: [] })
   else api.sessionWorkspace.mockRejectedValueOnce(new Error('unavailable'))
   fireEvent.click(screen.getByText('返回原学习'))
   await screen.findByRole('alert')
+  if (mode === 'removed-profile') expect(api.sessionWorkspace).toHaveBeenCalledTimes(1)
   expect(screen.getByText('家长 PIN 门禁')).toBeInTheDocument()
   expect(screen.queryByText('原学习：原任务与待答')).not.toBeInTheDocument()
   api.sessionWorkspace.mockResolvedValueOnce(workspace)

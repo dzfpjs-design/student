@@ -237,6 +237,7 @@ from .privacy_lifecycle import (
 
 
 from .repository import (
+    RepositoryConflictError,
     ObservationControlConflictError,
     ActiveSessionConflictError,
     InvalidTransitionError,
@@ -289,12 +290,19 @@ class PilotProvisionedConsentRequest(BaseModel):
     issuer_signature: Optional[str] = Field(default=None, max_length=88)
 
 
+class PaperEntryRequest(BaseModel):
+    child_id: str = Field(min_length=1, max_length=120)
+    cold_start: bool = False
+
+
 class StartSessionRequest(BaseModel):
+    paper_entry: bool = False
     child_id: str = Field(min_length=1)
     client_action_id: str = Field(min_length=8, max_length=128)
 
 
 class SwitchSessionChildRequest(BaseModel):
+    paper_entry: bool = False
     target_child_id: str = Field(min_length=1, max_length=120)
     client_action_id: str = Field(min_length=8, max_length=128)
 
@@ -976,6 +984,7 @@ class OcrRequest(BaseModel):
 class DocumentOcrPreviewRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
+    history_only: bool = Field(default=False, strict=True)
     image_base64: str = Field(min_length=32, max_length=24_000_000)
     client_action_id: str = Field(min_length=8, max_length=128)
     expected_generation: int = Field(strict=True, ge=0)
@@ -985,6 +994,13 @@ class DocumentOcrPreviewRequest(BaseModel):
     page_token: Optional[str] = Field(default=None, min_length=36, max_length=36,
         pattern='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
     expected_phase: Optional[Literal["homework_capture", "plan_review", "study"]] = None
+
+
+class DocumentInterruptedPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    artifact_id: str = Field(min_length=1, max_length=120)
+    expected_generation: int = Field(strict=True, ge=0)
+    expected_lease_id: str = Field(min_length=1, max_length=128)
 
 
 class DocumentOcrPreviewResolveRequest(BaseModel):
@@ -1951,7 +1967,10 @@ def _create_app_without_money_owner(
         cloud_voice_interaction.ensure_schema()
         # Daily-source recovery also reads withdrawals owned by period reports.
         period_reports.initialize()
+        application.state.paper_launch_cutoff = utc_now()
         run_id, unclean_restart = database.begin_runtime()
+        if unclean_restart:
+            application.state.paper_launch_cutoff = None
         application.state.unclean_restart = unclean_restart
         maintenance_task = None
         document_learning_task = None
@@ -2466,6 +2485,12 @@ def _create_app_without_money_owner(
             return JSONResponse(status_code=409, content={"code": code,
                 "message": "原模拟题的状态或来源已经变化，这次回答没有计入其他题目。请核对原题后继续。"})
         return JSONResponse(status_code=422, content={"code": "INVALID_EXAM_SIMULATION", "message": str(error)})
+
+    @application.exception_handler(RepositoryConflictError)
+    async def repository_conflict(_: Request, __: RepositoryConflictError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={
+            "code": "RECORD_CONFLICT", "message": "学习记录已变化，请重新读取后再试。"
+        })
 
     @application.exception_handler(ActiveSessionConflictError)
     async def active_session_conflict(_: Request, error: ActiveSessionConflictError) -> JSONResponse:
@@ -3806,7 +3831,7 @@ def _create_app_without_money_owner(
     async def start_session(payload: StartSessionRequest) -> dict:
         if device_registry.has_active_qualification():
             raise ActiveDeviceQualificationError()
-        workspace = repository.start_session(payload.child_id, payload.client_action_id)
+        workspace = repository.start_session(payload.child_id, payload.client_action_id, paper_entry=payload.paper_entry)
         child_model.snapshot(payload.child_id)
         return workspace
 
@@ -3814,10 +3839,17 @@ def _create_app_without_money_owner(
     async def switch_session_child(session_id: str, payload: SwitchSessionChildRequest) -> dict:
         device_registry.release_session(session_id, "voice_child_profile_switch")
         workspace = repository.switch_active_session_child(
-            session_id, payload.target_child_id, payload.client_action_id
+            session_id, payload.target_child_id, payload.client_action_id, paper_entry=payload.paper_entry
         )
         child_model.snapshot(payload.target_child_id)
         return workspace
+
+    @application.post("/v1/sessions/{session_id}/paper-entry")
+    async def enter_paper_workspace(session_id: str, payload: PaperEntryRequest) -> dict:
+        if device_registry.has_active_qualification():
+            raise ActiveDeviceQualificationError()
+        cutoff = application.state.paper_launch_cutoff if payload.cold_start else None
+        return repository.enter_paper_workspace(session_id, payload.child_id, launch_cutoff=cutoff)
 
     @application.get("/v1/sessions/{session_id}")
     async def session_workspace(session_id: str) -> dict:
@@ -6455,9 +6487,12 @@ def _create_app_without_money_owner(
                 try:
                     preview = await run_local(document_ocr_preview.create, session_id, image, payload.client_action_id,
                                               payload.expected_generation, payload.expected_lease_id, payload.frame_signature,
-                                              payload.inspection_turn_id, payload.expected_phase, payload.page_token)
+                                              payload.inspection_turn_id, payload.expected_phase, payload.page_token,
+                                              **({'history_only': True} if payload.history_only else {}))
                 finally:
                     preview_reader = None
+            if payload.history_only:
+                return preview
             # The local preview is saved. Cloud review has its own source and
             # permission guards and must not hold up the next page or speech.
             if document_vision.configured and privacy_lifecycle.preferences()['cloud_model_text_allowed']:
@@ -6483,6 +6518,14 @@ def _create_app_without_money_owner(
             raise HTTPException(status_code=503, detail={'code': 'DOCUMENT_PREVIEW_OCR_FAILED'}) from error
         except (OcrActionConflict, OcrSourceInvalid):
             raise
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail={'code': str(error)}) from error
+
+    @application.post("/v1/sessions/{session_id}/document-monitor/previews/interrupted")
+    async def archive_interrupted_preview(session_id: str, payload: DocumentInterruptedPreviewRequest) -> dict:
+        try:
+            return await run_local(document_ocr_preview.archive_interrupted, session_id, payload.artifact_id,
+                                   payload.expected_generation, payload.expected_lease_id)
         except ValueError as error:
             raise HTTPException(status_code=409, detail={'code': str(error)}) from error
 
@@ -6585,6 +6628,8 @@ def _create_app_without_money_owner(
                                               (payload.client_action_id,)).fetchone()
             if existing:
                 prior_details = json.loads(existing["details_json"] or "{}")
+                if prior_details.get('monitor_history_id'):
+                    raise ValueError('DOCUMENT_PREVIEW_HISTORY_ONLY')
                 if (existing["session_id"] != session_id
                         or prior_details.get("monitor_frame_sha256") != frame_digest
                         or prior_details.get("monitor_capture_kind", "single_frame") != payload.capture_kind):
@@ -6634,6 +6679,8 @@ def _create_app_without_money_owner(
                 monitor_changes = {"monitor_frame_sha256": frame_digest,
                                    "monitor_generation": monitor_generation,
                                    "monitor_capture_phase": capture_phase}
+                if homework_capture is not None:
+                    monitor_changes['monitor_lease_digest'] = sha256(homework_capture.lease_id.encode()).hexdigest()
                 details.update(monitor_changes)
                 visual_prepared = None
                 if capture_phase == 'study' and payload.capture_kind == 'single_frame':
@@ -6770,6 +6817,8 @@ def _create_app_without_money_owner(
                     raise ValueError('DOCUMENT_CAPTURE_RESULT_OUT_OF_SCOPE')
                 artifact = media_ai._artifact(c, receipt['artifact_id'])
                 details = artifact['details']
+                if artifact['artifact_type'] != 'document_ocr':
+                    raise ValueError('DOCUMENT_PREVIEW_HISTORY_ONLY')
                 if (details.get('monitor_generation') != monitor['generation']
                         or details.get('monitor_capture_phase') != session['state']):
                     raise ValueError('DOCUMENT_CAPTURE_RESULT_OUT_OF_SCOPE')
@@ -9330,7 +9379,7 @@ def _create_app_without_money_owner(
     async def no_store_document_preview(request: Request, call_next):
         response = await call_next(request)
         path = request.url.path
-        if path.startswith('/v1/sessions/') and (path.endswith('/document-monitor/previews') or
+        if path.startswith('/v1/sessions/') and (path.endswith(('/document-monitor/previews', '/document-monitor/previews/interrupted')) or
                 '/document-monitor/previews/' in path and path.endswith('/resolve')):
             response.headers['Cache-Control'] = 'no-store'
             response.headers['Pragma'] = 'no-cache'

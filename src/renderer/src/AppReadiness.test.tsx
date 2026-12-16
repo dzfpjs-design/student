@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-const h = vi.hoisted(() => ({ bootstrap: vi.fn(), installationSetupStatus: vi.fn(), startSession: vi.fn(), sessionWorkspace: vi.fn(),
+const h = vi.hoisted(() => ({ bootstrap: vi.fn(), installationSetupStatus: vi.fn(), startSession: vi.fn(), enterPaperWorkspace: vi.fn(), sessionWorkspace: vi.fn(),
   realtime: vi.fn(), onWake: null as any, openParent: null as any, parentSection: undefined as any,
   pending: null as any, resolveHandoff: vi.fn(), markHandoff: vi.fn(), acknowledge: vi.fn(), household: vi.fn() }))
 vi.mock('./api', () => ({ createParentDraftRecoveryPort: () => undefined, localApi: h, resetRuntimeCache: vi.fn(), requestParentLocal: vi.fn(), ApiError: class extends Error {} }))
@@ -116,7 +116,7 @@ it('opens the original protected settings section and returns through fresh stor
 })
 
 it('does not consume or activate a stored profile handoff until configuration is rechecked', async () => {
-  data.model.configured = false; h.pending = { activated: false, turnId: 'public-handoff' }
+  data.model.configured = false; h.pending = { activated: false, turnId: 'public-handoff', targetChildId: child.child_id }
   h.resolveHandoff.mockResolvedValue({ handoff: h.pending, workspace: { session: active } })
   render(<App />); await screen.findByText('请家长完成本机学习设置')
   expect(h.resolveHandoff).not.toHaveBeenCalled(); expect(h.markHandoff).not.toHaveBeenCalled()
@@ -153,4 +153,73 @@ it('a parent request during a pending configuration read cannot briefly mount Ho
   await act(async () => { release({ configured: true, enabled: true }) })
   expect(await screen.findByText('原家长PIN保护的配置中心')).toBeInTheDocument()
   expect(h.household).not.toHaveBeenCalled(); expect(h.sessionWorkspace).not.toHaveBeenCalled(); expect(h.startSession).not.toHaveBeenCalled()
+})
+
+const paperDevice = { device_type: 'document_camera', status: 'unavailable',
+  historical_binding: { label: 'Paper', verified_at: '2026-09-21T08:00:00Z' } }
+it('starts the only identified student with a bound paper camera on launch without a wake word',async()=>{
+  Object.assign(data, { devices:[paperDevice] })
+  render(<App/>)
+  expect(await screen.findByTestId('workspace')).toHaveTextContent('public-original')
+  expect(h.startSession).toHaveBeenCalledExactlyOnceWith(child.child_id)
+  expect(h.enterPaperWorkspace).not.toHaveBeenCalled()
+})
+it.each(['shared','unbound','privacy','recovery'])('does not infer a paper session on %s startup',async mode=>{
+  Object.assign(data, { devices:[mode==='unbound' ? {...paperDevice,historical_binding:null}:paperDevice],
+    privacy_paused:mode==='privacy',recovery:{unclean_restart_detected:mode==='recovery'} })
+  if(mode==='shared') data.children.push({...child, child_id:'sibling'})
+  render(<App/>)
+  await screen.findByTestId('household')
+  expect(h.startSession).not.toHaveBeenCalled()
+  expect(h.enterPaperWorkspace).not.toHaveBeenCalled()
+})
+it('prepares only the active child before the first workspace render, regardless of list order',async()=>{
+  Object.assign(data,{devices:[paperDevice],active_session:{...active,state:'check_in',observation_status:'enabled'}})
+  data.children.unshift({...child,child_id:'sibling'})
+  let finish!: (session:typeof active)=>void
+  h.enterPaperWorkspace.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  render(<App/>)
+  await waitFor(()=>expect(h.enterPaperWorkspace).toHaveBeenCalledExactlyOnceWith(active.session_id,child.child_id,true))
+  expect(h.sessionWorkspace).not.toHaveBeenCalled()
+  await act(async()=>finish(active))
+  expect(await screen.findByTestId('workspace')).toHaveTextContent(child.child_id)
+  expect(h.startSession).not.toHaveBeenCalled()
+})
+
+it('does not begin household voice or create another session when automatic entry loses its response',async()=>{
+  Object.assign(data, { devices:[paperDevice] })
+  h.startSession.mockImplementationOnce(async()=>{
+    data.active_session = {...active,state:'homework_capture',observation_status:'enabled'}
+    throw new Error('lost response after commit')
+  })
+  h.enterPaperWorkspace.mockResolvedValueOnce(active)
+  render(<App/>)
+  expect(await screen.findByTestId('workspace')).toHaveTextContent('public-original')
+  expect(h.bootstrap).toHaveBeenCalledTimes(2)
+  expect(h.startSession).toHaveBeenCalledOnce()
+  expect(h.household).not.toHaveBeenCalledWith(true)
+})
+
+it('bounds repeated entry failures and verifies the active student before retrying',async()=>{
+  Object.assign(data, { devices:[paperDevice], active_session:{...active,state:'check_in',observation_status:'enabled'} })
+  h.enterPaperWorkspace.mockRejectedValueOnce(Error('timeout')).mockRejectedValueOnce(Error('timeout')).mockResolvedValueOnce(active)
+  render(<App/>)
+  const retry=await screen.findByRole('button',{name:'重新核对学习档案'})
+  expect(h.enterPaperWorkspace).toHaveBeenCalledTimes(2)
+  expect(h.sessionWorkspace).not.toHaveBeenCalled()
+  fireEvent.click(retry)
+  expect(await screen.findByTestId('workspace')).toHaveTextContent('public-original')
+  expect(h.startSession).not.toHaveBeenCalled()
+})
+it('does not open a different child after an ambiguous launch',async()=>{
+  Object.assign(data,{devices:[paperDevice]})
+  h.startSession.mockImplementationOnce(async()=>{
+    data.children=[{...child,child_id:'sibling'}]
+    throw new Error('changed during startup')
+  })
+  render(<App/>)
+  expect(await screen.findByText(/未自动切换/)).toBeTruthy()
+  expect(h.startSession).toHaveBeenCalledOnce()
+  expect(h.sessionWorkspace).not.toHaveBeenCalled()
+  expect(h.household).not.toHaveBeenCalledWith(true)
 })

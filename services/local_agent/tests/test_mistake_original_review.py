@@ -24,7 +24,9 @@ from home_study_agent.repository import StudyRepository
 from normal_provider_owner import normal_provider_owner
 
 
-def test_original_review_uses_only_owned_fresh_ocr_or_matching_voice_and_survives_restart(tmp_path):
+@pytest.mark.parametrize('helped', [False, True])
+def test_original_review_uses_only_owned_fresh_ocr_or_matching_voice_and_survives_restart(tmp_path, helped):
+    words = ('这是妈妈帮我写的' if helped else '我把除数取倒数') + '，最终答案是八分之十五。'
     db = Database(tmp_path / 'review.db')
     db.initialize()
     PrivacyLifecycleService(db, tmp_path).initialize()
@@ -42,8 +44,8 @@ def test_original_review_uses_only_owned_fresh_ocr_or_matching_voice_and_survive
             VALUES('lease-a','session-a','camera','document_camera','active',?,?,?)''',
             (stamp, stamp, (now + timedelta(minutes=5)).isoformat()))
         c.execute('''INSERT INTO voice_input(voice_input_id,child_id,session_id,purpose,transcript,model_version,status,created_at,client_action_id)
-            VALUES('voice-a','child-a','session-a','command','我把除数取倒数，最终答案是八分之十五。','local-asr','completed',?,'voice-a')''',
-            (stamp,))
+            VALUES('voice-a','child-a','session-a','command',?,'local-asr','completed',?,'voice-a')''',
+            (words, stamp))
         c.execute('''INSERT INTO voice_capture_binding(client_action_id,session_id,child_id,wav_sha256,purpose,status,
             voice_input_id,source_kind,created_at,updated_at)
             VALUES('voice-a','session-a','child-a','fixture-digest','agent_command','completed','voice-a','local_wav',?,?)''',
@@ -107,7 +109,7 @@ def test_original_review_uses_only_owned_fresh_ocr_or_matching_voice_and_survive
             'child_id':'child-b','client_action_id':'other-review'}).status_code == 409
         assert client.post(path+'/review', json=payload | {'client_action_id':'wrong-voice','modality':'voice','utterance':'我的答案是三分之十'}).json()['original_review']['wrong_count'] == 2
         spoken = payload | {'client_action_id':'correct-voice','modality':'voice','voice_input_id':'voice-a',
-                            'utterance':'我把除数取倒数，最终答案是八分之十五。'}
+                            'utterance':words}
         assert client.post(path+'/review', json=spoken).status_code == 409
         claim = {'child_id':'child-a','voice_input_id':'voice-a','kind':'answer',
                  'after_ms':int(now.timestamp()*1000)-1,'mistake_id':mid,'source_revision':initial['source_revision']}
@@ -122,6 +124,11 @@ def test_original_review_uses_only_owned_fresh_ocr_or_matching_voice_and_survive
         correct = client.post(path+'/review', json=spoken).json()
         assert correct['original_review']['status'] == 'retest_pending'
         assert correct['original_review']['wrong_count'] == 2
+        assert '独立做对' not in correct['review_result']['feedback']
+        assert ('提示' in correct['review_result']['feedback']) == helped
+        due = datetime.fromisoformat(correct['original_review']['next_review_at'])
+        graded = datetime.fromisoformat(correct['review_result']['created_at'])
+        assert due - graded == timedelta(days=1 if helped else 2)
         assert not correct['review_due']
 
     with application() as client:

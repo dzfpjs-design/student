@@ -41,6 +41,7 @@ _CREATE_PREVIEWS = """CREATE TABLE IF NOT EXISTS document_ocr_preview (
     page_token TEXT,
     geometry_json TEXT,
     page_draft_json TEXT,
+    history_reason TEXT,
     text TEXT NOT NULL,
     question_count INTEGER NOT NULL,
     created_at TEXT NOT NULL
@@ -66,6 +67,7 @@ class DocumentOcrPreviewService:
             ] == ['session_id', 'monitor_generation'] for index in indexes)
             optional_columns = (
                 'frame_signature', 'inspection_turn_id', 'phase', 'page_token', 'geometry_json', 'page_draft_json',
+                'history_reason',
             )
             if legacy_constraint:
                 # SQLite cannot drop a table-level UNIQUE index. Copy its rows
@@ -195,6 +197,8 @@ class DocumentOcrPreviewService:
     def _readback(connection, row):
         result = {**{key: row[key] for key in ('preview_id', 'client_action_id', 'created_at', 'text', 'question_count',
                                                'frame_signature', 'phase')}, 'generation': row['monitor_generation']}
+        if 'history_reason' in row.keys() and row['history_reason']:
+            return {**result, 'history_reason': row['history_reason']}
         if row['page_draft_json']:
             draft = json.loads(row['page_draft_json'])
             if draft and 'text_continuity_checked' not in draft and row['geometry_json']:
@@ -232,17 +236,59 @@ class DocumentOcrPreviewService:
             child_id, _ = self._active_scope(connection, session_id)
             rows = connection.execute("""SELECT *,rowid AS capture_order FROM document_ocr_preview
                 WHERE session_id=? AND child_id=? ORDER BY created_at DESC,preview_id DESC LIMIT 10""", (session_id, child_id))
-            return {'items': [self._readback(connection, row) for row in rows]}
+            items = [self._readback(connection, row) for row in rows]
+            # An interrupted capture already has its own deletion lifecycle.
+            # Project its text directly instead of copying it to a second store.
+            archived = connection.execute("""SELECT artifact_id, extracted_text, details_json FROM capture_artifact
+                WHERE session_id=? AND child_id=? AND artifact_type='document_ocr_history'
+                ORDER BY created_at DESC,artifact_id DESC LIMIT 10""", (session_id, child_id))
+            items.extend(self._archived_readback(row) for row in archived)
+            items.sort(key=lambda item: (item['created_at'], item['preview_id']), reverse=True)
+            return {'items': items[:10]}
 
     @staticmethod
-    def _existing(connection, client_action_id, session_id, child_id, lease_id, generation, frame_sha, frame_signature, inspection_turn_id, phase, page_token):
+    def _archived_readback(row):
+        details = json.loads(row['details_json'])
+        return dict(preview_id=details['monitor_history_id'], created_at=details['monitor_history_at'],
+                    text=row['extracted_text'], question_count=0, phase='homework_capture',
+                    generation=details['monitor_generation'], history_reason='interrupted')
+
+    def archive_interrupted(self, session_id, artifact_id, generation, expected_lease_id):
+        """Keep an interrupted reading out of document_page_revision, even on replay."""
+        with self.database.external_effect_guard(), self.database.connect(rollback_on_error=True) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            child_id, lease_id, phase = self._capture_scope(connection, session_id, generation,
+                                                             expected_lease_id, 'homework_capture')
+            select = """SELECT artifact_type, details_json, extracted_text FROM capture_artifact
+                WHERE artifact_id=? AND child_id=? AND session_id=? AND artifact_type IN ('document_ocr','document_ocr_history')
+                AND status IN ('completed','quality_warning') AND length(trim(extracted_text))>0
+                AND NOT EXISTS (SELECT 1 FROM document_page_revision WHERE artifact_id=?)"""
+            params = (artifact_id, child_id, session_id, artifact_id)
+            source = connection.execute(select, params).fetchone()
+            details = json.loads(source['details_json']) if source else {}
+            digest = details.get('monitor_frame_sha256')
+            if (details.get('monitor_generation') != generation or details.get('monitor_capture_phase') != phase
+                    or details.get('monitor_lease_digest') != sha256(lease_id.encode()).hexdigest()
+                    or not digest):
+                raise ValueError('DOCUMENT_PREVIEW_SOURCE_CHANGED')
+            if source['artifact_type'] == 'document_ocr':
+                connection.execute("""UPDATE capture_artifact SET artifact_type='document_ocr_history',
+                    details_json=json_set(details_json,'$.monitor_history_id',?,'$.monitor_history_at',?)
+                    WHERE artifact_id=?""", (str(uuid4()), utc_now(), artifact_id))
+                source = connection.execute(select, params).fetchone()
+            result = self._archived_readback(source)
+            connection.commit()
+            return result
+
+    @staticmethod
+    def _existing(connection, client_action_id, session_id, child_id, lease_id, generation, frame_sha, frame_signature, inspection_turn_id, phase, page_token, history_reason=None):
         row = connection.execute("SELECT *,rowid AS capture_order FROM document_ocr_preview WHERE client_action_id=?",
                                  (client_action_id,)).fetchone()
         if row:
             previous_scope = (row['session_id'], row['child_id'], row['lease_id'], row['monitor_generation'],
                               row['frame_sha256'], row['frame_signature'], row['inspection_turn_id'],
                               row['phase'] or 'homework_capture', row['page_token'])
-            if previous_scope != (session_id, child_id, lease_id, generation, frame_sha, frame_signature,
+            if row['history_reason'] != history_reason or previous_scope != (session_id, child_id, lease_id, generation, frame_sha, frame_signature,
                                   inspection_turn_id, phase, page_token):
                 raise ValueError('DOCUMENT_PREVIEW_ACTION_CONFLICT')
         return row
@@ -317,7 +363,10 @@ class DocumentOcrPreviewService:
         return draft
 
     def create(self, session_id, image, client_action_id, generation, expected_lease_id, frame_signature=None,
-               inspection_turn_id=None, expected_phase=None, page_token=None):
+               inspection_turn_id=None, expected_phase=None, page_token=None, history_only=False):
+        if history_only and (expected_phase != 'homework_capture' or inspection_turn_id or page_token):
+            raise ValueError('DOCUMENT_PREVIEW_ACTION_CONFLICT')
+        history_reason = 'fixed_flicker' if history_only else None
         if inspection_turn_id is not None and expected_phase is None:
             raise ValueError('DOCUMENT_PREVIEW_INSPECTION_PHASE_REQUIRED')
         frame_sha = sha256(image).hexdigest()
@@ -335,13 +384,16 @@ class DocumentOcrPreviewService:
                 connection.execute('BEGIN')
                 child_id, lease_id, phase = self._capture_scope(
                     connection, session_id, generation, expected_lease_id, expected_phase)
-                self._visual_landmarks.activate((session_id, child_id, phase, lease_id, generation, page_token))
+                if not history_only:
+                    self._visual_landmarks.activate((session_id, child_id, phase, lease_id, generation, page_token))
                 self._check_inspection_capture(connection, inspection_turn_id, session_id, child_id, phase, client_action_id)
                 saved = self._existing(connection, client_action_id, session_id, child_id, lease_id, generation,
-                                       frame_sha, frame_signature, inspection_turn_id, phase, page_token)
+                                       frame_sha, frame_signature, inspection_turn_id, phase, page_token, history_reason)
                 if saved:
                     return self._inspection_response(self._readback(connection, saved), inspection_turn_id)
             preview_signature = frame_signature
+            if history_only:
+                preview_signature = sha256(json.dumps([preview_signature, history_reason]).encode()).hexdigest()
             if inspection_turn_id is not None or phase != 'homework_capture':
                 preview_signature = sha256(json.dumps([frame_signature, inspection_turn_id, phase]).encode()).hexdigest()
             if page_token is not None:
@@ -371,7 +423,7 @@ class DocumentOcrPreviewService:
                     raise ValueError('DOCUMENT_PREVIEW_SOURCE_CHANGED')
                 self._check_inspection_capture(connection, inspection_turn_id, session_id, child_id, phase, client_action_id)
                 saved = self._existing(connection, client_action_id, session_id, child_id, lease_id, generation,
-                                       frame_sha, frame_signature, inspection_turn_id, phase, page_token)
+                                       frame_sha, frame_signature, inspection_turn_id, phase, page_token, history_reason)
                 assert_current(connection, current)
             except ValueError:
                 connection.execute("INSERT OR IGNORE INTO ocr_request_tombstone VALUES (?, 'deleted')",
@@ -387,6 +439,8 @@ class DocumentOcrPreviewService:
                            text=text, question_count=question_count, generation=generation,
                            frame_signature=frame_signature, phase=phase)
             draft = None
+            if history_only:
+                preview['history_reason'] = history_reason
             if page_token is not None:
                 scope = (session_id, child_id, phase, lease_id, generation)
                 draft = self._page_draft(connection, scope, page_token, preview['preview_id'], frame, landmarks)
@@ -399,12 +453,12 @@ class DocumentOcrPreviewService:
                 preview['page_draft'] = draft
             connection.execute("""INSERT INTO document_ocr_preview
                 (preview_id,child_id,session_id,lease_id,monitor_generation,frame_sha256,frame_signature,client_action_id,
-                 inspection_turn_id,phase,page_token,geometry_json,page_draft_json,text,question_count,created_at)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 inspection_turn_id,phase,page_token,geometry_json,page_draft_json,text,question_count,created_at,history_reason)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (preview['preview_id'], child_id, session_id, lease_id, generation, frame_sha, frame_signature,
                  client_action_id, inspection_turn_id, phase, page_token, json.dumps(frame) if frame is not None else None,
                  json.dumps(draft, ensure_ascii=False, allow_nan=False) if draft is not None else None,
-                 text, question_count, preview['created_at']))
+                 text, question_count, preview['created_at'], history_reason))
             connection.commit()
             if draft and (draft.get('registration') or {}).get('status') == 'conflicting_page':
                 # A confirmed content conflict ends every older candidate's

@@ -18,7 +18,8 @@ def is_report_cloud_page(connection, artifact):
 
 def persist_monitor_details(database, session_id, artifact_id, changes, *, baseline, on_saved=None):
     """Merge this capture's fields against its original read; preserve other writers."""
-    allowed = {'monitor_frame_sha256', 'monitor_generation', 'monitor_capture_phase', 'cloud_vision_fallback'}
+    allowed = {'monitor_frame_sha256', 'monitor_generation', 'monitor_capture_phase',
+               'monitor_lease_digest', 'cloud_vision_fallback'}
     if not isinstance(changes, dict) or not isinstance(baseline, dict) or not set(changes) <= allowed:
         raise ValueError('DOCUMENT_OCR_MONITOR_FIELDS_INVALID')
 

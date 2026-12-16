@@ -42,3 +42,24 @@ def test_eighty_percent_gate_is_not_relaxed():
                                 SQUARE[[0,2,1,3]],SQUARE[::-1],np.zeros((3,2)), SQUARE*1e-10])
 def test_unsupported_or_degenerate_projection_cannot_authorize_overlap(bad):
     assert reference_overlap(bad) == 0
+
+
+@pytest.mark.parametrize("scale", [1., 1000.])
+def test_almost_parallel_thin_text_keeps_its_area_in_either_order(scale):
+    from home_study_agent.document_text_overlap import polygon_intersections
+    a = np.array([[.63414634, .37773609], [.80612883, .37773609],
+                  [.80612883, .40212633], [.63414634, .40212633]])
+    b = np.array([[.63391241, .37829673], [.80590615, .37781081],
+                  [.80632976, .40219649], [.63432516, .40205713]])
+    fixed, moved = [[dict(canonical_polygon=(points * scale).tolist())] for points in (a, b)]
+    for old, new in [(fixed, moved), (moved, fixed)]:
+        overlap, old_area, new_area = polygon_intersections(old, new)
+        assert .97 * max(old_area[0], new_area[0]) < overlap[0,0] <= min(old_area[0], new_area[0])
+
+
+def test_diagonal_text_with_same_envelope_does_not_match_its_crossing():
+    from home_study_agent.document_text_overlap import polygon_intersections
+    tilted = np.array([[.1,.2],[.8,.6],[.79,.62],[.09,.22]])
+    a, b = [[dict(canonical_polygon=points.tolist())] for points in (tilted, tilted*[1,-1]+[0,.8])]
+    overlap, old_area, new_area = polygon_intersections(a,b)
+    assert 0 < overlap[0,0] < .05 * min(old_area[0], new_area[0])

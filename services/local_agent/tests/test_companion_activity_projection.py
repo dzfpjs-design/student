@@ -1,7 +1,10 @@
 """Read-only history qualification, separate from current resume availability."""
 import json
+import pytest
 
-from home_study_agent.companion_activity_outcome import project_companion_activity_evidence
+from home_study_agent.companion_activity_outcome import (
+    ActivityConflict, CompanionActivityOutcomeService, project_companion_activity_evidence,
+)
 from home_study_agent.companion_activity_voice import CompanionActivityVoiceService
 from test_companion_activity_outcome import activity
 from test_companion_activity_voice import voice_turn
@@ -83,6 +86,34 @@ def test_self_report_is_counted_separately_without_raw_quote_or_habit_success(ac
     assert result['self_report_count']==1 and result['parent_observed_count']==0
     assert result['task_resume_receipt_count']==result['habit_success_count']==0
     assert quote not in json.dumps(result,ensure_ascii=False)
+
+
+@pytest.mark.parametrize('fault', ['other_child', 'changed_actor', 'gap', 'different_request'])
+def test_restored_mixed_or_incomplete_journal_never_returns_foreign_note_or_credit(activity, fault):
+    db, _, service, oid, _, _ = activity
+    args = dict(execution='completed', experience='neutral', note='synthetic private note',
+                evidence_basis='parent_observed', actor='parent', expected_revision=1,
+                client_action_id='parent-action')
+    service.feedback('child-game', oid, **args)
+    assert project(db)['parent_observed_count'] == 1
+    with db.connect() as c:
+        # Reproduce old damaged restore rows, reinstating the production append-only guard.
+        trigger = c.execute("SELECT sql FROM sqlite_master WHERE name='companion_activity_outcome_event_no_update'").fetchone()[0]
+        c.execute("DROP TRIGGER companion_activity_outcome_event_no_update")
+        update = {'other_child': "child_id='other'", 'changed_actor': "actor='child'",
+                  'gap': 'revision=3', 'different_request': "request_json='{}'"}[fault]
+        c.execute("UPDATE companion_activity_outcome_event SET " + update + " WHERE outcome_id=? AND revision=2", (oid,))
+        c.execute(trigger)
+        c.commit()
+    restarted = CompanionActivityOutcomeService(db)
+    result = restarted.get('child-game', oid)
+    assert result['activity']['return_verification']['reason'] == 'activity_history_unavailable'
+    assert result['history'] == [] and result['activity']['feedback'] is None
+    assert args['note'] not in json.dumps(result)
+    assert project(db)['parent_observed_count'] == 0
+    assert project(db, 'other')['activities'] == []
+    with pytest.raises(ActivityConflict):
+        restarted.feedback('child-game', oid, **args)
 
 
 def test_empty_historical_database_is_not_migrated_by_read_projection(activity):

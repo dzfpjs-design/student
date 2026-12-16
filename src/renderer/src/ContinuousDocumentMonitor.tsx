@@ -13,6 +13,7 @@ import { DocumentCameraExposure, paperExposureHint, paperPreviewFilter, type Pap
 import { selectOcrTextCandidate } from './tutorOcrEvidence'
 import { publishVoiceDocumentCapture, releaseVoiceDocumentCapture } from './voiceCaptureContext'
 import { DocumentVisibilityChannel } from './documentVisibilityChannel'
+import { repeatedSparsePreview } from './documentPreviewFeedback'
 import { isWarmLocalPreviewCandidate, useDocumentMonitorPreviews } from './documentMonitorPreviews'
 import { broadSpatialChange } from './documentPreviewPageEpoch'
 import { DocumentPageDraft } from './DocumentPageDraft'
@@ -221,7 +222,7 @@ export function ContinuousDocumentMonitor({
     reviewScopeRef.current = { sessionId, childId }
   }, [sessionId, childId])
   const shouldRun = active && !manualPaused
-  const { visible: localPreviewVisible, history: localPreviewHistory, captureStatus: localPreviewStatus,
+  const { visible: localPreviewVisible, pageToken: previewPageToken, history: localPreviewHistory, captureStatus: localPreviewStatus,
     sample: observePreview, previewOwnsReader, cancelFramePreview, invalidatePage: invalidatePreviewPage, refresh: refreshLocalPreviews } =
     useDocumentMonitorPreviews(sessionId, childId, localOcrPreviewPhase, active && analysisActive)
   const previewPhaseRef = useRef(localOcrPreviewPhase)
@@ -456,7 +457,7 @@ export function ContinuousDocumentMonitor({
     }).catch(() => undefined)
   }, [sessionId])
 
-  const captureStablePage = useCallback(async (): Promise<void> => {
+  const captureStablePage = useCallback(async (historyOnly = false): Promise<void> => {
     const video = videoRef.current
     const stream = streamRef.current, lease = leaseRef.current
     if (!runningRef.current || !stream || !lease || !video || video.videoWidth < 320 || processingRef.current || !receiptsReadable.current || !monitorRef.current.canCaptureAt(Date.now())) return
@@ -466,6 +467,9 @@ export function ContinuousDocumentMonitor({
     const visualEpoch = visualInterruptionEpochRef.current
     const capturePageEpoch = pageBoundaryEpochRef.current
     const capturePhase = previewPhaseRef.current
+    const captureGeneration = monitorGenerationRef.current
+    if (historyOnly && (capturePhase !== 'homework_capture' || captureGeneration === undefined ||
+        pendingInspectRef.current || forceCaptureRef.current || !childId)) return
     const live = (): boolean => runningRef.current && analysisActiveRef.current && generationRef.current === generation
     releaseDocumentCapture()
     documentCaptureRef.current.page = null
@@ -515,7 +519,7 @@ export function ContinuousDocumentMonitor({
       return false
     }
     forceCaptureRef.current = false
-    setMessage('页面已经稳定，正在识别本次变化。')
+    setMessage(historyOnly ? '纸面局部闪动，正在本机高清复读。' : '页面已经稳定，正在识别本次变化。')
     try {
       if (!deviceFrameClock.current.read('document_camera', video, stream, true, null).frame_confirmed
         || (deviceFrameClock.current.frameAgeMs() ?? Infinity) >= 1500) return
@@ -537,8 +541,25 @@ export function ContinuousDocumentMonitor({
         setMessage('页面正在变化，等画面稳定后再识别。')
         return
       }
-      monitorRef.current.markCaptureAttempt(Date.now())
       const imageBase64 = canvas.toDataURL('image/jpeg', 0.94).split(',', 2)[1]
+      if (historyOnly) {
+        if (captureGeneration === undefined || !snapshotFeatures.contentFingerprint) return
+        // Local, unbound and high quality. Do not create an OCR artifact or a
+        // pending formal receipt; a later clear page must remain eligible.
+        const action = crypto.randomUUID()
+        monitorRef.current.markFlickerAttempt(Date.now())
+        const preview = await localApi.rereadFlickeringDocument(sessionId, imageBase64, captureGeneration, lease, action)
+        if (!ownsSnapshot() || monitorGenerationRef.current !== captureGeneration) return
+        refreshLocalPreviews()
+        if (pageBoundaryEpochRef.current !== capturePageEpoch) return
+        if (preview.history_reason !== 'fixed_flicker' || preview.client_action_id !== action ||
+            !preview.preview_id || preview.generation !== captureGeneration || preview.phase !== capturePhase)
+          throw new Error('DOCUMENT_HISTORY_UNCONFIRMED')
+        monitorRef.current.markFlickerRead(snapshotFeatures.contentFingerprint)
+        setMessage(preview.text.trim() ? '已保留高清读值，等纸面稳定后再核对。' : '高清复读仍未看清，纸面稳定后会再识别。')
+        return
+      }
+      monitorRef.current.markCaptureAttempt(Date.now())
       const trialFrameId = await retainTrialFrame(imageBase64, 'ocr_capture')
       if (!currentOrRetry()) return
       lateHomeworkRead.current?.abort()
@@ -561,20 +582,25 @@ export function ContinuousDocumentMonitor({
       submittedPaper.current = null
       if (ocrPendingTimer !== null) { window.clearTimeout(ocrPendingTimer); ocrPendingTimer = null }
       const canKeepHistory = () => !explicitlyRequested && capturePhase === 'homework_capture'
+        && captureGeneration !== undefined && monitorGenerationRef.current === captureGeneration
         && ownsSnapshot() && pageBoundaryEpochRef.current === capturePageEpoch && !!artifact.extracted_text.trim()
       // Never bind a historical sample to voice, scoring or the currently visible page.
-      const saveHistory = async (edgeNoiseOnly: boolean) => {
+      const saveHistory = async (edgeNoiseOnly = false) => {
+        if (captureGeneration === undefined || !canKeepHistory()) return
         monitorRef.current.markStaleCaptureAttempt(Date.now())
         revisionStarted = true
-        await localApi.recordDocumentMonitorRevision(sessionId, artifact.artifact_id, submittedSignature)
+        const history = await localApi.archiveInterruptedDocument(sessionId, artifact.artifact_id, captureGeneration, lease)
+        if (history.history_reason !== 'interrupted' || history.generation !== captureGeneration ||
+            !history.preview_id || history.phase !== capturePhase) throw new Error('DOCUMENT_HISTORY_UNCONFIRMED')
         revisionCompleted = true
         monitorDiagnostic('revision_historical', { latency_ms: Math.max(0, Math.min(300_000, Date.now() - ocrStartedAt)) })
         if (!canKeepHistory()) return
-        if (edgeNoiseOnly && submittedContent) monitorRef.current.markUnconfirmedCapture(submittedContent)
+        if (edgeNoiseOnly && submittedContent) monitorRef.current.markEdgeHistory(submittedContent)
+        refreshLocalPreviews()
         setMessage('刚才拍清的作业已保存，继续读取当前纸面。')
       }
       if (visualInterruptionEpochRef.current !== visualEpoch && canKeepHistory()) {
-        await saveHistory(false)
+        await saveHistory()
         return
       }
       if (!currentOrRetry()) return
@@ -665,6 +691,13 @@ export function ContinuousDocumentMonitor({
         ? `已在本机记录第${saved.revision_index}个页面版本。${saved.review_required ? '手写或公式需要核对，不会自动判错。' : saved.study_signal?.kind === 'progress_observed' ? '识别到的页面文字与上次不同。' : '页面文字已记录；仅凭两次识别无法判断期间是否持续停留。'}`
         : '页面已检查，但没有识别到可靠文字；请调整位置或光线。')
     } catch (cause) {
+      if (historyOnly) {
+        if (ownsSnapshot()) {
+          refreshLocalPreviews()
+          setMessage('高清复读尚未确认，稍后会重试。')
+        }
+        return
+      }
       const unconfirmed = cause instanceof ApiError && cause.code === 'DOCUMENT_OPERATION_RESULT_UNCONFIRMED'
       if (ocrStarted) monitorDiagnostic(revisionStarted ? revisionCompleted ? 'post_revision_failed' : unconfirmed ? 'revision_unconfirmed' : 'revision_failed' : unconfirmed ? 'ocr_unconfirmed' : 'ocr_failed',
         { latency_ms: Math.max(0, Math.min(300_000, Date.now() - ocrStartedAt)) }, 'warn')
@@ -731,7 +764,7 @@ export function ContinuousDocumentMonitor({
       submittedPaper.current = null
       if (live()) setProcessing(false)
     }
-  }, [childId, readLiveFeatures, releaseDocumentCapture, retainTrialFrame, sessionId])
+  }, [childId, readLiveFeatures, refreshLocalPreviews, releaseDocumentCapture, retainTrialFrame, sessionId])
 
   const saveMonitorChoice = useCallback((choice: 'pause' | 'resume') => {
     const starting = monitorStartPendingRef.current
@@ -1144,7 +1177,8 @@ export function ContinuousDocumentMonitor({
       context.drawImage(video, 0, 0, canvas.width, canvas.height)
       const features = extractDocumentFrameFeatures(context.getImageData(0, 0, canvas.width, canvas.height))
       const frameToken = deviceFrameClock.current.frameToken()
-      const decision = monitorRef.current.observeFreshFrame(features, Date.now(), frameToken)
+      const decision = monitorRef.current.observeFreshFrame(features, Date.now(), frameToken,
+        localOcrPreviewPhase === 'homework_capture' && !pendingInspectRef.current && !forceCaptureRef.current)
       if (!decision) {
         // Until a new decoded frame arrives, neither stability nor the
         // authority to use a previous page can advance.
@@ -1246,7 +1280,7 @@ export function ContinuousDocumentMonitor({
             && contentChanged(submitted.content, features.contentFingerprint, 12))
           observePreview({ video, features, motion: decision.motionScore, token: frameToken, generation: serverGeneration, leaseId: lease,
             cameraKey: JSON.stringify([generation, serverGeneration, lease]),
-            allowRegions: !inspectionOwner && !processingRef.current && decision.state !== 'stable',
+            allowRegions: !inspectionOwner && !decision.historyOnly && !processingRef.current && decision.state !== 'stable',
             allowClear: decision.state === 'stable' && (!decision.captureRecommended || newPaperDuringOcr) && !forceCaptureRef.current,
             pageChanged: decision.changed && decision.state === 'page_changed',
             available: (!processingRef.current || newPaperDuringOcr) && (!forceCaptureRef.current || Boolean(inspectionTurnId)) && receiptsReadable.current,
@@ -1309,7 +1343,7 @@ export function ContinuousDocumentMonitor({
       // Check on every fresh sample, without queuing an old page or consuming
       // an inspection request while the partial frame still owns local OCR.
       if (!pendingInspectRef.current?.partialClaimed &&
-          (decision.captureRecommended || (forceCaptureRef.current && decision.state === 'stable'))) {
+          (decision.captureRecommended || decision.historyCaptureRecommended || (forceCaptureRef.current && decision.state === 'stable'))) {
         if (exposureRef.current?.settling(now)) {
           setMessage('正在调节纸面亮度，等新画面清晰后再识别。')
         } else if (previewOwnsReader()) {
@@ -1317,7 +1351,7 @@ export function ContinuousDocumentMonitor({
           waitingForReader.current = true
         } else {
           waitingForReader.current = false
-          void captureStablePage()
+          void captureStablePage(decision.historyCaptureRecommended)
         }
       } else if (statusChanged && !processingRef.current && !analysisBlocked) {
         setMessage(partial ? '部分区域有可见笔迹，稳定后会自动读取。增加补光有助于看清整页。'
@@ -1445,11 +1479,16 @@ export function ContinuousDocumentMonitor({
   }
 
   const showBlackVideo = status === 'active' && blackVideo
+  const readingHint = localPreviewVisible && status === 'active' && !showBlackVideo && !manualPaused
+    && !analysisBlocked && !processing && localPreviewStatus === 'idle' && !localPreviewHistory.unavailable
+    && ['scene_motion', 'partial'].includes(frameState)
+      ? repeatedSparsePreview(localPreviewHistory.items, previewPageToken, monitorGenerationRef.current, paperReading)
+      : null
   return <section className={`continuous-document-monitor is-${status}`} aria-label="高拍仪纸面识别">
     {diagnosticNotice && <p role="status" className="report-uncertainty">{diagnosticNotice}</p>}
     <div className="continuous-document-heading">
       <FileScan size={21} aria-hidden="true" />
-      <div><strong>纸面识别</strong><span>{showBlackVideo ? BLACK_VIDEO_MESSAGE : message}</span></div>
+      <div><strong>纸面识别</strong><span>{showBlackVideo ? BLACK_VIDEO_MESSAGE : readingHint ?? message}</span></div>
       {(active || status === 'unavailable') && <div className="document-camera-connection-actions">
         {active && <button className="secondary-button" title={manualPaused ? '继续书写监控' : '暂停书写监控'} onClick={togglePause}>
           {manualPaused ? <Play size={17} aria-hidden="true" /> : <Pause size={17} aria-hidden="true" />}
@@ -1486,6 +1525,7 @@ export function ContinuousDocumentMonitor({
             <span>{paperReading ? paperExposureHint(paperReading) : '等待纸面稳定后自动测光'}</span>}
           <span>重连：{reconnectAttempt > 0 ? `第 ${reconnectAttempt} 次` : '无需重连'}</span>
         </div>
+        {manualPaused && active && <small>高拍仪单独暂停后，下次正常启动学习伙伴时会自动尝试恢复。隐私暂停需由家长解除。</small>}
         {recoveryNotice && <p>{recoveryNotice}</p>}
         <small>{showBlackVideo ? '高拍仪仍在检查新画面。' : analysisActive && status === 'active' && !analysisBlocked
           ? '每半秒检查画面；稳定后识别，通常间隔至少15秒；被中断时会尽快重试，不变时约5分钟复查。'
@@ -1498,7 +1538,7 @@ export function ContinuousDocumentMonitor({
         {localPreviewVisible && (localPreviewHistory.items.length > 0 || localPreviewStatus !== 'idle' || localPreviewHistory.unavailable) &&
           <section className="document-ocr-preview-history" aria-label="本机待核对预览">
             <strong>本机待核对预览</strong>
-            {status === 'active' && !showBlackVideo && frameState === 'partial' && !manualPaused
+            {!readingHint && status === 'active' && !showBlackVideo && frameState === 'partial' && !manualPaused
               && localPreviewStatus === 'idle' && !localPreviewHistory.unavailable && localPreviewHistory.items.length > 0 &&
               <small role="status">{localPreviewHistory.items[0].text.trim()
                 ? localPreviewHistory.items[0].question_count > 0
@@ -1514,7 +1554,10 @@ export function ContinuousDocumentMonitor({
             {(localPreviewHistory.unavailable || localPreviewStatus === 'unconfirmed' || localPreviewStatus === 'interrupted') &&
               <button className="secondary-button" onClick={refreshLocalPreviews}>刷新预览记录</button>}
             {localPreviewHistory.items.map(item => <details key={item.preview_id}>
-              <summary><time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString()}</time> · {item.question_count} 个题目候选</summary>
+              <summary><time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString()}</time> · {item.history_reason
+                ? item.history_reason === 'fixed_flicker' ? '局部闪动 · 高清复读' : '画面变化 · 历史读值'
+                : `${item.question_count} 个题目候选`}</summary>
+              {item.history_reason && <small>仅供回看，未用于当前题目、计时或判分。</small>}
               {item.page_draft && (item.page_draft.lines.length > 0 || (item.page_draft.text_continuity?.lines.length ?? 0) > 0) ? <DocumentPageDraft draft={item.page_draft} />
                 : <div className="document-ocr-preview-text">{item.text || '这次未读出可核对的文字。'}</div>}
               {item.page_draft && item.page_draft.lines.length > 0 && ['source_limit', 'line_limit'].includes(item.page_draft.reason) && <>

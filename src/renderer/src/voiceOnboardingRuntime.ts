@@ -72,6 +72,13 @@ export class VoiceOnboardingRuntime {
     this.changed(snapshot)
   }
 
+  /** Passive paper entry must not play, advance or defer a saved tutorial.
+   * Explicit onboarding requests still use restart() and its durable receipt. */
+  waitForRequest(): void {
+    if (this.inFlight || this.snapshot.phase !== 'loading') return
+    this.publish({phase: 'idle', step: null, prompt: '', silent: true})
+  }
+
   async load(): Promise<void> {
     if (this.inFlight || this.disposed || this.stopped) return
     this.inFlight = true

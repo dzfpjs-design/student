@@ -338,6 +338,7 @@ describe('continuous document monitor device lifecycle', () => {
         session_id: 'session', status: 'active', generation: 7, latest_event: null, latest_revision: null
       })
       vi.spyOn(localApi, 'documentMonitorPreviews').mockResolvedValue({ items: [] })
+      vi.spyOn(localApi, 'archiveInterruptedDocument').mockResolvedValue({ ...warmPreview, history_reason: 'interrupted' })
       vi.spyOn(localApi, 'resolveDocumentMonitorPreview').mockImplementation(async (_sessionId, actionId, generation, _leaseId, phase) =>
         ({ status: 'retired', client_action_id: actionId, generation, phase }))
       return vi.spyOn(localApi, 'createDocumentMonitorPreview').mockResolvedValue(warmPreview)
@@ -1000,6 +1001,47 @@ describe('continuous document monitor device lifecycle', () => {
       }
     })
 
+    it('uses one separate high-quality local read during fixed flicker, then saves a clear sheet normally', async () => {
+      prepareWarmPreview()
+      let dark = false
+      const frames = [false, true].map(phase => {
+        const width = 320, height = 180, data = new Uint8ClampedArray(width * height * 4)
+        for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+          const ink = x >= 32 && x < 290 && x % 13 < 7 && y % 14 < 3
+          const gray = ink ? 40 : phase && x >= 161 && x < 164 && y >= 91 && y < 94 ? 95 : 202
+          data.set(x < 16 ? [199, 151, 119, 255] : [gray, gray, gray, 255], 4 * (y * width + x))
+        }
+        return { width, height, data }
+      })
+      readPixels(() => frames[Number(dark)])
+      const reread = vi.spyOn(localApi, 'rereadFlickeringDocument').mockImplementation(async (_, image, generation, lease, id) => {
+        expect(vi.mocked(HTMLCanvasElement.prototype.toDataURL).mock.lastCall).toEqual(['image/jpeg', .94])
+        expect([image, generation, lease]).toEqual(['dGVzdA==', 7, 'lease-document'])
+        const history = { ...warmPreview, history_reason: 'fixed_flicker' as const, client_action_id: id }
+        vi.mocked(localApi.documentMonitorPreviews).mockResolvedValue({ items: [history] })
+        return history
+      })
+      const review = vi.fn(), publish = vi.fn()
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" active childId="child"
+        localOcrPreviewPhase="homework_capture" onReviewRevision={review} onSavedRevision={publish} />) })
+      for (let i = 0; i < 54; i++) {
+        dark = !dark
+        await advance(500)
+      }
+      expect(reread).toHaveBeenCalledOnce()
+      expect(view.getByLabelText('本机待核对预览').textContent).toContain('局部闪动 · 高清复读')
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      expect(review).not.toHaveBeenCalled()
+      expect(publish).not.toHaveBeenCalled()
+      expect(voiceCaptureReference('session', 'child').question_reference).toBeNull()
+      await advance(2500)
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+      expect(publish).toHaveBeenCalledOnce()
+    })
+
     it('keeps small edge noise as capture history without binding the answer to a live question', async () => {
       prepareWarmPreview()
       features = { ...features, skinRatio: .01, paperRatio: .72 }
@@ -1013,7 +1055,8 @@ describe('continuous document monitor device lifecycle', () => {
         localOcrPreviewPhase="homework_capture" onReviewRevision={review} onSavedRevision={publish} />) })
       await advance(4500)
       expect(check.mock.calls.filter(call => call[3] === 'submission')).toHaveLength(2)
-      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+      expect(localApi.archiveInterruptedDocument).toHaveBeenCalledExactlyOnceWith('session', artifact.artifact_id, 7, 'lease-document')
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
       expect(review).not.toHaveBeenCalled()
       expect(publish).not.toHaveBeenCalled()
       expect(voiceCaptureReference('session', 'child').question_reference).toBeNull()
@@ -2229,6 +2272,8 @@ describe('continuous document monitor device lifecycle', () => {
     })
 
     it.each(['writing', 'phase', 'privacy', 'blackout and recovery', 'page turn before first revision'] as const)('handles an already captured homework page during %s', async boundary => {
+      prepareWarmPreview()
+      features = { ...features, skinRatio: .01, paperRatio: .72 }
       const ocr = deferred<typeof artifact>()
       vi.mocked(localApi.runDocumentMonitorOcr).mockReturnValueOnce(ocr.promise)
       const published = vi.fn()
@@ -2237,7 +2282,6 @@ describe('continuous document monitor device lifecycle', () => {
         localOcrPreviewPhase="homework_capture" onSavedRevision={published} />) })
       await advance(2000)
       expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
-      const captured = frameMonitor.fingerprintSignature(features.fingerprint)
       features = { ...features, skinRatio: .8, fingerprint: new Uint8Array(48).fill(90) }
       await advance(500)
       if (boundary === 'page turn before first revision') {
@@ -2257,9 +2301,10 @@ describe('continuous document monitor device lifecycle', () => {
           localOcrPreviewPhase="plan_review" onSavedRevision={published} />)
       })
       await act(async () => { ocr.resolve(artifact) })
-      if (boundary === 'writing') expect(localApi.recordDocumentMonitorRevision)
-        .toHaveBeenCalledExactlyOnceWith('session', artifact.artifact_id, captured)
-      else expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+      if (boundary === 'writing') expect(localApi.archiveInterruptedDocument)
+        .toHaveBeenCalledExactlyOnceWith('session', artifact.artifact_id, 7, 'lease-document')
+      else expect(localApi.archiveInterruptedDocument).not.toHaveBeenCalled()
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
       expect(published).not.toHaveBeenCalled()
       expect(voiceCaptureReference('session', 'child').question_reference).toBeNull()
     })

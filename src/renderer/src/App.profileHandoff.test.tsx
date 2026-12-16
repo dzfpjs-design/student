@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { VoiceProfileSwitch } from './SessionWorkspace'
 import type { SessionWorkspaceState } from './types'
@@ -13,13 +13,14 @@ vi.mock('./SessionWorkspace', () => ({ SessionWorkspace: (props: NonNullable<typ
   return <div data-testid="active-profile">{props.initial.session.child_id}:{props.initial.session.session_id}</div>
 } }))
 import { App } from './App'
+import { installedTrial, readyTrialConfig, trialDesktop } from './test/installedTrial'
 import { acknowledgeProfileSwitch, prepareProfileSwitch, readProfileSwitchHandoff, recordProfileSwitchDestination } from './profileSwitchHandoff'
 
 const source = { session: { child_id: 'child-a', session_id: 'source-session', status: 'active' } } as SessionWorkspaceState
 const target = { session: { child_id: 'child-b', session_id: 'target-session', status: 'active' } } as SessionWorkspaceState
 const input = { turnId: 'profile-turn', sourceSessionId: 'source-session', sourceChildId: 'child-a', targetChildId: 'child-b', clientActionId: 'profile-turn-switch' }
 const bootstrap = { children: [{ child_id: 'child-a', nickname: '甲', grade: '四年级' }, { child_id: 'child-b', nickname: '乙', grade: '初三' }],
-  active_session: source.session, devices: [], model: {}, privacy_paused: false }
+  active_session: source.session, devices: [], ...readyTrialConfig }
 const completed = { agent_turn_id: input.turnId, tool_status: 'completed' }
 
 async function beginSwitch(): Promise<void> {
@@ -34,13 +35,50 @@ describe('App restores profile handoffs', () => {
   beforeEach(() => {
     localStorage.clear()
     doubles.props = null
-    doubles.installationSetupStatus.mockResolvedValue(null)
+    doubles.installationSetupStatus.mockResolvedValue(installedTrial(2))
+    window.desktop = { ...trialDesktop } as unknown as Window['desktop']
     doubles.bootstrap.mockResolvedValue(bootstrap)
     doubles.sessionWorkspace.mockImplementation(async (id: string) => id === source.session.session_id ? source : target)
     doubles.switchSessionChild.mockResolvedValue(target.session)
     doubles.completeAgentTurn.mockResolvedValue(completed)
   })
   afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); localStorage.clear(); delete window.desktop })
+
+  it('leaves a saved switch untouched through install setup, including online retry, then recovers it', async () => {
+    const pending = prepareProfileSwitch(input)
+    doubles.installationSetupStatus.mockResolvedValue({
+      ...installedTrial(2), complete: false, parent_pin_configured: false, next_step: 'parent_pin'
+    })
+    const blocked = render(<App />)
+    await screen.findByLabelText('初始化家长PIN')
+    await act(async () => { window.dispatchEvent(new Event('online')) })
+    expect(doubles.bootstrap).toHaveBeenCalledTimes(1)
+    expect(doubles.switchSessionChild).not.toHaveBeenCalled()
+    expect(doubles.sessionWorkspace).not.toHaveBeenCalled()
+    expect(doubles.completeAgentTurn).not.toHaveBeenCalled()
+    expect(readProfileSwitchHandoff()).toEqual(pending)
+    blocked.unmount()
+    doubles.installationSetupStatus.mockResolvedValue(installedTrial(2))
+    render(<App />)
+    expect(await screen.findByTestId('active-profile')).toHaveTextContent('child-b:target-session')
+    expect(doubles.switchSessionChild).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(readProfileSwitchHandoff()).toBeNull())
+  })
+
+  it('holds an unavailable handoff target without switching children until the family is rechecked', async () => {
+    const pending = prepareProfileSwitch(input)
+    doubles.bootstrap.mockResolvedValueOnce({ ...bootstrap, children: bootstrap.children.slice(0,1) })
+    render(<App />)
+    await screen.findByText(/上次切换的学生档案不在当前家庭中/)
+    await act(async () => { window.dispatchEvent(new Event('online')) })
+    expect(doubles.switchSessionChild).not.toHaveBeenCalled()
+    expect(doubles.sessionWorkspace).not.toHaveBeenCalled()
+    expect(readProfileSwitchHandoff()).toEqual(pending)
+    fireEvent.click(screen.getByText('重新核对配置'))
+    expect(await screen.findByTestId('active-profile')).toHaveTextContent('child-b:target-session')
+    expect(doubles.switchSessionChild).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(readProfileSwitchHandoff()).toBeNull())
+  })
 
   it('activates the validated target despite ack loss and finishes the same receipt after remount', async () => {
     doubles.completeAgentTurn.mockRejectedValueOnce(new Error('lost acknowledgement')).mockResolvedValue(completed)

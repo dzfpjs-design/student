@@ -183,16 +183,55 @@ def test_real_mixed_paper_review_replay_correction_and_parent_remediation(exam_m
     case = exam_mixed_case
     db,client,headers = case[:3]
     service,run = exam(case,monkeypatch,mixed=True)
+    # A manually entered result may not reserve the idempotency key needed
+    # by the live paper, even for the same child and track.
+    forged = client.post(f'/v1/parent/children/{CHILD}/specialized-assessments',headers=headers,json={
+        'client_action_id':'exam-assessment:'+run['run_id'], 'source_ref':run['run_id'],
+        'track':'junior_exam', 'subject':'数学', 'assessment_type':'practice_paper_completed',
+        'domain_results':{'junior_exam.数学.方程与不等式':1}, 'score':2, 'max_score':2,
+    })
+    assert forged.status_code == 422 and forged.json()['code'] == 'SPECIALIZED_PROGRAM_INPUT_INVALID'
     _,opened,turn,_ = answer(case,service,monkeypatch,'mixed-open')
     assert client.post(f"/v1/agent-turns/{turn['agent_turn_id']}/execute").status_code == 200
     answer(case,service,monkeypatch,'mixed-closed',text='我的答案是-3')
     candidate = assessments(case)[opened['evidence_id']]
+    def child_progress():
+        resp = client.get(f'/v1/parent/children/{CHILD}/longitudinal-model',headers=headers)
+        assert resp.status_code == 200, resp.text
+        return next(r for r in resp.json()['payload']['specialized_progress'] if r['track']=='junior_exam')
+
+    def assert_waiting_for_review():
+        pending = reopen_service(db).status(run['run_id'])['result']
+        assert pending['score_status'] == 'needs_review' and pending['percentage'] is None
+        domain_id = 'junior_exam.数学.方程与不等式'
+        assert pending['domain_results_scope'] == 'verified_items_only'
+        assert pending['domain_results'] == {domain_id: 1.0}
+        for group in (pending['domain_summaries'][domain_id], pending['subject_results']['数学'],
+                      pending['section_results']['practice']):
+            assert group['answered_items'] == 2 and group['verified_items'] == 1
+            assert group['percentage'] is None
+        assert pending['subject_results']['数学']['score'] is None
+        resp = client.get(f'/v1/parent/children/{CHILD}/specialized-roadmaps',headers=headers)
+        assert resp.status_code == 200, resp.text
+        plan = next(r for r in resp.json()['items'] if r['track']=='junior_exam')
+        current = next(r for r in plan['domains'] if r['domain_id']==domain_id)
+        assert current['exam_reference_score'] is None
+        assert plan['whole_exam_analysis']['latest_exam'] is None
+        assert plan['whole_exam_analysis']['latest_exam_review']['verified_items'] == 1
+        progress = child_progress()
+        assert progress['score'] is None and progress['max_score'] is None
+        assert progress['domain_count'] == 0 and progress['evidence_status'] == 'needs_verification'
+
+    assert_waiting_for_review()
     first = review(client,headers,candidate,score=0,key='mixed-review')
     assert first.status_code == 200,first.text
     replay = review(client,headers,candidate,score=0,key='mixed-review')
     assert replay.status_code == 200 and replay.json()['event']==first.json()['event']
     current = service.status(run['run_id'])['result']
     assert current['verified_items']==2 and current['score']==1 and current['percentage']==50
+    graded = child_progress()
+    assert graded['score']==1 and graded['max_score']==2 and graded['weak_domain_count']==1
+    assert graded['evidence_status'] == 'current_exam_reference_only'
     response = client.get(f'/v1/parent/children/{CHILD}/specialized-roadmaps',headers=headers)
     assert response.status_code == 200,response.text
     roadmap = next(r for r in response.json()['items'] if r['track']=='junior_exam')
@@ -206,7 +245,12 @@ def test_real_mixed_paper_review_replay_correction_and_parent_remediation(exam_m
     changed = review(client,headers,candidate,score=3,revision=1,key='mixed-corrected-review')
     assert changed.status_code==200,changed.text
     assert reopen_service(db).status(run['run_id'])['result']['percentage']==100
+    updated = child_progress()
+    assert updated['score']==2 and updated['weak_domain_count']==0
     service._finalize(run['run_id'],'completed')
+    revoked = review(client,headers,candidate,revision=2,operation='retract',key='mixed-withdraw')
+    assert revoked.status_code == 200,revoked.text
+    assert_waiting_for_review()
     with db.connect() as c:
         assert c.execute('SELECT COUNT(*) FROM diagnostic_attempt').fetchone()[0]==2
         assert c.execute('SELECT COUNT(*) FROM diagnostic_prompt').fetchone()[0]==1

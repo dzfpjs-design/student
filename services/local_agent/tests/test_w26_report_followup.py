@@ -1,10 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import datetime, timezone, timedelta
 import json
 
 import pytest
 
 from home_study_agent.database import Database
+from home_study_agent.family_clock import family_today
 from home_study_agent.parent_reports import ParentReportService
 from home_study_agent.report_followup import ReportFollowupService, ReportFollowupConflict
 from test_daily_report_evidence_versions import CHILD, flow, retire_source
@@ -20,13 +21,77 @@ def setup_feedback(flow):
 
 
 def plan(db, child=CHILD, day=None, key='next-plan'):
-    day = day or (date.today() + timedelta(days=1)).isoformat()
+    day = day or (family_today() + timedelta(days=1)).isoformat()
+    # A new plan belongs to a new session. Dating the original report's
+    # session differently would invalidate the report's study-day evidence.
+    from home_study_agent.repository import StudyRepository
+    sid = StudyRepository(db).start_session(child,'session-'+key)['session_id']
     with db.connect() as c:
-        sid = c.execute('SELECT session_id FROM daily_session WHERE child_id=? LIMIT 1', (child,)).fetchone()[0]
         c.execute("INSERT INTO daily_plan VALUES (?,?,?,?,?,?,?,?,?,?)",
                   (key, child, sid, day, 'ready', 0, 'local_rules', 1, '2099-01-01T00:00:00+00:00', key))
         c.commit()
     return day
+
+
+def test_next_plan_uses_family_day_for_both_feedback_channels_on_overseas_computer(flow,monkeypatch):
+    from home_study_agent import parent_action_evidence, parent_reports, report_followup
+
+    class ComputerClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2033,3,11,16,5,tzinfo=timezone.utc).astimezone(tz)
+
+        def astimezone(self, tz=None):
+            return super().astimezone(tz or timezone(timedelta(hours=-8)))
+
+    # 00:05 in Nanjing, still yesterday on the computer. No global TZ mutation.
+    monkeypatch.setattr(report_followup,'datetime',ComputerClock)
+    db,repo,report,_ = flow
+    book = ParentReportService(db)
+    snapshot = book.approve(book.create_from_daily(report)['snapshot_id'])
+    with monkeypatch.context() as clock:
+        clock.setattr(parent_reports,'utc_now',lambda: '2033-03-11T16:05:00+00:00')
+        book.record_feedback(snapshot['snapshot_id'],4,2,'calendar','rating-boundary')
+    action = repo.get_daily_report(report['report_id'])['parent_action']
+    service = parent_action_evidence.ParentActionEvidenceService(db)
+    with monkeypatch.context() as clock:
+        clock.setattr(parent_action_evidence,'datetime',ComputerClock)
+        service.record_snapshot_feedback(child_id=CHILD,snapshot_id=action['snapshot_id'],
+            client_action_id='action-boundary',expected_revision=0,executed=False)
+    follow = ReportFollowupService(Database(db.path))
+    assert not follow.project_for_plan(CHILD,'2033-03-12')['items']
+    tomorrow = follow.project_for_plan(CHILD,'2033-03-13')['items']
+    assert [r['evidence_kind'] for r in tomorrow] == ['report_experience','parent_reported_action']
+    assert not any(r['execution_verified'] or r['learning_effect_verified'] for r in tomorrow)
+
+
+def test_invalid_feedback_revision_cannot_poison_report_or_later_plan(flow):
+    book,snapshot,follow = setup_feedback(flow)
+    db = flow[0]
+    with db.connect() as c:
+        c.execute("UPDATE parent_report_snapshot_feedback SET created_at='invalid' WHERE snapshot_id=?",
+                  (snapshot['snapshot_id'],))
+        c.commit()
+    assert book.get(snapshot['snapshot_id'])['feedback_current_status']=='source_invalid'
+    assert not follow.project_for_plan(CHILD,plan(db))['items']
+
+
+def test_legacy_clock_offsets_are_compared_by_instant_in_plan_receipts(flow, monkeypatch):
+    from home_study_agent import parent_reports
+    db,repo,report,_ = flow
+    book = ParentReportService(db)
+    snapshot = book.approve(book.create_from_daily(report)['snapshot_id'])
+    with monkeypatch.context() as clock:
+        clock.setattr(parent_reports,'utc_now',lambda: '2033-03-11T23:05:00+08:00')
+        book.record_feedback(snapshot['snapshot_id'],4,2,'legacy','rating-offset')
+    day = plan(db,day='2033-03-12')
+    with db.connect() as c:
+        c.execute("UPDATE daily_plan SET created_at='2033-03-11T16:15:00+00:00' WHERE plan_id='next-plan'")
+        c.commit()
+    follow=ReportFollowupService(db)
+    inputs=follow.project_for_plan(CHILD,day)
+    assert len(inputs['items'])==1, book.get(snapshot['snapshot_id'])['feedback_current_status']
+    assert follow.record_plan_read(CHILD,'next-plan',inputs['fingerprint'],'offset-plan')['inputs_current']
 
 
 def test_saved_feedback_is_versioned_plan_input_not_execution_and_survives_restart(flow):

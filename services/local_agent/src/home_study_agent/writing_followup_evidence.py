@@ -33,8 +33,11 @@ def _time(value):
 
 def _independent_exposure(c, child_id, item, attempt):
     from .learning_obligations import _question_catalog, _tutor_exposure_index
+    from .specialized_stages import cancelled_question_exposures
     catalog, identities = _question_catalog(c)
     identity, cutoff = question_identity(item, connection=c), _time(attempt['created_at'])
+    require(not any(seen == identity for seen, _, _ in cancelled_question_exposures(
+        c, child_id, identities, cutoff)), 'FOLLOWUP_PRIOR_PROMPT_EXPOSURE')
     previous = c.execute('''SELECT a.attempt_id,a.diagnostic_item_id,a.created_at FROM diagnostic_attempt a
         JOIN learning_evidence e ON e.evidence_id=a.evidence_id AND e.child_id=a.child_id AND e.session_id=a.session_id
         WHERE a.child_id=? AND a.attempt_id!=?

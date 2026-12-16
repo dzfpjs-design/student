@@ -406,6 +406,20 @@ describe('cross-activity voice journey contracts', () => {
     expect(spoken().join(' ')).not.toContain(originalPage().extracted_text)
   })
 
+  it.each(['homework.add_batch', 'recall.add'])('offers a checked voice retry for an unconfirmed %s', async capability => {
+    const requested = { ...turn({ type: capability === 'recall.add' ? 'add_recall' : 'add_homework_batch',
+      source: 'agent_runtime_planner' }, '已经记好了。'),
+      runtime_capability: capability, runtime_execution_location: 'server' as const }
+    vi.mocked(localApi.agentTurn).mockResolvedValueOnce(requested)
+    vi.spyOn(localApi, 'executeAgentTurn').mockRejectedValueOnce(new ApiError('未收到回执', 503))
+    await mount()
+    await say('数学做练习册，语文读课文。')
+    expect(spoken()).toContain('这次录入还没收到确认。可以说“重试”，我会先核对刚才的记录。')
+    expect(spoken()).not.toContain('已经记好了。')
+    expect(localApi.executeAgentTurn).toHaveBeenCalledExactlyOnceWith(requested.agent_turn_id)
+    expect(localApi.completeAgentTurn).not.toHaveBeenCalled()
+  })
+
   it('speaks the inspected local resources receipt rather than an invented planning count', async () => {
     const quote = '我们先不看这张纸，你有PET学习资料可以给我介绍吗？'
     const requested = { ...turn({ type: 'inspect_learning_system', scope: 'resources', track: 'pet' }, '我有一百万道PET题。'),

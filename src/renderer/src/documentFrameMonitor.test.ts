@@ -86,7 +86,99 @@ function geometrySheet(tick: number, edit?: 'diagonal' | 'minus' | 'decimal' | '
   return extractDocumentFrameFeatures({ width, height, data })
 }
 
+function flashingSheet(dark: boolean, edit?: 'decimal' | 'minus' | 'patch' | 'drift' | 'blank') {
+  const width = 320, height = 180, data = new Uint8ClampedArray(width * height * 4)
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const printed = edit !== 'blank' && x >= 32 && x < 290 && x % 13 < 7 && y % 14 < 3
+    const mark = (edit === 'decimal' && x >= 120 && x <= 121 && y >= 91 && y <= 92)
+      || (edit === 'minus' && x >= 120 && x < 127 && y === 91)
+      || (edit === 'patch' && x >= 161 && x <= 162 && y >= 91 && y <= 92)
+    const left = edit === 'drift' ? 180 : 161
+    const level = mark ? 12 : printed ? 40 : dark && x >= left && x < left + 3 && y >= 91 && y < 94 ? 95 : 202
+    data.set(edit !== 'blank' && x < 16 ? [199, 151, 119, 255] : [level, level, level, 255], 4 * (y * width + x))
+  }
+  return extractDocumentFrameFeatures({ width, height, data })
+}
+
+describe('persistent fixed-location flicker in automatic homework capture', () => {
+  const pair = [flashingSheet(false), flashingSheet(true)]
+
+  it('permits a strictly rechecked historical sample, never live matches or repeat submissions', () => {
+    const monitor = new DocumentFrameMonitor()
+    const observe = (i: number) => monitor.observeFreshFrame(pair[i % 2], i * 500, i, true)!
+    for (let i = 0; i < 11; i++) expect(observe(i).historyCaptureRecommended).toBeFalsy()
+    const decision = observe(11)
+    expect(decision).toMatchObject({ state: 'scene_motion', captureRecommended: false, historyCaptureRecommended: true })
+    expect(documentFrameDiagnosticBands(decision, pair[1])).toMatchObject({
+      frame_motion_band: 'lt_2', frame_skin_band: '025_to_10', frame_content_motion: 'changed',
+      frame_paper_band: 'ge_10', frame_light_band: 'usable'
+    })
+    expect(monitor.matchesStableFrame(pair[1], 5600, 11, 'submission')).toBe(true)
+    expect(monitor.matchesStableFrame(pair[0], 5600, 12, 'submission')).toBe(false)
+    expect(monitor.matchesStableFrame(pair[1], 7100, 12, 'submission')).toBe(false)
+    expect(monitor.matchesStableFrame(pair[1], 5600, 12, true)).toBe(false)
+    expect(monitor.matchesStableFrame(pair[1], 5600, 12)).toBe(false)
+    monitor.markCaptureAttempt(5600)
+    for (let i = 12; i < 18; i++) expect(observe(i).captureRecommended).toBe(false)
+    expect(monitor.matchesStableFrame(pair[1], 8600, 17, true)).toBe(false)
+    expect(monitor.matchesStableFrame(pair[1], 8600, 17, 'submission')).toBe(true)
+    monitor.markFlickerRead(pair[1].contentFingerprint!)
+    for (let i = 18; i < 1200; i++) {
+      const sample = observe(i)
+      if (sample.captureRecommended || sample.historyCaptureRecommended) throw new Error(`Repeated history at frame ${i}`)
+    }
+    // A fixed, lasting difference in the same spot must be checked normally.
+    for (let i = 1200; i < 1204; i++) {
+      expect(monitor.observeFreshFrame(pair[0], i * 500, i, true)?.captureRecommended).toBe(false)
+    }
+    expect(monitor.observeFreshFrame(pair[0], 602_000, 1204, true)?.captureRecommended).toBe(true)
+    expect(monitor.matchesStableFrame(pair[0], 602_100, 1205)).toBe(true)
+  })
+
+  it('does not accumulate evidence from untrusted, repeated, interrupted or rapid samples', () => {
+    const monitor = new DocumentFrameMonitor()
+    for (let i = 0; i < 16; i++) expect(monitor.observeFreshFrame(pair[i % 2], i * 500, i)?.historyOnly).toBeFalsy()
+    for (let i = 16; i < 40; i++) expect(monitor.observeFreshFrame(pair[i % 2], i * 20 + 8000, i, true)?.historyOnly).toBeFalsy()
+    for (let i = 0; i < 16; i++) expect(monitor.observeFreshFrame(pair[i % 2], 9000 + i * 500, 39, true)).toBeNull()
+    expect(monitor.observeFreshFrame(pair[0], 17_000, 40, true)?.historyOnly).toBeFalsy()
+    for (let i = 41; i < 51; i++) expect(monitor.observeFreshFrame(pair[i % 2], i * 500, i, true)?.historyOnly).toBeFalsy()
+    expect(monitor.observeFreshFrame(pair[1], 25_500, 1, true)?.historyOnly).toBeFalsy()
+    monitor.invalidateStability()
+    expect(monitor.observeFreshFrame(pair[0], 26_000, 2, true)?.historyOnly).toBeFalsy()
+  })
+
+  it('never borrows a saved page, and resets for edits, occlusion, darkness, missing anchors and page changes', () => {
+    for (const replacement of [flashingSheet(false, 'decimal'), flashingSheet(false, 'minus'), flashingSheet(false, 'patch'),
+      flashingSheet(true, 'drift'), { ...pair[0], skinRatio: .13 }, { ...pair[0], brightness: 12 }, geometrySheet(0, 'turn')]) {
+      const monitor = new DocumentFrameMonitor()
+      monitor.markCaptured(pair[0].fingerprint, 0, pair[0].contentFingerprint)
+      for (let i = 0; i < 14; i++) {
+        expect(monitor.observeFreshFrame(pair[i % 2], 20_000 + i * 500, i, true)?.historyCaptureRecommended).toBeFalsy()
+        expect(monitor.matchesCapturedPage(pair[0])).toBe(false)
+      }
+      expect(monitor.matchesStableFrame(replacement, 26_600, 14, 'submission')).toBe(false)
+      expect(monitor.observeFreshFrame(replacement, 27_000, 14, true)?.historyOnly).toBeFalsy()
+      expect(monitor.observeFreshFrame(pair[1], 27_500, 15, true)?.captureRecommended).toBe(false)
+    }
+    const blank = [flashingSheet(false, 'blank'), flashingSheet(true, 'blank')]
+    const monitor = new DocumentFrameMonitor()
+    for (let i = 0; i < 20; i++) expect(monitor.observeFreshFrame(blank[i % 2], i * 500, i, true)?.historyOnly).toBeFalsy()
+  })
+})
+
 describe('continuous document frame monitor', () => {
+  it('does not loop after storing a noisy-edge snapshot and still accepts the same page when genuinely clear', () => {
+    const monitor = new DocumentFrameMonitor()
+    for (let i = 0; i < 4; i++) monitor.observeFreshFrame(geometrySheet(i), i * 500, i)
+    monitor.markCaptureAttempt(1500)
+    monitor.markEdgeHistory(geometrySheet(3).contentFingerprint!)
+    for (let i = 4; i < 36; i++) {
+      expect(monitor.observeFreshFrame(geometrySheet(i), i * 500, i)?.captureRecommended).toBe(false)
+    }
+    const clear = geometrySheet(35)
+    for (let i = 36; i < 40; i++) expect(monitor.observeFreshFrame(clear, i * 500, i)?.captureRecommended).toBe(i === 39)
+  })
+
   it('admits a fresh noisy snapshot for OCR while keeping page identity and receipt checks strict', () => {
     const monitor = new DocumentFrameMonitor()
     const decisions = Array.from({ length: 4 }, (_, i) => monitor.observeFreshFrame(geometrySheet(i), i * 500, i))

@@ -2675,10 +2675,15 @@ class PrivacyLifecycleService:
 
     def _validate_restore_scope(self, connection) -> None:
         from .runtime_data_scope import assert_scope, RuntimeDataScopeError
+        from .restore_learning_scope import validate_learning_scope, LearningScopeMismatch
         try:
             assert_scope(connection, self.database.runtime_mode)
         except (RuntimeDataScopeError, sqlite3.DatabaseError) as error:
             raise InvalidBackupError('备份的正式/试用数据作用域不匹配；不能整库迁移试用掌握结果。') from error
+        try:
+            validate_learning_scope(connection)
+        except (LearningScopeMismatch, sqlite3.DatabaseError) as error:
+            raise InvalidBackupError('备份中的学习记录、孩子和知识点关联无法核实，已保留当前资料。') from error
 
     def _portable_archive_manifest(self, database_snapshot: Path) -> dict:
         from . import registered_asset_backup as registered

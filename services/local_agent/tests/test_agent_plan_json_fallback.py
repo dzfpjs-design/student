@@ -229,3 +229,54 @@ def test_real_http_and_database_preserve_fallback_plan_or_consumed_failure(tmp_p
         if plans:
             assert plans[0]['status']=='active'
         assert c.execute('SELECT COUNT(*)FROM daily_plan WHERE child_id=?',('child-junior-3',)).fetchone()[0]==0
+
+
+@pytest.mark.parametrize("invalid", [
+    {"choices": []},
+    {"choices": [None]},
+    {"choices": [{"message": None}]},
+    {"choices": [{"message": {"content": " "}}]},
+    {"choices": [{"message": {"content": VALID}, "finish_reason": []}]},
+])
+@pytest.mark.parametrize("fallback", [True, False])
+def test_malformed_gateway_response_is_accounted_without_inventing_a_plan(
+    tmp_path, normal_provider_owner, invalid, fallback
+):
+    posts = []
+
+    def handler(request):
+        posts.append(request.url.host)
+        if len(posts) == 1:
+            data = {**invalid, "usage": {"prompt_tokens": 25, "completion_tokens": 9}}
+        else:
+            data = {"choices": [{"message": {"content": VALID}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 11}}
+        return httpx.Response(200, request=request, json=data)
+
+    gateway = ModelGateway(settings_for(tmp_path, fallback), transport=httpx.MockTransport(handler))
+    if fallback:
+        result = finish(gateway, original_request())
+        assert posts == ["primary.invalid", "fallback.invalid"]
+        assert result.content == VALID and result.fallback_used
+        assert (result.prompt_tokens, result.completion_tokens) == (30, 20)
+    else:
+        with pytest.raises(ModelResponseError) as caught:
+            finish(gateway, original_request())
+        assert posts == ["primary.invalid"]
+        failure = caught.value
+        assert failure.code in {"MODEL_EMPTY_RESPONSE", "MODEL_INVALID_RESPONSE"}
+        assert failure.response_received and failure.latency_ms is not None
+        assert (failure.prompt_tokens, failure.completion_tokens) == (25, 9)
+
+
+@pytest.mark.parametrize("usage", ["unknown", {"prompt_tokens": True, "completion_tokens": -1},
+                                   {"prompt_tokens": "9", "completion_tokens": 1e25}])
+def test_bad_usage_is_unknown_and_does_not_corrupt_valid_plan(tmp_path, normal_provider_owner, usage):
+    def handler(request):
+        return httpx.Response(200, request=request, json={
+            "choices": [{"message": {"content": VALID}}], "usage": usage,
+        })
+    gateway = ModelGateway(settings_for(tmp_path, False), transport=httpx.MockTransport(handler))
+    result = finish(gateway, original_request())
+    assert result.content == VALID
+    assert result.prompt_tokens is None and result.completion_tokens is None

@@ -204,15 +204,20 @@ def _inventory(c, child, grade, subject, semester, edition):
     terms = authored_terms(grade, subject)
     aliases = _COURSE_CONCEPTS.get((grade,subject), {})
     graph = _table(c,'kg_node')
-    graph_ids, blocked_titles = {}, set()
+    graph_ids, blocked_titles, reviewed_ids = {}, set(), set()
     if graph:
         for row in c.execute("""SELECT node_id,title,canonical_key,review_status,status FROM kg_node
                 WHERE node_type='knowledge_point' AND json_extract(scope_json,'$.grade')=?
                 AND json_extract(scope_json,'$.subject')=? AND json_extract(scope_json,'$.track')='school'
-                AND license_boundary='official_standard'""",(grade,subject)):
+                AND (json_extract(scope_json,'$.child_id') IS NULL OR json_extract(scope_json,'$.child_id')=?)
+                AND license_boundary='official_standard'""",(grade,subject,child)):
             if terms.get(row['title']) == row['canonical_key']:
                 if row['status']=='active' and row['review_status'] not in ('rejected','restricted'):
+                    # A neutral authored label keeps its existing course identity. Only a
+                    # reviewed endpoint can change the sequence of the child's lessons.
                     graph_ids[row['title']]=row['node_id']
+                    if row['review_status']=='approved':
+                        reviewed_ids.add(row['node_id'])
                 else:
                     blocked_titles.add(row['title'])
     names = _known_family_names(c)
@@ -242,7 +247,7 @@ def _inventory(c, child, grade, subject, semester, edition):
             ident = 'edition-unit:'+_hash([grade,subject,semester,edition,unit])
             goals.append(dict(node_id=ident,title=unit,cloud_eligible=False,origin='local_textbook'))
     if graph and _table(c,'kg_edge'):
-        ids = {goal['node_id'] for goal in goals}
+        ids = {goal['node_id'] for goal in goals} & reviewed_ids
         for row in c.execute("""SELECT source_node_id,target_node_id FROM kg_edge WHERE relation_type='prerequisite_of'
                             AND review_status='approved'"""):
             if row[0] in ids and row[1] in ids:
@@ -252,6 +257,32 @@ def _inventory(c, child, grade, subject, semester, edition):
                 'unmatched_chapters':[unit for unit in units if unit not in mapped]}
     digest = _hash([sorted(tuple(row) for row in rows),goals,sorted(edges)])
     return goals, coverage, digest
+
+
+def _day_goals(goals, index, days):
+    # Short books repeat the current topic when the family requests extra lessons.
+    start = index*len(goals)//days
+    stop = (index+1)*len(goals)//days
+    return goals[start:max(start+1,stop)]
+
+
+def _checked_day_material(day, plan, inventory):
+    """Only curriculum labels and bounded observations may enter a new teaching prompt."""
+    try:
+        goals, reviews = json.loads(day['goals_json']), json.loads(day['review_json'])
+        weak = json.loads(plan['weak_json'])
+        expected = _day_goals(inventory, day['day_number']-1, plan['total_days'])
+        valid = goals == expected and isinstance(reviews, list) and isinstance(weak, list)
+        for review in reviews:
+            findings = review.get('weak_at', [])
+            valid = (valid and review in weak and {k:v for k,v in review.items() if k!='weak_at'} in inventory
+                     and isinstance(findings, list) and all(set(v)=={'level','kind'}
+                     and v['level'] in ('基础题','变式题','提高题')
+                     and v['kind'] in ('incorrect','partial','unconfirmed','needed_help') for v in findings))
+    except (TypeError, ValueError, AttributeError, KeyError):
+        valid = False
+    _need(valid, 'PLAN_SOURCE_CHANGED', '本课知识点或复习内容已修改，请重新核对课程。')
+    return goals, reviews
 
 
 def _prerequisites(goals, edges):
@@ -375,7 +406,7 @@ def _ongoing_practice(c, plan):
     """Read the issued sheet only. Do not advance or rewrite a partially graded day."""
     if not _table(c, 'proactive_practice_item'):
         return [], None
-    from .proactive_practice import answer_independence, saved_answer_hash
+    from .proactive_practice import answer_independence, valid_graded_item
     rows = c.execute("""SELECT i.*
         FROM proactive_practice_item i JOIN proactive_practice_batch b
         USING (plan_id,day_number,child_id)
@@ -388,9 +419,7 @@ def _ongoing_practice(c, plan):
     for item in rows:
         if not item['judgement']:
             continue
-        validation = json.loads(item['validation_json']).get('answer_check', {})
-        if (item['judgement'] not in ('correct','incorrect','partial') or not item['submit_key']
-                or saved_answer_hash(item, validation) != item['submit_hash']):
+        if not valid_graded_item(c, item):
             pending += 1
             continue
         checked.append(dict(judgement=item['judgement'], independent=answer_independence(item), level=item['level']))
@@ -502,11 +531,7 @@ class ProactivePlan:
                  selected[1] if use_selected else None,_hash([inventory_hash,selected[2] if use_selected else None]),
                  _json(coverage),start.isoformat(),end_date or dates[-1],_json(week),minutes_per_lesson,days,1,'active','[]',1,_now()))
             for i,when in enumerate(dates):
-                start_goal=i*len(goals)//days
-                stop_goal=(i+1)*len(goals)//days
-                # Extra classes are spaced retrieval of the current topic when the number of
-                # available book goals is smaller than the number of requested teaching days.
-                selected_goals=goals[start_goal:max(start_goal+1,stop_goal)]
+                selected_goals=_day_goals(goals,i,days)
                 c.execute("""INSERT INTO proactive_plan_day
                           (plan_id,day_number,original_date,scheduled_date,goals_json,review_json) VALUES(?,?,?,?,?,?)""",
                           (key,i+1,when,when,_json(selected_goals),'[]'))
@@ -621,9 +646,9 @@ def day_context(c,*,child_id,session_id,plan_id,day_number,freeze_learning_state
         _need(selection and selection[:2]==(row['edition'],row['selection_version']) and selection[2],
               'PLAN_SOURCE_CHANGED','这门课程使用的教材已更新，请重新核对课程。')
         selected_hash=selection[2]
-    _,_,digest=_inventory(c,child_id,grade,row['subject'],row['semester'],row['edition'])
+    inventory,_,digest=_inventory(c,child_id,grade,row['subject'],row['semester'],row['edition'])
     _need(_hash([digest,selected_hash])==row['source_hash'],'PLAN_SOURCE_CHANGED','教材目录或知识点已修改，请重新核对课程。')
-    goals,reviews=json.loads(day['goals_json']),json.loads(day['review_json'])
+    goals,reviews=_checked_day_material(day,row,inventory)
     _need(all(g['cloud_eligible'] for g in goals+reviews),'PLAN_LOCAL_ONLY_TOPIC',
           '本节含仅供本地查阅的教材单元，缺少能用于云端讲题的知识点映射。')
     cutoff = day['learner_state_cutoff']
@@ -714,13 +739,20 @@ def export_course_data(c, child):
     if _table(c,'proactive_practice_item'):
         from .proactive_practice import answer_independence
         data['practice_items']=[]
-        for row in c.execute('SELECT * FROM proactive_practice_item WHERE child_id=? ORDER BY plan_id,day_number,position',(child,)):
+        for row in c.execute("""SELECT i.* FROM proactive_practice_item i
+                JOIN proactive_plan p ON p.plan_id=i.plan_id AND p.child_id=i.child_id
+                LEFT JOIN daily_session s ON s.session_id=i.submit_session AND s.child_id=i.child_id
+                WHERE i.child_id=? AND (s.session_id IS NOT NULL OR (i.submit_session IS NULL AND i.judgement IS NULL))
+                ORDER BY i.plan_id,i.day_number,i.position""",(child,)):
             entry={k:row[k] for k in ('item_id','plan_id','day_number','position','level','node_id',
                                       'question','answer','judgement','feedback','artifact_ref')}
             entry['independent']=answer_independence(row)
             data['practice_items'].append(entry)
         data['practice_batches']=[dict(row) for row in c.execute('SELECT plan_id,day_number,state FROM proactive_practice_batch WHERE child_id=?',(child,))]
-        data['paper_captures']=[dict(row) for row in c.execute('SELECT artifact_id,item_id,session_id,revision FROM proactive_practice_capture WHERE child_id=?',(child,))]
+        data['paper_captures']=[dict(row) for row in c.execute("""SELECT pc.artifact_id,pc.item_id,pc.session_id,pc.revision
+            FROM proactive_practice_capture pc JOIN daily_session s USING(session_id,child_id)
+            JOIN proactive_practice_item i USING(item_id,child_id)
+            WHERE pc.child_id=?""",(child,))]
     return data
 
 

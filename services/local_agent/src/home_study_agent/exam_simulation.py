@@ -1277,26 +1277,55 @@ class ExamSimulationService:
                          and math.isfinite(score) and 0 <= score <= 1) else None
 
     @staticmethod
+    def current_assessment_result(connection, assessment):
+        """Resolve the immutable exam index back to the same child's current paper."""
+        if (not assessment['client_action_id'].startswith('exam-assessment:')
+                or not connection.execute("SELECT 1 FROM sqlite_master WHERE name='specialized_exam_run'").fetchone()):
+            return None
+        run = connection.execute('''SELECT * FROM specialized_exam_run
+            WHERE run_id=? AND child_id=? AND track=? AND subject=?''',
+            (assessment['source_ref'],assessment['child_id'],assessment['track'],assessment['subject'])).fetchone()
+        if (not run or run['status'] not in {'completed','timed_out'}
+                or assessment['client_action_id'] != 'exam-assessment:'+run['run_id']
+                or assessment['assessment_type'] != f"{run['assessment_scope'] or run['mode']}_paper_{run['status']}"):
+            return None
+        result = ExamSimulationService.project_current_result(connection,run)
+        # The audit index and the paper expose verified-item evidence. Only
+        # fully graded domains can serve as a reference in the roadmap or model.
+        current = {domain:value for domain,value in result['domain_results'].items()
+                   if result['domain_summaries'][domain]['percentage'] is not None}
+        return {**result, 'domain_results': current, 'domain_results_scope': 'fully_graded_domains_only'}
+
+    @staticmethod
     def project_current_result(connection, run, terminal_status=None):
         """Read-only current qualification; result_json remains historical."""
-        slots = connection.execute('SELECT * FROM specialized_exam_item WHERE run_id=?',(run['run_id'],)).fetchall()
+        slots = connection.execute('''SELECT i.*,kn.subject AS item_subject FROM specialized_exam_item i
+            LEFT JOIN diagnostic_item di ON i.diagnostic_item_id=di.diagnostic_item_id
+            LEFT JOIN knowledge_node kn ON kn.knowledge_node_id=di.knowledge_node_id
+            WHERE i.run_id=?''',(run['run_id'],)).fetchall()
         grouped,subject_grouped,section_grouped = {},{},{}
         scores = []
         for slot in slots:
             if not slot['attempt_id']:
                 continue
             score = ExamSimulationService._current_attempt_score(connection,run,slot,slot['attempt_id'])
-            if score is None:
-                continue
-            subject = connection.execute('SELECT kn.subject FROM diagnostic_item di JOIN knowledge_node kn USING(knowledge_node_id) WHERE di.diagnostic_item_id=?',
-                                         (slot['diagnostic_item_id'],)).fetchone()[0]
+            # Keep unverified answers in their own groups. Dropping an open
+            # response here can turn one verified answer into a false 100%.
             grouped.setdefault(slot['domain_id'],[]).append(score)
-            subject_grouped.setdefault(subject,[]).append(score)
+            if slot['item_subject']:
+                subject_grouped.setdefault(slot['item_subject'],[]).append(score)
             section_grouped.setdefault(slot['section_id'],[]).append(score)
-            scores.append(score)
-        domains = {key:round(sum(values)/len(values),3) for key,values in grouped.items()}
-        subjects = {key:dict(answered_items=len(values),score=round(sum(values),2),max_score=len(values),
-                            percentage=round(sum(values)/len(values)*100,1)) for key,values in subject_grouped.items()}
+            if score is not None:
+                scores.append(score)
+        verified_domains = {}
+        for domain, values in grouped.items():
+            verified = [value for value in values if value is not None]
+            if verified:
+                verified_domains[domain] = round(sum(verified)/len(verified),3)
+        summaries = {key:ExamSimulationService._group_totals(values) for key,values in grouped.items()}
+        subjects = {key:dict(**ExamSimulationService._group_totals(values),
+                             score=round(sum(values),2) if None not in values else None,
+                             max_score=len(values)) for key,values in subject_grouped.items()}
         answered = sum(slot['attempt_id'] is not None for slot in slots)
         unbound_listening = any(
             ExamSimulationService._listening_item(connection, slot['diagnostic_item_id'])
@@ -1314,7 +1343,8 @@ class ExamSimulationService:
             verified_items=len(scores),score_status='needs_review' if needs_review else 'reference_only',
             score=None if needs_review else earned,max_score=int(run['total_items']),
             percentage=None if needs_review else round(earned/int(run['total_items'])*100,1),
-            domain_results=domains,subject_results=subjects,section_results=sections,
+            domain_results=verified_domains,domain_results_scope='verified_items_only',domain_summaries=summaries,
+            subject_results=subjects,section_results=sections,
             blueprint_id=run['blueprint_id'],blueprint_version=run['blueprint_version'],
             score_boundary=blueprint['score_boundary'] if blueprint else '能力域练习结果，不对应官方考试分数。')
         if blueprint and not needs_review:
@@ -1360,7 +1390,7 @@ class ExamSimulationService:
                 assessment_type=f"{run['assessment_scope'] or run['mode']}_paper_{result['terminal_status']}",
                 domain_results=domains, score=score, max_score=float(run["total_items"]) if score is not None else None,
                 source_ref=run["run_id"], notes=f"语音主持整卷，作答{result['answered_items']}/{run['total_items']}题。",
-                client_action_id=f"exam-assessment:{run['run_id']}",
+                client_action_id=f"exam-assessment:{run['run_id']}", _exam_index=True,
             )
         else:
             # An unscored terminal paper still needs a durable discovery anchor
@@ -1450,9 +1480,17 @@ class ExamSimulationService:
         return selected
 
     @staticmethod
+    def _group_totals(values: list[float | None]) -> dict[str, Any]:
+        verified = len(values) - values.count(None)
+        percentage = None
+        if verified == len(values):
+            percentage = round(sum(values) / len(values) * 100, 1) if values else 0.0
+        return {"answered_items": len(values), "verified_items": verified, "percentage": percentage}
+
+    @staticmethod
     def _section_results(
         blueprint: dict[str, Any] | None,
-        section_grouped: dict[str, list[float]],
+        section_grouped: dict[str, list[float | None]],
     ) -> dict[str, dict[str, Any]]:
         metadata = {
             section["section_id"]: section for section in (blueprint or {}).get("sections", [])
@@ -1463,12 +1501,10 @@ class ExamSimulationService:
         for section_id in section_ids:
             values = section_grouped.get(section_id, [])
             section = metadata.get(section_id, {})
-            percentage = round(sum(values) / len(values) * 100, 1) if values else 0.0
             results[section_id] = {
                 "title": section.get("title", section_id),
-                "answered_items": len(values),
+                **ExamSimulationService._group_totals(values),
                 "expected_items": section.get("item_target"),
-                "percentage": percentage,
                 "weight_percent": section.get("weight_percent"),
                 "max_score": section.get("max_score"),
             }

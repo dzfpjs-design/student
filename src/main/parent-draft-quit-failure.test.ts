@@ -26,6 +26,10 @@ function fixture(dispose=vi.fn(async()=>{})){
   loadURL(url:string){this.url=url;return Promise.resolve()}
  }
  const state:any={BrowserWindow:Window,app:{quit:vi.fn()},draftShutdownFailed:false,draftShutdownFailureWindow:null,draftCodecClosing:null,draftCodecDispose:dispose,draftQuitDraining:true,quitAfterServiceStop:true,draftRecovery:{quiesce:vi.fn(),resume:vi.fn()},draftPreparation:{resume:vi.fn()},resumeDraftPreparation:vi.fn(),localService:{start:vi.fn()},createWindow:vi.fn(),diagnosticRecorder:{record:vi.fn(async()=>{})},windows,requests,permissions}
+ state.quitDiagnosticsFinalized=false
+ state.quitDiagnosticsFailed=false
+ state.diagnosticRecorder.flush=vi.fn(async()=>{})
+ state.quitFailureRecovery={clear:vi.fn(),show:vi.fn(),focusIfActive:vi.fn(()=>false)}
  const names=['retryDraftShutdown','showDraftShutdownFailure'];const methods=names.map(n=>functions.get(n)||'').join('\n')
  const selected=['will-quit','before-quit','second-instance','activate'].map(n=>'globalThis['+JSON.stringify(n)+']='+callbacks.get(n)).join('\n')
  vm.runInNewContext(transformSync(methods+'\n'+selected,{loader:'ts',format:'cjs'}).code,state)
@@ -53,8 +57,27 @@ it('second launch and activate focus the existing HOLD window, without normal wi
 it('the keyboard reachable retry reuses only the original disposer; pending and repeated clicks cannot replace or multiply it',async()=>{
  let finish!:()=>void;const pending=new Promise<void>(r=>{finish=r}),dispose=vi.fn<()=>Promise<void>>().mockRejectedValueOnce(Error('public failure')).mockImplementation(()=>pending),f=fixture(dispose)
  f['will-quit']({preventDefault:vi.fn()});await f.draftCodecClosing;const w=f.windows[0],retry=()=>w.webContents.emit('will-navigate',{preventDefault:vi.fn()},'hsc-draft-quit:retry')
- retry();expect(f.app.quit).toHaveBeenCalledOnce();expect(f.quitAfterServiceStop).toBe(true);f['will-quit']({preventDefault:vi.fn()});await Promise.resolve();retry();expect(f.app.quit).toHaveBeenCalledOnce();expect(dispose).toHaveBeenCalledTimes(2)
+ retry();expect(f.app.quit).toHaveBeenCalledOnce();expect(f.quitAfterServiceStop).toBe(true);f['will-quit']({preventDefault:vi.fn()});retry();expect(f.app.quit).toHaveBeenCalledOnce();await vi.waitFor(()=>expect(dispose).toHaveBeenCalledTimes(2))
  finish();await f.draftCodecClosing;expect(f.draftCodecDispose).toBeUndefined();expect(f.draftShutdownFailed).toBe(false);expect(f.app.quit).toHaveBeenCalledTimes(2);expect(f.resumeDraftPreparation).not.toHaveBeenCalled()
+ expect(f.quitDiagnosticsFinalized).toBe(true);expect(f.diagnosticRecorder.flush).toHaveBeenCalledOnce()
+})
+it('retries only the final diagnostics after the codec was already closed',async()=>{
+ const dispose=vi.fn(async()=>{}), f=fixture(dispose)
+ f.diagnosticRecorder.flush.mockRejectedValueOnce(Error('storage busy'))
+ f['will-quit']({preventDefault:vi.fn()});await f.draftCodecClosing
+ expect(f.quitFailureRecovery.show).toHaveBeenCalledWith('diagnostics')
+ expect(f.draftShutdownFailed).toBe(false)
+ expect(f.quitDiagnosticsFinalized).toBe(false)
+ expect(f.app.quit).not.toHaveBeenCalled()
+ f['before-quit']({preventDefault:vi.fn()})
+ expect(f.app.quit).toHaveBeenCalledOnce()
+ f['will-quit']({preventDefault:vi.fn()});await f.draftCodecClosing
+ expect(dispose).toHaveBeenCalledOnce()
+ expect(f.diagnosticRecorder.flush).toHaveBeenCalledTimes(2)
+ expect(f.quitFailureRecovery.clear).toHaveBeenCalledOnce()
+ expect(f.quitDiagnosticsFinalized).toBe(true)
+ expect(f.app.quit).toHaveBeenCalledTimes(2)
+ expect(f.localService.start).not.toHaveBeenCalled()
 })
 it('repeated forced, nonzero or unknown original close failures remain HOLD and never grant a fresh service or codec',async()=>{
  for(const code of ['DRAFT_RECOVERY_ORIGINAL_CLOSE_UNCONFIRMED','DRAFT_RECOVERY_IO']){

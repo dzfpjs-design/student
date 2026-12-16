@@ -60,6 +60,8 @@ class DocumentPreviewRecoveryService:
             saved = connection.execute('SELECT *,rowid AS capture_order FROM document_ocr_preview WHERE client_action_id=?',
                                        (client_action_id,)).fetchone()
             if saved is not None:
+                if saved['history_reason']:
+                    raise ValueError('DOCUMENT_PREVIEW_ACTION_CONFLICT')
                 if ((saved['child_id'], saved['session_id'], saved['monitor_generation'], saved['lease_id'],
                      saved['phase'], saved['page_token'], saved['inspection_turn_id']) !=
                         (child_id, session_id, generation, lease_id, phase, page_token, inspection_turn_id)):

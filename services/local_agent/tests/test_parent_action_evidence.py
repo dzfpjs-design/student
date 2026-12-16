@@ -61,6 +61,30 @@ def test_feedback_is_idempotent_revisable_and_retractable_without_erasing_histor
     assert service(restored).history(CHILD, saved["parent_action"]["snapshot_id"]) == [first, second, revoked]
 
 
+@pytest.mark.parametrize('fault', ['mixed_child', 'edited_payload', 'gap'])
+def test_inconsistent_action_history_never_leaks_or_feeds_a_later_plan(repository, fault):
+    saved = report(repository)
+    sid = saved['parent_action']['snapshot_id']
+    submit(repository, saved, notes_summary='synthetic private observation')
+    with repository.database.connect() as c:
+        trigger = c.execute("SELECT sql FROM sqlite_master WHERE name='parent_action_feedback_no_update'").fetchone()[0]
+        c.execute("DROP TRIGGER parent_action_feedback_no_update")
+        column, value = {'mixed_child': ('child_id', OTHER), 'edited_payload': ('payload_json', '{}'),
+                         'gap': ('revision', 2)}[fault]
+        c.execute(f"UPDATE parent_action_feedback_event SET {column}=? WHERE snapshot_id=?", (value, sid))
+        c.execute(trigger)
+        c.commit()
+    actions = service(repository)
+    current = actions.get(CHILD, sid)
+    assert current['feedback'] is None and not current['feedback_eligibility']['record_allowed']
+    assert actions.history(CHILD, sid) == []
+    with repository.database.connect() as c:
+        assert actions.feedback_for_child(c, CHILD) == []
+        assert actions.feedback_for_child(c, OTHER) == []
+    with pytest.raises(ValueError, match='PARENT_ACTION_REVISION_CONFLICT'):
+        submit(repository, saved)
+
+
 def test_unknown_legacy_feedback_is_preserved_but_never_backfilled(repository):
     saved = report(repository)
     receipt = repository.save_parent_report_feedback(saved["report_id"], True, 5, 1, "Old report-only feedback")
@@ -188,7 +212,8 @@ def test_report_rebuild_creates_new_action_but_feedback_remains_bound_to_seen_ve
     old = saved["parent_action"]
     with repository.database.connect() as c:
         c.execute("UPDATE daily_reflection SET next_action='A newly corrected action' WHERE session_id=?", (saved["session_id"],))
-        c.execute("UPDATE daily_report SET evidence_json='{}' WHERE report_id=?", (saved["report_id"],))
+        # Only invalidate the learning projection. The task fingerprint must stay intact.
+        c.execute("UPDATE daily_report SET evidence_json=json_remove(evidence_json,'$.reliable_learning_fingerprint') WHERE report_id=?", (saved["report_id"],))
         c.commit()
     rebuilt = repository.get_daily_report(saved["report_id"])
     assert rebuilt["parent_action"]["snapshot_id"] != old["snapshot_id"]
@@ -198,6 +223,22 @@ def test_report_rebuild_creates_new_action_but_feedback_remains_bound_to_seen_ve
     assert receipt["action_snapshot_id"] == old["snapshot_id"]
     assert service(repository).get(CHILD, old["snapshot_id"])["coaching"] == old["coaching"]
     assert service(repository).history(CHILD, rebuilt["parent_action"]["snapshot_id"]) == []
+
+
+def test_legacy_report_without_task_fingerprint_keeps_original_action_history(repository):
+    from home_study_agent.repository import LegacyReportUnverifiedError
+    saved = report(repository)
+    old = saved['parent_action']
+    receipt = submit(repository, saved)
+    with repository.database.connect() as c:
+        c.execute("UPDATE daily_reflection SET next_action='Changed' WHERE session_id=?", (saved['session_id'],))
+        c.execute("UPDATE daily_report SET evidence_json='{}' WHERE report_id=?", (saved['report_id'],))
+        c.commit()
+    with pytest.raises(LegacyReportUnverifiedError):
+        repository.get_daily_report(saved['report_id'])
+    restored = service(repository).get(CHILD, old['snapshot_id'])
+    assert restored['coaching'] == old['coaching']
+    assert restored['feedback']['feedback_id'] == receipt['feedback_id']
 
 
 def test_explicit_not_executed_never_contributes_effects(repository):

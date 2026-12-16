@@ -9,10 +9,11 @@ vi.mock('./SessionWorkspace', () => ({ SessionWorkspace: () => <div>原学习任
 vi.mock('./ParentCenter', () => ({ ParentCenter: ({ onClose }: { onClose: () => void }) => <div>家长操作区<button onClick={onClose}>返回待机</button></div> }))
 vi.mock('./DeviceAvailabilityStrip', () => ({ DeviceAvailabilityStrip: () => null }))
 import { App } from './App'
+import { installedTrial, readyTrialConfig, trialDesktop } from './test/installedTrial'
 
 const child = { child_id: 'child-4', nickname: '小语', grade: '四年级', curriculum_region: '江苏南京', status: 'active' }
-const session = { session_id: 'original-session', child_id: child.child_id }
-const state = { children: [child], active_session: session, devices: [], model: { configured: false }, privacy_paused: false }
+const session = { session_id: 'original-session', child_id: child.child_id, status: 'active' }
+const state = { ...readyTrialConfig, children: [child], active_session: session, devices: [] }
 function deferred<T>() {
   let resolve!: (value: T) => void
   let reject!: (reason: Error) => void
@@ -21,7 +22,11 @@ function deferred<T>() {
 }
 
 describe('explicit parent entry owns the view over pending automatic resume', () => {
-  beforeEach(() => { localStorage.clear(); vi.clearAllMocks(); doubles.bootstrap.mockResolvedValue(state) })
+  beforeEach(() => {
+    localStorage.clear(); vi.clearAllMocks(); doubles.bootstrap.mockResolvedValue(state)
+    doubles.installationSetupStatus.mockResolvedValue(installedTrial(1))
+    window.desktop = { ...trialDesktop } as unknown as Window['desktop']
+  })
   afterEach(() => { cleanup(); delete window.desktop; vi.restoreAllMocks() })
 
   it.each(['success', 'failure'] as const)('does not let late %s replace the parent view', async (outcome) => {

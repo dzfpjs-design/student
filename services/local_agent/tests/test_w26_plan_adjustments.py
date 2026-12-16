@@ -1,16 +1,17 @@
-from datetime import date, timedelta
+from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from home_study_agent.report_followup import ReportFollowupService, ReportFollowupConflict
+from home_study_agent.family_clock import family_today
 from test_daily_report_evidence_versions import CHILD, flow, retire_source
 from test_w26_report_followup import setup_feedback, plan
 
 
 def propose(service, snapshot, kind='daily_total_minutes_cap', value=10):
-    start = (date.today()+timedelta(days=1)).isoformat()
-    end = (date.today()+timedelta(days=60)).isoformat()
+    start = (family_today()+timedelta(days=1)).isoformat()
+    end = (family_today()+timedelta(days=60)).isoformat()
     return service.propose_plan_adjustment(CHILD, snapshot['snapshot_id'], 1, kind, value, start, end, 'propose-'+kind)
 
 
@@ -40,9 +41,9 @@ def test_candidate_cannot_constrain_until_explicit_approval_and_guards_real_plan
         c.commit()
     assert service.get_plan_receipt(CHILD, receipt['receipt_id'])['plan_current'] is False
     assert ReportFollowupService(flow[0]).get_adjustment(CHILD, candidate['adjustment_id'])['revision'] == 2
-    future = (date.today()+timedelta(days=30)).isoformat()
+    future = (family_today()+timedelta(days=30)).isoformat()
     assert len(service.project_for_plan(CHILD, future)['constraints']) == 1
-    assert service.project_for_plan(CHILD, (date.today()+timedelta(days=61)).isoformat())['constraints'] == []
+    assert service.project_for_plan(CHILD, (family_today()+timedelta(days=61)).isoformat())['constraints'] == []
 
 
 def test_source_withdrawal_keeps_parent_safety_guard_but_explicit_retraction_releases_it(flow):

@@ -1026,3 +1026,22 @@ def test_stability_gate_never_opens_a_device() -> None:
     assert capture_eligibility(document_camera_lease_id=None, primary_task_active=False)["code"] == "document_camera_lease_required"
     assert capture_eligibility(document_camera_lease_id="lease-1", primary_task_active=True)["code"] == "device_busy"
     assert capture_eligibility(document_camera_lease_id="lease-1", primary_task_active=False)["allowed"] is True
+
+
+def test_two_printed_columns_take_precedence_over_wider_gap_to_edge_noise():
+    from home_study_agent.local_ocr.service import _segment_questions
+    lines = [
+        ocr_line('1. 商店上午售出水杯四十个，', 60, 304, 80),
+        ocr_line('下午售出五十个，共售出多少个？', 60, 304, 112),
+        ocr_line('2. 画室原来有水彩笔六十支，', 355, 594, 80),
+        ocr_line('用去了二十支，剩下多少支？', 355, 594, 112),
+        ocr_line('书脊', 790, 825, 97),
+        ocr_line('页', 805, 826, 140),
+    ]
+    blocks = _segment_questions(lines, 1000, 780)
+    assert [b['text'].splitlines() for b in blocks[:2]] == [
+        [r['text'] for r in lines[:2]], [r['text'] for r in lines[2:4]]]
+    assert [b['page_index'] for b in blocks[:2]] == [0, 1]
+    assert all(not b['needs_manual_boundary_check'] for b in blocks[:2])
+    assert [w for b in blocks[2:] for w in b['text'].splitlines()] == ['书脊', '页']
+    assert all(b['needs_manual_boundary_check'] for b in blocks[2:])

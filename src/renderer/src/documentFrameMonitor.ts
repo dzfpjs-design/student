@@ -24,6 +24,8 @@ export type DocumentFrameDecision = {
   state: DocumentFrameState
   confidence: number
   captureRecommended: boolean
+  historyCaptureRecommended?: boolean
+  historyOnly?: boolean
   changed: boolean
   motionScore: number
   contentMotion: 'changed' | 'unchanged' | 'unavailable'
@@ -47,6 +49,15 @@ const DEFAULT_OPTIONS: Options = {
   refreshCaptureIntervalMs: 5 * 60_000
 }
 
+// A short-lived two-phase reference, never a page identity. Both phases are
+// kept fixed so a slow drift cannot be mistaken for returning to the start.
+type FlickerRun = {
+  phase: DocumentContentFingerprint
+  opposite?: DocumentContentFingerprint
+  since: number
+  count: number
+}
+
 export class DocumentFrameMonitor {
   private readonly options: Options
   private previous: DocumentFrameFeatures | null = null
@@ -61,28 +72,36 @@ export class DocumentFrameMonitor {
   private earlyRetryNotBefore: number | null = null
   private stableCount = 0
   private state: DocumentFrameState = 'stabilizing'
+  private flicker?: FlickerRun
+  private historyOnly = false
+  private savedFlicker?: DocumentContentFingerprint
+  private lastFlickerAttempt?: number
+  private edgeHistory?: DocumentContentFingerprint
+  private quietSamples = 0
 
   constructor(options: Partial<Options> = {}) {
     this.options = { ...DEFAULT_OPTIONS, ...options }
   }
 
   /** A repeated decoded frame must not count as another stable observation. */
-  observeFreshFrame(features: DocumentFrameFeatures, observedAt: number, frameToken: number | null): DocumentFrameDecision | null {
+  observeFreshFrame(features: DocumentFrameFeatures, observedAt: number, frameToken: number | null,
+    allowHomeworkHistory = false): DocumentFrameDecision | null {
     if (frameToken === null || !Number.isSafeInteger(frameToken) || frameToken < 0) return null
     if (frameToken === this.previousFrameToken) return null
     if (this.previousFrameToken !== null && frameToken < this.previousFrameToken) {
       // A reset counter is a new observation sequence, not evidence that the
       // previously sampled picture stayed stable.
-      this.previous = null
-      this.previousObservedAt = null
-      this.stableCount = 0
-      this.state = 'stabilizing'
+      this.invalidateStability()
     }
     this.previousFrameToken = frameToken
-    return this.observe(features, observedAt)
+    return this.sample(features, observedAt, allowHomeworkHistory)
   }
 
   observe(features: DocumentFrameFeatures, observedAt: number): DocumentFrameDecision {
+    return this.sample(features, observedAt, false)
+  }
+
+  private sample(features: DocumentFrameFeatures, observedAt: number, allowHomeworkHistory: boolean): DocumentFrameDecision {
     const motionScore = this.previous ? fingerprintDistance(features.fingerprint, this.previous.fingerprint) : 0
     const capturedDifference = this.lastCapturedFingerprint
       ? fingerprintDistance(features.fingerprint, this.lastCapturedFingerprint)
@@ -114,22 +133,43 @@ export class DocumentFrameMonitor {
       this.stableCount = 0
       next = 'stabilizing'
     }
+    const content = copyContent(features.contentFingerprint)
+    const gap = observedAt - (this.previousObservedAt ?? observedAt)
+    this.flicker = allowHomeworkHistory && content && Number.isFinite(observedAt)
+      && next !== 'no_page' && features.skinRatio < .1 && features.inkRegions && features.inkRegions.size >= 3
+      ? advanceFlicker(content, observedAt, next === 'scene_motion' && motionScore < 2
+          && gap > 0 && gap <= 1250 ? this.flicker : undefined)
+      : undefined
+    // Only an automatic homework snapshot may take this path. Do not give
+    // it a single ordinary stable sample, live-page match or voice receipt.
+    this.historyOnly = Boolean(this.flicker?.opposite && this.flicker.count >= Math.max(12, this.options.stableSamples)
+      && observedAt - this.flicker.since >= 5000)
+    if (this.edgeHistory) {
+      this.quietSamples = this.stableCount > 0 && !contentMoving ? this.quietSamples + 1 : 0
+      if (this.quietSamples >= this.options.stableSamples) this.edgeHistory = undefined
+    }
     const changed = next !== this.state
     this.state = next
     this.previous = { ...features, fingerprint: new Uint8Array(features.fingerprint),
-      contentFingerprint: copyContent(features.contentFingerprint) }
+      contentFingerprint: content }
     this.previousObservedAt = observedAt
     const elapsed = this.lastCaptureAt === null ? Number.POSITIVE_INFINITY : observedAt - this.lastCaptureAt
-    const captureRecommended = next === 'stable' && this.canCaptureAt(observedAt)
-      && (!this.unconfirmedContent || needsNewCapture(features.contentFingerprint, this.unconfirmedContent))
+    const newContent = (saved: DocumentContentFingerprint, motion = 0) => needsNewCapture(content, saved, motion)
+      && (!this.historyOnly || needsNewCapture(this.flicker?.opposite, saved, motion))
+    const captureDue = (next === 'stable' || this.historyOnly) && this.canCaptureAt(observedAt)
+      && (!this.unconfirmedContent || newContent(this.unconfirmedContent))
+      && (!this.edgeHistory || newContent(this.edgeHistory))
       && (this.lastCapturedFingerprint === null || elapsed >= this.options.refreshCaptureIntervalMs
         || (features.contentFingerprint && this.lastCapturedContent
-          ? needsNewCapture(features.contentFingerprint, this.lastCapturedContent, capturedDifference)
+          ? newContent(this.lastCapturedContent, capturedDifference)
           : capturedDifference >= 3.5))
     return {
       state: next,
       confidence: confidenceFor(next, features, motionScore),
-      captureRecommended,
+      captureRecommended: next === 'stable' && captureDue,
+      ...(this.historyOnly ? { historyOnly: true, historyCaptureRecommended: captureDue
+        && (this.lastFlickerAttempt === undefined || observedAt - this.lastFlickerAttempt >= this.options.minimumCaptureIntervalMs)
+        && (!this.savedFlicker || newContent(this.savedFlicker)) } : {}),
       changed,
       motionScore: Math.round(motionScore * 100) / 100,
       contentMotion: contentComparable ? (contentMoving ? 'changed' : 'unchanged') : 'unavailable'
@@ -137,6 +177,8 @@ export class DocumentFrameMonitor {
   }
 
   markCaptured(fingerprint: Uint8Array, capturedAt: number, contentFingerprint?: DocumentContentFingerprint): void {
+    this.edgeHistory = undefined
+    this.savedFlicker = undefined
     this.unconfirmedContent = undefined
     this.lastCapturedFingerprint = new Uint8Array(fingerprint)
     this.lastCapturedContent = copyContent(contentFingerprint) ?? null
@@ -149,9 +191,25 @@ export class DocumentFrameMonitor {
     this.unconfirmedContent = copyContent(content)
   }
 
+  markFlickerAttempt(at: number): void {
+    this.lastFlickerAttempt = at
+  }
+
+  /** A saved, interrupted read is not a lost receipt. Retry even identical
+   * pixels once consecutive clear observations no longer need edge tolerance. */
+  markEdgeHistory(content: DocumentContentFingerprint): void {
+    this.edgeHistory = copyContent(content)
+    this.quietSamples = 0
+  }
+
+  /** Suppress only the proven oscillation. Never suppress a normal stable page. */
+  markFlickerRead(content: DocumentContentFingerprint): void {
+    this.savedFlicker = copyContent(content)
+  }
+
   matchesCapturedPage(features: DocumentFrameFeatures): boolean {
     // Compare a fresh sample without consuming the next sampling event/change.
-    if (this.state !== 'stable' || !this.lastCapturedFingerprint
+    if (this.state !== 'stable' || this.historyOnly || !this.lastCapturedFingerprint
       || features.paperRatio < .1 || features.brightness < 28 || features.skinRatio >= .1
       || !hasVisibleDocumentInkOrContrast(features)) return false
     if (Boolean(features.contentFingerprint) !== Boolean(this.lastCapturedContent)) return false
@@ -165,7 +223,8 @@ export class DocumentFrameMonitor {
   matchesStableFrame(features: DocumentFrameFeatures, observedAt: number, frameToken: number | null,
     allowCurrentFrame: boolean | 'submission' = false): boolean {
     const previous = this.previous
-    if (this.state !== 'stable' || !previous || this.previousObservedAt === null
+    if ((this.state !== 'stable' && !(this.historyOnly && allowCurrentFrame === 'submission'))
+      || !previous || this.previousObservedAt === null
       || !Number.isFinite(observedAt) || observedAt < this.previousObservedAt
       || observedAt - this.previousObservedAt > 1500
       || frameToken === null || !Number.isSafeInteger(frameToken)
@@ -175,6 +234,7 @@ export class DocumentFrameMonitor {
       || !hasVisibleDocumentInkOrContrast(features)
       || !features.contentFingerprint || !previous.contentFingerprint) return false
     const motion = fingerprintDistance(features.fingerprint, previous.fingerprint)
+    if (this.historyOnly && !matchesPhase(features.contentFingerprint, previous.contentFingerprint)) return false
     // The renderer may resample the same camera frame through a second canvas
     // before OCR. Never grant this tolerance to a result or page identity check.
     return motion <= this.options.stableMotionThreshold
@@ -185,6 +245,10 @@ export class DocumentFrameMonitor {
 
   /** Discard stability evidence after a pause or an extended loss of frames. */
   invalidateStability(): void {
+    this.edgeHistory = undefined
+    this.flicker = undefined
+    this.savedFlicker = undefined
+    this.historyOnly = false
     this.previous = null
     this.previousObservedAt = null
     this.previousFrameToken = null
@@ -214,17 +278,13 @@ export class DocumentFrameMonitor {
   }
 
   reset(): void {
-    this.previous = null
-    this.previousObservedAt = null
-    this.previousFrameToken = null
+    this.invalidateStability()
     this.lastCapturedFingerprint = null
     this.lastCapturedContent = null
     this.unconfirmedContent = undefined
     this.lastCaptureAt = null
     // Preserve the last attempt across device resets within this component.
     this.earlyRetryNotBefore = null
-    this.stableCount = 0
-    this.state = 'stabilizing'
   }
 }
 
@@ -431,6 +491,40 @@ function hasDistributedAlignmentAnchors(value: DocumentContentFingerprint): bool
     }
   }
   return false
+}
+
+function matchesPhase(a: DocumentContentFingerprint, b: DocumentContentFingerprint): boolean {
+  return a.width === b.width && a.height === b.height && a.pixels.length === b.pixels.length
+    && !a.pixels.some((pixel, index) => Math.abs(pixel - b.pixels[index]) > 8)
+}
+
+function advanceFlicker(current: DocumentContentFingerprint, at: number, run?: FlickerRun): FlickerRun {
+  const start = { phase: current, since: at, count: 1 }
+  const { width, height, pixels } = current
+  if (!run || width < 320 || height < 180 || run.phase.width !== width || run.phase.height !== height
+    || width * height !== pixels.length || run.phase.pixels.length !== pixels.length
+    || !hasDistributedAlignmentAnchors(current)) return start
+  if (run.opposite) {
+    // A return must match its ORIGINAL phase everywhere, including the
+    // flickering patch. Never mask that patch or align away a pen stroke.
+    if (!matchesPhase(current, run.opposite)) return start
+  } else {
+    if (!hasDistributedAlignmentAnchors(run.phase)) return start
+    let xMin = width, xMax = 0, yMin = height, yMax = 0, direction = 0, significant = 0
+    for (let i = 0; i < pixels.length; i++) {
+      const delta = pixels[i] - run.phase.pixels[i]
+      if (Math.abs(delta) <= 8) continue
+      const x = i % width, y = Math.floor(i / width)
+      xMin = Math.min(xMin, x); xMax = Math.max(xMax, x)
+      yMin = Math.min(yMin, y); yMax = Math.max(yMax, y)
+      // One 3x3 sensor patch can span 5x5 pixels after the box filter.
+      if (xMax - xMin >= 5 || yMax - yMin >= 5 || direction * delta < 0) return start
+      direction = Math.sign(delta)
+      if (Math.abs(delta) >= 24) significant++
+    }
+    if (significant < 4) return start
+  }
+  return { phase: run.opposite ?? current, opposite: run.phase, since: run.since, count: run.count + 1 }
 }
 
 function needsNewCapture(current: DocumentContentFingerprint | undefined, saved: DocumentContentFingerprint, motion = 0): boolean {

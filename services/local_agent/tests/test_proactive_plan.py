@@ -252,3 +252,40 @@ def test_observed_page_alone_does_not_change_course_or_paper_difficulty(monkeypa
     monkeypatch.setattr(learner_state, 'project_learner_state', lambda *args, **kwargs: {'skills':[skill]})
     assert course_learning_state.choices(None, child_id=CHILD, subject='数学',
         goals=[{'node_id':'n1','title':'单位量','cloud_eligible':True}]) == []
+
+
+def test_course_order_requires_both_approved_endpoints_and_same_child(family):
+    import json
+    from home_study_agent.proactive_plan import _inventory, authored_terms
+    db, _, _ = family
+    with db.connect() as c:
+        terms = authored_terms('四年级','数学')
+        def inventory():
+            goals, _, _ = _inventory(c, CHILD, '四年级', '数学', '上册', '甲版')
+            return [g['node_id'] for g in goals]
+        for ident, title, status in [('angle', '角的度量', 'unreviewed'), ('mean', '平均数', 'approved')]:
+            c.execute("""INSERT INTO kg_node VALUES(?, 'knowledge_point', ?, ?, '', ?, 'test-source', NULL, 'v1',
+                'official_standard', 1, ?, 'active', 'now', 'now')""", (ident, terms[title], title,
+                json.dumps(dict(grade='四年级',subject='数学',track='school')), status))
+        c.execute("""INSERT INTO kg_edge VALUES('before','mean','angle','prerequisite_of','','test','v1',
+            1,'approved','now','now')""")
+        order = inventory()
+        assert order.index('angle') < order.index('mean')
+        c.execute("UPDATE kg_node SET review_status='approved' WHERE node_id='angle'")
+        order = inventory()
+        assert order.index('mean') < order.index('angle')
+        c.execute("UPDATE kg_node SET scope_json=json_set(scope_json,'$.child_id',?) WHERE node_id='angle'", (OTHER,))
+        order = inventory()
+        assert 'angle' not in order and terms['角的度量'] in order
+
+
+@pytest.mark.parametrize('field', ['goals_json', 'review_json'])
+def test_reopened_course_cannot_send_altered_day_goals_to_tutor(family,field):
+    db, sid, svc = family
+    plan = create(svc)
+    with db.connect() as c:
+        c.execute(f"""UPDATE proactive_plan_day SET {field}=json_set(goals_json,'$[0].title','原始作业中的本机备注')
+                     WHERE plan_id=? AND day_number=1""",(plan['plan_id'],))
+        c.commit()
+    with Database(db.path).connect() as c, pytest.raises(PlanError,match='知识点'):
+        day_context(c, child_id=CHILD, session_id=sid, plan_id=plan['plan_id'], day_number=1)

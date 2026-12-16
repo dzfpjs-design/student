@@ -4,6 +4,14 @@ import { ownedVoiceRuntimePolicyDesktop } from './test/ownedVoiceRuntimePolicy'
 // This test host explicitly admits original epoch-bound capture policy.
 beforeOwnedVoiceRuntimePolicyCase(() => { vi.stubGlobal('desktop', ownedVoiceRuntimePolicyDesktop()) })
 
+// These cases exercise a segmented transcript consumer. A default native-only
+// workspace without a configured realtime host intentionally mounts no input.
+vi.mock('./voiceCaptureMode', async (original) => {
+  const actual = await original<typeof import('./voiceCaptureMode')>()
+  return { ...actual, selectVoiceCaptureMode: (input: Parameters<typeof actual.selectVoiceCaptureMode>[0]) =>
+    actual.selectVoiceCaptureMode(input.realtimeConfigured ? input : { ...input, nativeDialogueRequired: false }) }
+})
+
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -14,10 +22,24 @@ import * as voice from './companionVoice'
 import type { AgentTurn, SessionWorkspaceState, VoiceInteractionResponse, VoiceInteractionRecovery, VoiceInteractionHandoff, VoiceInteractionRequest } from './types'
 import type { VoiceOnboardingProgress } from './voiceOnboardingRuntime'
 import { resetVoiceCaptureCoordinatorForTests } from './voiceCaptureCoordinator'
+import { saveVoiceInputMode } from './voiceInputPreference'
 import { saveAgentRequest, AGENT_REQUEST_UNCONFIRMED } from './agentRequestJournal'
 import * as ordinaryResponse from './ordinaryResponseGrant'
 
 let microphone: ComponentProps<typeof LocalInputs.HandsFreeVoiceInput>
+let nativeInput: ComponentProps<typeof import('./QwenRealtimeVoiceInput').QwenRealtimeVoiceInput> | undefined
+vi.mock('./QwenRealtimeVoiceInput', async (original) => {
+  const actual = await original<typeof import('./QwenRealtimeVoiceInput')>()
+  return { ...actual, QwenRealtimeVoiceInput: (props: NonNullable<typeof nativeInput>) => {
+    nativeInput = props
+    return null
+  } }
+})
+function configureNativeInput() {
+  vi.stubGlobal('desktop', ownedVoiceRuntimePolicyDesktop({ ...window.desktop, getQwenRealtimeSettings: async () => ({
+    configured: true, enabled: true, endpoint: 'synthetic-invalid', model: 'qwen3.8-omni-flash-realtime', voice: 'synthetic',
+  }) }))
+}
 let realMicrophone = false
 const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')
 vi.mock('./LocalInputs', async (original) => {
@@ -80,6 +102,7 @@ describe('voice onboarding in the workspace', () => {
       session_id: session, child_id: child, local_only: true, cloud_transmission_allowed: false,
       replay_allowed: false, has_more: false, entries: [] }))
     realMicrophone = false
+    nativeInput = undefined
     names = new Map()
     records = new Map()
     desktop = {
@@ -225,6 +248,8 @@ describe('voice onboarding in the workspace', () => {
 
   function recordingHarness() {
     realMicrophone = true
+    // Hands-free listening is an explicit, per-child preference now.
+    expect(saveVoiceInputMode('child-a', 'hands-free')).toBe(true)
     vi.useFakeTimers()
     const processors: Array<{ connect: ReturnType<typeof vi.fn>; disconnect: ReturnType<typeof vi.fn>; onaudioprocess: ((event: AudioProcessingEvent) => void) | null }> = []
     class FakeAudioContext {
@@ -244,7 +269,18 @@ describe('voice onboarding in the workspace', () => {
     Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia, enumerateDevices: vi.fn().mockResolvedValue([]) } })
     vi.mocked(localApi.registerDevice).mockResolvedValue({ lease_id: 'tutorial-mic', status: 'active', expires_at: 'later' })
     vi.spyOn(localApi, 'releaseDeviceLease').mockResolvedValue({ lease_id: 'tutorial-mic', status: 'released' })
+    const ready = async (standby = false) => {
+      // Device registration includes async hashing. Advance each turn serially,
+      // never nesting fake timers in a polling assertion that can outlive act().
+      for (let i = 0; i < 100; i += 1) {
+        if (processors.at(-1)?.onaudioprocess && (!standby || screen.queryByText('说“小知”唤醒，也可以按住空格说话'))) break
+        await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      }
+      expect(processors.at(-1)?.onaudioprocess).toBeTypeOf('function')
+      expect(screen.getByTestId('segmented-voice-controls')).toHaveAttribute('data-input-mode', 'hands-free')
+    }
     const capture = async () => {
+      await ready()
       for (let index = 0; index < 4; index += 1) {
         await act(async () => {
           await vi.advanceTimersByTimeAsync(256)
@@ -253,7 +289,7 @@ describe('voice onboarding in the workspace', () => {
       }
       await act(async () => { await vi.advanceTimersByTimeAsync(1_200) })
     }
-    return { capture, getUserMedia, stop }
+    return { ready, capture, getUserMedia, stop }
   }
 
   it('keeps narration out of ASR, then delivers a no-wake privacy stop after the acoustic tail', async () => {
@@ -292,12 +328,8 @@ describe('voice onboarding in the workspace', () => {
     records.set('child-a', progress('wake_practice'))
     const asr = vi.spyOn(localApi, 'transcribeStandby').mockResolvedValue({ client_action_id: 'wake-practice', transcript, duration_ms: 320, model_version: 'standby-local', status: 'completed', persisted: false, cloud_used: false })
     await mount()
-    // Registration includes asynchronous device hashing. Wait for the actual
-    // recorder-ready state rather than assuming one fake millisecond is enough.
-    await vi.waitFor(async () => {
-      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
-      expect(screen.getByRole('button', { name: '正在听唤醒词 · 小知' })).toBeTruthy()
-    }, { timeout: 2_000, interval: 20 })
+    await harness.ready(true)
+    expect(screen.getByText('说“小知”唤醒，也可以按住空格说话')).toBeVisible()
     expect(microphone.wakeWord).toBe('小知')
     await harness.capture()
     expect(asr).toHaveBeenCalledTimes(1)
@@ -520,7 +552,7 @@ describe('voice onboarding in the workspace', () => {
     expect(localApi.completeAgentTurn).toHaveBeenCalledWith('bad-resume', expect.any(String), 'failed', 'CLIENT_VOICE_ACTION_UNAVAILABLE')
   })
 
-  it('holds the incoming entry command until deferred is saved, then forwards the original once without repetition', async () => {
+  it('holds a bound microphone command until deferred is saved, then forwards the original once without repetition', async () => {
     setName()
     respond('none', { route: 'agent', response_text: '先不练习，我们处理刚才的看题请求。' })
     const saved = deferred<VoiceOnboardingProgress>()
@@ -531,16 +563,18 @@ describe('voice onboarding in the workspace', () => {
     })
     vi.mocked(localApi.agentTurn).mockResolvedValueOnce({ agent_turn_id: 'entry-turn', action: { type: 'none' }, response_text: '收到原来的看题请求。' } as AgentTurn)
     vi.spyOn(localApi, 'completeAgentTurn').mockResolvedValue({} as AgentTurn)
-    await mount({ initialVoiceCommand: '打开高拍仪帮我看题' })
+    await mount()
+    let command!: Promise<void>
+    await act(async () => { command = Promise.resolve(microphone.onTranscript('打开高拍仪帮我看题', undefined, 'bound-page-voice')) })
     expect(localApi.agentTurn).not.toHaveBeenCalled()
     expect(records.get('child-a')?.step).toBe('wake_practice')
     expect(localApi.startDocumentMonitor).not.toHaveBeenCalled()
     expect(localApi.registerDevice).not.toHaveBeenCalled()
     expect(localApi.voiceInteraction).toHaveBeenCalledTimes(1)
     await waitFor(() => expect(desktop.saveVoiceOnboarding.mock.calls.at(-1)?.[0].step).toBe('deferred'))
-    await act(async () => { saved.resolve(desktop.saveVoiceOnboarding.mock.calls.at(-1)![0]) })
+    await act(async () => { saved.resolve(desktop.saveVoiceOnboarding.mock.calls.at(-1)![0]); await command })
     expect(records.get('child-a')?.step).toBe('deferred')
-    expect(localApi.agentTurn).toHaveBeenCalledExactlyOnceWith('session-child-a', '打开高拍仪帮我看题')
+    expect(localApi.agentTurn).toHaveBeenCalledExactlyOnceWith('session-child-a', '打开高拍仪帮我看题', undefined, 'bound-page-voice')
     expect(screen.queryByText(/请重新说一次/)).toBeNull()
   })
 
@@ -562,7 +596,7 @@ describe('voice onboarding in the workspace', () => {
     await harness.capture()
     expect(records.get('child-a')?.step).toBe('deferred')
     expect(microphone.wakeWord).toBe('小知')
-    expect(screen.getByRole('button', { name: /正在听 · 连续对话/ })).toBeTruthy()
+    expect(screen.getByText('免按监听中，也可以按住空格说话')).toBeVisible()
     expect(harness.getUserMedia).toHaveBeenCalledTimes(opens)
     expect(harness.stop).not.toHaveBeenCalled()
     await harness.capture()
@@ -572,10 +606,10 @@ describe('voice onboarding in the workspace', () => {
     expect(localApi.voiceInteraction).toHaveBeenCalledTimes(1)
     expect(vi.mocked(localApi.agentTurn).mock.calls.map(([, text]) => text)).toEqual(route === 'agent' ? [original, '还有英语作业也想问你'] : ['还有英语作业也想问你'])
     await act(async () => { await vi.advanceTimersByTimeAsync(61_000) })
-    expect(screen.getByRole('button', { name: '正在听唤醒词 · 小知' })).toBeTruthy()
+    expect(screen.getByText('说“小知”唤醒，也可以按住空格说话')).toBeVisible()
     await harness.capture()
     expect(standby).toHaveBeenCalledTimes(1)
-    expect(screen.getByRole('button', { name: /正在听 · 连续对话/ })).toBeTruthy()
+    expect(screen.getByText('免按监听中，也可以按住空格说话')).toBeVisible()
     expect(harness.getUserMedia).toHaveBeenCalledTimes(opens)
   })
 
@@ -712,14 +746,44 @@ describe('voice onboarding in the workspace', () => {
     expect(desktop.saveWakeWordSettings).toHaveBeenCalledTimes(1)
   })
 
-  it('does not consume a completed user entry request while progress is loading', async () => {
+  it('holds an owned household entry until progress loads, then hands its receipt to native input only once', async () => {
+    configureNativeInput()
     setName()
     const loading = deferred<VoiceOnboardingProgress>()
     desktop.getVoiceOnboarding.mockReturnValueOnce(loading.promise)
-    await mount({ initialVoiceCommand: '今天数学作业三道题' })
+    const consume = vi.fn()
+    const entry: NonNullable<ComponentProps<typeof SessionWorkspace>['initialHouseholdEntry']> = {
+      transcript: '今天数学作业三道题', entry_receipt: {
+        version: 1, origin_scope: 'unassigned_household', storage_generation: 'synthetic-storage',
+        receipt_id: 'original-receipt', client_action_id: 'original-local-asr', issued_at_ms: Date.now(),
+        transcript_sha256: 'a'.repeat(64), model_version: 'local-asr', source_kind: 'household_local_transcript',
+      },
+    }
+    const view = await mount({ initialVoiceCommand: entry.transcript, initialHouseholdEntry: entry, onInitialVoiceCommandConsumed: consume })
+    expect(nativeInput).toBeUndefined()
+    expect(consume).not.toHaveBeenCalled()
     expect(localApi.agentTurn).not.toHaveBeenCalled()
     await act(async () => { loading.resolve(progress('completed')) })
-    expect(localApi.agentTurn).toHaveBeenCalledTimes(1)
+    expect(consume).toHaveBeenCalledTimes(1)
+    expect(nativeInput?.householdEntry).toEqual(entry)
+    expect(nativeInput?.onHouseholdEntryConsumed).toBeTypeOf('function')
+    await act(async () => { nativeInput!.onHouseholdEntryConsumed!() })
+    view.rerender(<SessionWorkspace initial={workspace()} childName="小辰" childGrade="初三" onBack={vi.fn()} />)
+    expect(nativeInput?.householdEntry).toBeUndefined()
+    expect(consume).toHaveBeenCalledTimes(1)
+    expect(localApi.agentTurn).not.toHaveBeenCalled()
+    expect(localApi.voiceInteraction).not.toHaveBeenCalled()
+  })
+
+  it('does not treat unbound initial text as a verified voice request', async () => {
+    setName()
+    records.set('child-a', progress('completed'))
+    await mount({ initialVoiceCommand: '打开高拍仪帮我看题' })
+    expect(screen.getByText(/原始识别凭据尚未核对/)).toBeInTheDocument()
+    expect(localApi.voiceInteraction).not.toHaveBeenCalled()
+    expect(localApi.agentTurn).not.toHaveBeenCalled()
+    expect(localApi.startDocumentMonitor).not.toHaveBeenCalled()
+    expect(localApi.registerDevice).not.toHaveBeenCalled()
   })
 
   it('does not overwrite unreadable names and retries reading by voice', async () => {
@@ -1064,7 +1128,8 @@ describe('voice onboarding in the workspace', () => {
     expect(desktop.saveWakeWordSettings).not.toHaveBeenCalled()
   })
 
-  it('bare wake keeps an unconfirmed original request untouched and only acknowledges locally instead of reading or replaying it', async () => {
+  it.each(['segmented', 'native'])('bare wake keeps an unconfirmed request local and never replays it (%s)', async route => {
+    if (route === 'native') configureNativeInput()
     setName(); records.set('child-a', progress('deferred'))
     saveAgentRequest('session-child-a', 'synthetic-unconfirmed-action')
     const key = 'hsc-agent-request-v1:session-child-a:synthetic-unconfirmed-action'
@@ -1075,14 +1140,18 @@ describe('voice onboarding in the workspace', () => {
     await mount()
     grant.mockClear()
     const spokenBefore = vi.mocked(LocalInputs.speakLocally).mock.calls.length
-    await wake()
+    if (route === 'native') {
+      expect(nativeInput?.onWake).toBeTypeOf('function')
+      await act(async () => { nativeInput!.onWake!() })
+    } else await wake()
     const calls = vi.mocked(LocalInputs.speakLocally).mock.calls.slice(spokenBefore)
     expect(calls).toHaveLength(1)
-    expect(calls[0][0]).toBe('我在。')
+    const expected = route === 'native' ? '我在。' : AGENT_REQUEST_UNCONFIRMED
+    expect(calls[0][0]).toBe(expected)
     expect(calls[0][4]).toMatchObject({localOnly:true})
     expect(calls[0][4]).not.toHaveProperty('ordinaryResponseAllowed')
     expect(grant).not.toHaveBeenCalled()
-    expect(screen.getByText(AGENT_REQUEST_UNCONFIRMED)).toBeInTheDocument()
+    expect(screen.getByText(expected)).toBeInTheDocument()
     expect(localStorage.getItem(key)).toBe(original)
     expect(localApi.agentTurn).not.toHaveBeenCalled()
     expect(localApi.completeAgentTurn).not.toHaveBeenCalled()

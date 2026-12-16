@@ -34,7 +34,9 @@ def _uncertain_notation(text):
     # A broken parenthesis can obscure a divisor or a unit. Preserve the
     # transcript for page review while withholding assignment to the prompt.
     normalized = normalize('NFKC', text)
-    if '#' in normalized:
+    # A gap inside digits can hide a pencil operator. Do not turn two
+    # numbers into one or treat a missing operand as an observed answer.
+    if ('#' in normalized or re.search(r'\d\s+\d|[+\-−×xX*÷/:·]\s*=|=\s*[×xX*÷/:·]', normalized)):
         return True
     for side in normalized.split('='):
         depth = 0
@@ -42,7 +44,7 @@ def _uncertain_notation(text):
             depth += (ch == '(') - (ch == ')')
             if depth < 0:
                 return True
-        if depth or re.search(r'\(\s*\)', side):
+        if depth or re.search(r'\(\s*\)|[+\-−×xX*÷/:·]\s*$', side):
             return True
     return False
 
@@ -140,6 +142,14 @@ def attach_written_responses(prepared_bgr, blocks, lines):
         rows.append(row)
         by_text[line['text']].append(row)
 
+    # A second pass may report uncertainty only on the alternate row. The
+    # first reading of the same ink must not retain ownership of the answer.
+    disputed = [r for r in rows if r['conflict']]
+    for row in rows:
+        if any(other['text'] != row['text'] and _same_ink_line(other['rect'], row['rect'])
+               for other in disputed):
+            row['conflict'] = True
+
     def candidate(row, binding, distinct=False):
         x,y,w,h = row['rect']
         return dict(text=row['text'], confidence=row['confidence'], bbox=[round(n,6) for n in
@@ -218,6 +228,12 @@ def attach_written_responses(prepared_bgr, blocks, lines):
         last_prompt=prompt[-1]['rect']
         if any(r['rect'][1]<last_prompt[1]+last_prompt[3]*.65 for r in tail):
             continue
+        # A page detector sometimes returns one box spanning both columns.
+        # Keep work outside the printed lane on the page for parent review.
+        left = min(p['rect'][0] for p in prompt)
+        right = max(p['rect'][0]+p['rect'][2] for p in prompt)
+        if any(x+w <= left-h or x >= right+h for x, _, w, h in (r['rect'] for r in tail)):
+            continue
         work=[]
         for r in tail:
             text=r['text'].strip()
@@ -236,7 +252,7 @@ def attach_written_responses(prepared_bgr, blocks, lines):
             continue
         tail=block['written_response_candidates']
         indices=[k for k, owners in proposals.items() if any(b is block for b in owners)]
-        if any(len(proposals[i])!=1 for i in indices):
+        if any(len(proposals[i])!=1 or i in example_rows for i in indices):
             block.pop('written_response_candidates',None);block.pop('printed_question_text',None)
             continue
         for i,c in zip(indices,tail):

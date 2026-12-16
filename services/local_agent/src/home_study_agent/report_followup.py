@@ -9,12 +9,23 @@ import json
 from uuid import uuid4
 
 from .database import Database
-from .family_clock import family_today
+from .family_clock import FAMILY_ZONE, evidence_calendar_time, family_today
 from .repository import utc_now
 
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _feedback_time(value):
+    """Compare instants in the family's calendar, including legacy local wall times."""
+    if not isinstance(value, str):
+        return None
+    try:
+        instant = evidence_calendar_time(value)
+    except (ValueError, OverflowError):
+        return None
+    return instant if instant.tzinfo is not None else instant.replace(tzinfo=FAMILY_ZONE)
 
 
 def _hash(value):
@@ -139,9 +150,14 @@ class ReportFollowupService:
             return result
         original = c.execute('SELECT * FROM parent_report_snapshot_feedback WHERE feedback_id=? AND snapshot_id=?',
             (latest['feedback_id'], snapshot['snapshot_id'])).fetchone()
-        payload = json.loads(latest['payload_json'])
-        if (not original or payload.get('source_version') != snapshot['source_version']
-                or any(original[key]!=payload[key] for key in ('helpfulness','stress_rating','notes'))
+        try:
+            payload = json.loads(latest['payload_json'])
+        except (TypeError, ValueError):
+            payload = None
+        if (not original or latest['operation'] != 'record'
+                or original['created_at'] != latest['created_at'] or _feedback_time(latest['created_at']) is None
+                or payload != {'source_version': snapshot['source_version'],
+                               **{key: original[key] for key in ('helpfulness', 'stress_rating', 'notes')}}
                 or snapshot['status']!='approved' or not ParentReportService.snapshot_source_current(c, snapshot)):
             result['feedback_current_status'] = 'source_invalid'
             return result
@@ -259,24 +275,17 @@ class ReportFollowupService:
                 raise KeyError(child_id)
             items = []
             if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='report_feedback_revision'").fetchone():
-                rows = c.execute("""SELECT e.*,s.source_version,s.status,f.helpfulness,f.stress_rating,f.notes
+                rows = c.execute("""SELECT s.*
                     FROM report_feedback_revision e JOIN parent_report_snapshot s USING(snapshot_id)
-                    JOIN parent_report_snapshot_feedback f ON f.feedback_id=e.feedback_id
                     WHERE e.child_id=? AND s.child_id=e.child_id AND e.operation='record' AND s.status='approved'
                       AND e.revision=(SELECT MAX(revision) FROM report_feedback_revision WHERE snapshot_id=e.snapshot_id)
                     ORDER BY e.event_id""", (child_id,)).fetchall()
-                for row in rows:
-                    from .parent_reports import ParentReportService
-                    snapshot = c.execute('SELECT * FROM parent_report_snapshot WHERE snapshot_id=? AND child_id=?', (row['snapshot_id'], child_id)).fetchone()
-                    if not ParentReportService.snapshot_source_current(c, snapshot):
+                for snapshot in rows:
+                    current = self.current_feedback(c, snapshot)['feedback_current']
+                    if not current or _feedback_time(current['created_at']).date().isoformat() >= planning_date:
                         continue
-                    payload = json.loads(row['payload_json'])
-                    if datetime.fromisoformat(row['created_at']).astimezone().date().isoformat() >= planning_date or payload != {key: row[key] for key in ('source_version','helpfulness','stress_rating','notes')}:
-                        continue
-                    items.append({'event_id': row['event_id'], 'snapshot_id': row['snapshot_id'],
-                        'revision': row['revision'], 'created_at': row['created_at'], **payload,
-                        'evidence_kind': 'report_experience', 'execution_verified': False,
-                        'learning_effect_verified': False, 'allowed_use': 'parent_communication_review'})
+                    items.append({**{k: v for k, v in current.items() if k != 'feedback_id'},
+                        'snapshot_id': snapshot['snapshot_id'], 'allowed_use': 'parent_communication_review'})
             from .parent_action_evidence import ParentActionEvidenceService
             # Action execution feedback stays separate from report quality feedback.
             actions = ParentActionEvidenceService(self.database)
@@ -292,7 +301,8 @@ class ReportFollowupService:
                     report = c.execute('SELECT * FROM daily_report WHERE report_id=? AND child_id=?',
                         (feedback['report_id'], child_id)).fetchone()
                     source_current = bool(report and self._action_source_current(c, report, frozen))
-                if source_current and datetime.fromisoformat(feedback['created_at']).astimezone().date().isoformat() < planning_date:
+                received = _feedback_time(feedback['created_at'])
+                if source_current and received and received.date().isoformat() < planning_date:
                     items.append({**feedback, 'evidence_kind': 'parent_reported_action',
                         'execution_verified': False, 'learning_effect_verified': False,
                         'allowed_use': 'parent_action_candidate_review'})
@@ -342,7 +352,8 @@ class ReportFollowupService:
                 raise ReportFollowupConflict('PLAN_FEEDBACK_CHANGED')
             if not self._constraints_satisfied(c, plan, inputs['constraints']):
                 raise ReportFollowupConflict('PLAN_CONSTRAINT_VIOLATION')
-            if any(item['created_at'] > plan['created_at'] for item in inputs['items']):
+            planned = _feedback_time(plan['created_at'])
+            if any(planned is None or _feedback_time(item['created_at']) > planned for item in inputs['items']):
                 raise ReportFollowupConflict('PLAN_PREDATES_FEEDBACK')
             receipt_id = str(uuid4())
             c.execute('INSERT INTO report_plan_feedback_receipt VALUES (?,?,?,?,?,?,?,?,?)',

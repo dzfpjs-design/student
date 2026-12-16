@@ -7,6 +7,7 @@ import {useState} from 'react'
 import {act,cleanup,fireEvent,render,screen} from '@testing-library/react'
 import {afterEach,beforeEach,expect,it,vi} from 'vitest'
 import {QwenRealtimeVoiceInput} from './QwenRealtimeVoiceInput'
+import { clearVoiceCaptureContext, setVoiceQuestionCapture } from './voiceCaptureContext'
 import {claimVoiceCapture,getVoiceCaptureOwner,releaseVoiceCapture,resetVoiceCaptureCoordinatorForTests,subscribeVoiceCapture} from './voiceCaptureCoordinator'
 import type {QwenNativeRuntimeBridge,QwenNativeCapabilityProposal,QwenNativeToolReceipt} from './qwenNativeProtocol'
 import type {QwenRealtimeInputCapture} from './qwenRealtimeVoice'
@@ -263,3 +264,60 @@ it('stops the current Tutor playback even while the voice transport is unavailab
   expect(screen.getByText('语音还在连接，请稍后再试。')).toBeTruthy()
   expect(h.instances).toHaveLength(0)
 })
+
+it.each(['screen', 'keyboard'] as const)(
+  'cancels a waiting %s turn on question change before the real transport can arm a different prompt',
+  async source => {
+    const setQuestion = (id: string) => setVoiceQuestionCapture('session', 'child',
+      { kind: 'diagnostic', binding: { prompt_id: id, item_version: 'v1' } })
+    setQuestion('first')
+    render(<QwenRealtimeVoiceInput {...props(bridge())} />)
+    await advance()
+    const transport = h.instances[0]
+    // Use the real waiting/ready transitions with an audio sender double.
+    // Hold the post-playback quiet period until after the question changes.
+    const begin = vi.fn(() => true)
+    const finish = vi.fn(() => true)
+    const cancel = vi.fn()
+    transport.nativeSocketReady = true
+    transport.manualAudio = {
+      beginExplicitTurn: begin, finishExplicitTurn: finish, cancelExplicitTurn: cancel,
+      hasPendingWork: () => false, discardAutomaticCapture: vi.fn(), gateChanged: vi.fn(), pendingCount: () => 0,
+    }
+    const space = { key: ' ', code: 'Space' }
+    const start = () => source === 'screen' ? fireEvent.click(screen.getByTestId('realtime-talk')) : fireEvent.keyDown(window, space)
+    const stop = () => source === 'screen' ? fireEvent.click(screen.getByTestId('realtime-talk')) : fireEvent.keyUp(window, space)
+    const controls = screen.getByTestId('realtime-voice-controls')
+    try {
+      transport.explicitQuietUntil = performance.now() + 240
+      start()
+      expect(controls).toHaveAttribute('data-capture-state', 'waiting')
+      act(() => setQuestion('second'))
+      expect(controls).toHaveAttribute('data-capture-state', 'idle')
+      act(() => {
+        transport.explicitQuietUntil = 0
+        transport.advanceExplicitCapture()
+      })
+      if (source === 'keyboard') stop()
+      expect(begin).not.toHaveBeenCalled()
+      expect(finish).not.toHaveBeenCalled()
+      start()
+      expect(controls).toHaveAttribute('data-capture-state', 'ready')
+      expect(begin).toHaveBeenCalledTimes(1)
+      // Switching again after the recorder is armed must abandon those samples.
+      act(() => setQuestion('third'))
+      expect(controls).toHaveAttribute('data-capture-state', 'idle')
+      if (source === 'keyboard') stop()
+      expect(cancel).toHaveBeenCalledTimes(2)
+      expect(finish).not.toHaveBeenCalled()
+      start()
+      expect(controls).toHaveAttribute('data-capture-state', 'ready')
+      stop()
+      expect(finish).toHaveBeenCalledTimes(1)
+      expect(controls).toHaveAttribute('data-capture-state', 'idle')
+    } finally {
+      transport.manualAudio = null
+      act(() => clearVoiceCaptureContext('session'))
+    }
+  },
+)

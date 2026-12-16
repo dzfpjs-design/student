@@ -7,6 +7,7 @@ vi.mock('./SessionWorkspace', () => ({ SessionWorkspace: (props: NonNullable<typ
 vi.mock('./ParentCenter', () => ({ ParentCenter: () => { const [draft,setDraft]=useState('');return <div>家长操作区<input aria-label="合成未提交草稿" value={draft} onChange={e=>setDraft(e.target.value)}/></div> } }))
 vi.mock('./DeviceAvailabilityStrip', () => ({ DeviceAvailabilityStrip: () => null }))
 import { App } from './App'
+import { installedTrial, readyTrialConfig, trialDesktop } from './test/installedTrial'
 import { localApi, resetRuntimeCache } from './api'
 import { prepareProfileSwitch } from './profileSwitchHandoff'
 const old = { status: 'ready' as const, localApiUrl: 'http://127.0.0.1:19021', sessionToken: 'PUBLIC-A' }
@@ -20,18 +21,23 @@ beforeEach(() => { localStorage.clear(); resetRuntimeCache(); leaf.mounts = []; 
 afterEach(() => { cleanup(); delete window.desktop; resetRuntimeCache(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 async function fixture(replaceActive = false, holdWorkspace = false) {
   let releaseWorkspace!:()=>void, recoveryRead=false
-  let current = old, ipcCalls = 0, openParent!: () => void, release!: (value: typeof fresh) => void
+  let current = old, pendingProbe = false, recoveryReads = 0, openParent!: () => void, release!: (value: typeof fresh) => void
   const reads: string[] = []
-  window.desktop = { getRuntimeConfig: vi.fn(() => {
-    if (++ipcCalls === 2) return new Promise<typeof fresh>(resolve => { release = resolve })
+  window.desktop = { ...trialDesktop, getRuntimeConfig: vi.fn(() => {
+    // Rotation-banner checks also read the runtime at startup. Only hold
+    // the identity probe triggered by the failed business request.
+    if (pendingProbe) {
+      pendingProbe = false; recoveryReads++
+      return new Promise<typeof fresh>(resolve => { release = resolve })
+    }
     return Promise.resolve(current)
   }), onOpenParentCenter: (callback: () => void) => { openParent = callback; return () => {} } } as unknown as Window['desktop']
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     const { pathname: path, port } = new URL(url)
-    if (path === '/v1/parent/status') throw new TypeError('PUBLIC_SYNTHETIC_OFFLINE')
+    if (path === '/v1/parent/status') { pendingProbe = true; throw new TypeError('PUBLIC_SYNTHETIC_OFFLINE') }
     if (path === '/v1/bootstrap') return response({ children: [a, b], active_session: replaceActive && port === '19022' ? foreign : original,
-      devices: [], model: { configured: false }, privacy_paused: false })
-    if (path === '/v1/install-setup/status') return response({})
+      devices: [], ...readyTrialConfig })
+    if (path === '/v1/install-setup/status') return response(installedTrial(2))
     if(path === '/v1/sessions/'+original.session_id+'/switch-child')return response(foreign)
     if(path === '/v1/sessions/'+original.session_id+'/observation/pause')return response(original)
     if (path === '/v1/sessions/' + original.session_id) { reads.push(port + ':original'); if(port==='19022'&&holdWorkspace){recoveryRead=true;return new Promise<Response>(resolve=>{releaseWorkspace=()=>resolve(response({session:original}))})} return response({ session: original }) }
@@ -41,7 +47,7 @@ async function fixture(replaceActive = false, holdWorkspace = false) {
   render(<App />)
   await screen.findByText('学习区:' + original.session_id + ':' + a.child_id)
   const failure = localApi.parentStatus().catch(error => error)
-  await waitFor(() => expect(ipcCalls).toBe(2))
+  await waitFor(() => expect(recoveryReads).toBe(1))
   return { reads, recoveryRead:()=>recoveryRead, releaseWorkspace:()=>releaseWorkspace(), openParent: () => openParent(), finish: async () => {
     await act(async () => { current = fresh; release(fresh); await failure; await new Promise(resolve => setTimeout(resolve, 0)) })
   } }

@@ -250,19 +250,9 @@ class ModelGateway:
             try:
                 result = await self._complete_endpoint(endpoint, request, started)
                 if request.request_type in {"atomic_knowledge_extraction", "agent_plan"} and not self._is_json_object(result.content):
-                    last_error = ModelResponseError("MODEL_INVALID_JSON", fallback_eligible=True,
+                    raise ModelResponseError("MODEL_INVALID_JSON", fallback_eligible=True,
                         response_received=True, prompt_tokens=result.prompt_tokens,
                         completion_tokens=result.completion_tokens, latency_ms=result.latency_ms)
-                    if endpoint_index == len(endpoints) - 1:
-                        raise last_error
-                    discarded_response_received = True
-                    discarded_prompt_known |= last_error.prompt_tokens is not None
-                    discarded_completion_known |= last_error.completion_tokens is not None
-                    discarded_prompt_tokens += last_error.prompt_tokens or 0
-                    discarded_completion_tokens += last_error.completion_tokens or 0
-                    if self.runtime_policy:
-                        self.runtime_policy.record_failure(endpoint.provider, endpoint.model, last_error.code)
-                    continue
                 if self.runtime_policy:
                     self.runtime_policy.record_success(endpoint.provider, endpoint.model)
                 return ModelResult(
@@ -270,8 +260,10 @@ class ModelGateway:
                     provider=result.provider,
                     model=result.model,
                     latency_ms=result.latency_ms,
-                    prompt_tokens=(result.prompt_tokens or 0) + discarded_prompt_tokens,
-                    completion_tokens=(result.completion_tokens or 0) + discarded_completion_tokens,
+                    prompt_tokens=((result.prompt_tokens or 0) + discarded_prompt_tokens
+                                   if result.prompt_tokens is not None or discarded_prompt_known else None),
+                    completion_tokens=((result.completion_tokens or 0) + discarded_completion_tokens
+                                       if result.completion_tokens is not None or discarded_completion_known else None),
                     fallback_used=(not self._is_explanation_endpoint(endpoint, request.request_type) and endpoint != (
                         self._endpoints()[0] if request.request_type in MISTAKE_REASONING_TYPES else configured_endpoints[0])),
                     scorer_provenance=result.scorer_provenance,
@@ -290,6 +282,13 @@ class ModelGateway:
                 last_error = error
                 if not error.fallback_eligible or endpoint_index == len(endpoints) - 1:
                     raise
+                # At this point error contains the running total, including
+                # malformed / empty replies discarded on previous routes.
+                discarded_response_received = error.response_received
+                discarded_prompt_known = error.prompt_tokens is not None
+                discarded_completion_known = error.completion_tokens is not None
+                discarded_prompt_tokens = error.prompt_tokens or 0
+                discarded_completion_tokens = error.completion_tokens or 0
         raise last_error or ModelResponseError("MODEL_REQUEST_FAILED")
 
     @staticmethod
@@ -299,7 +298,7 @@ class ModelGateway:
             value = value.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         try:
             return isinstance(json.loads(value), dict)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return False
 
     def independent_provider(self, excluded_provider: str) -> tuple[str, str] | None:
@@ -481,32 +480,48 @@ class ModelGateway:
                     # pay-as-you-go endpoint may serve the same Qwen model.
                     raise ModelResponseError(f"MODEL_HTTP_{response.status_code}", fallback_eligible=True)
                 response.raise_for_status()
-                payload: dict[str, Any] = response.json()
+                # A 2xx response may consume tokens even with no usable choice.
+                # Keep only validated counters, never the discarded response.
+                try:
+                    payload = response.json()
+                except (ValueError, RecursionError):
+                    payload = None
                 if not isinstance(payload, dict):
-                    raise ValueError('invalid response envelope')
-                if not self.settings.accepts_reported_model(payload.get('model')):
-                    usage = payload['usage'] if isinstance(payload.get('usage'), dict) else {}
-                    raise ModelResponseError('MODEL_REPORTED_IDENTITY_MISMATCH', response_received=True,
-                        prompt_tokens=usage.get('prompt_tokens'), completion_tokens=usage.get('completion_tokens'),
+                    raise ModelResponseError("MODEL_INVALID_RESPONSE", fallback_eligible=True,
+                        response_received=True, latency_ms=round((monotonic() - started) * 1000))
+                usage = payload["usage"] if isinstance(payload.get("usage"), dict) else {}
+                prompt_tokens = _usage_count(usage.get("prompt_tokens"))
+                completion_tokens = _usage_count(usage.get("completion_tokens"))
+
+                def bad_reply(code, *, allow_fallback=False):
+                    return ModelResponseError(code, fallback_eligible=allow_fallback, response_received=True,
+                        prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
                         latency_ms=round((monotonic() - started) * 1000))
-                finish_reason = payload['choices'][0].get('finish_reason')
-                if (request_type in REASONING_TUTOR_REQUEST_TYPES or request_type in MISTAKE_LEARNING_OUTPUT_LIMITS or request_type in {'learning_outcome_evaluation', 'agent_plan'}) and finish_reason not in {None, 'stop'}:
-                    usage = payload.get('usage') or {}
-                    code = 'MODEL_OUTPUT_TRUNCATED' if finish_reason == 'length' else 'MODEL_OUTPUT_TERMINATED'
-                    raise ModelResponseError(code, response_received=True,
-                        prompt_tokens=usage.get('prompt_tokens'), completion_tokens=usage.get('completion_tokens'),
-                        latency_ms=round((monotonic() - started) * 1000))
-                content = payload["choices"][0]["message"]["content"]
+
+                if not self.settings.accepts_reported_model(payload.get("model")):
+                    raise bad_reply("MODEL_REPORTED_IDENTITY_MISMATCH")
+                choices = payload.get("choices")
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    raise bad_reply("MODEL_INVALID_RESPONSE", allow_fallback=True)
+                choice = choices[0]
+                finish_reason = choice.get("finish_reason")
+                if finish_reason is not None and not isinstance(finish_reason, str):
+                    raise bad_reply("MODEL_INVALID_RESPONSE", allow_fallback=True)
+                if (request_type in REASONING_TUTOR_REQUEST_TYPES or request_type in MISTAKE_LEARNING_OUTPUT_LIMITS
+                        or request_type in {"learning_outcome_evaluation", "agent_plan"}) and finish_reason not in {None, "stop"}:
+                    raise bad_reply("MODEL_OUTPUT_TRUNCATED" if finish_reason == "length" else "MODEL_OUTPUT_TERMINATED")
+                if not isinstance(choice.get("message"), dict) or "content" not in choice["message"]:
+                    raise bad_reply("MODEL_INVALID_RESPONSE", allow_fallback=True)
+                content = choice["message"]["content"]
                 if not isinstance(content, str) or not content.strip():
-                    raise ModelResponseError("MODEL_EMPTY_RESPONSE", fallback_eligible=True)
-                usage = payload.get("usage") or {}
+                    raise bad_reply("MODEL_EMPTY_RESPONSE", allow_fallback=True)
                 return ModelResult(
                     content=content.strip(),
                     provider=endpoint.provider,
                     model=endpoint.model,
                     latency_ms=round((monotonic() - started) * 1000),
-                    prompt_tokens=usage.get("prompt_tokens"),
-                    completion_tokens=usage.get("completion_tokens"),
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
                     scorer_provenance={**scorer_provenance,
                         "reported_model": _reported_identifier(payload.get("model")),
                         "provider_system_fingerprint": _reported_identifier(payload.get("system_fingerprint"))},
@@ -639,6 +654,11 @@ class ModelNotConfiguredError(Exception):
     pass
 
 
+def _usage_count(value: object) -> int | None:
+    # Booleans, numeric strings and out-of-range values are not counters.
+    return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
+
+
 class ModelResponseError(Exception):
     def __init__(self, code: str, fallback_eligible: bool = False, *, response_received: bool = False,
                  prompt_tokens: int | None = None, completion_tokens: int | None = None,
@@ -648,8 +668,8 @@ class ModelResponseError(Exception):
         self.fallback_eligible = fallback_eligible
         self.response_received = response_received
         # Keep only provider accounting, never failed content or reasoning.
-        self.prompt_tokens = prompt_tokens if type(prompt_tokens) is int and prompt_tokens >= 0 else None
-        self.completion_tokens = completion_tokens if type(completion_tokens) is int and completion_tokens >= 0 else None
+        self.prompt_tokens = _usage_count(prompt_tokens)
+        self.completion_tokens = _usage_count(completion_tokens)
         self.latency_ms = latency_ms if type(latency_ms) is int and latency_ms >= 0 else None
 
 

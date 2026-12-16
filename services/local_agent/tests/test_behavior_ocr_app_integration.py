@@ -68,12 +68,12 @@ def parent_headers(client: TestClient) -> dict[str, str]:
     return {"X-HSC-Parent": response.json()["parent_token"]}
 
 
-def historical_behavior_session(client: TestClient, child_id: str, session_id: str, at: str) -> None:
-    """A real owned historical source row; no learning completion or score is seeded."""
+def behavior_session(client: TestClient, child_id: str, session_id: str, at: str, *, active=True) -> None:
+    """A real owned source row. Only live sessions may originate new suggestions."""
     with client.app.state.behavior_model.database.connect() as connection:
         connection.execute("""INSERT INTO daily_session(session_id,child_id,status,state,
-            started_at,last_checkpoint_at,client_action_id) VALUES(?,?,'completed','idle',?,?,?)""",
-            (session_id,child_id,at,at,'historical-'+session_id))
+            started_at,last_checkpoint_at,client_action_id) VALUES(?,?,?,?,?,?,?)""",
+            (session_id,child_id,'active' if active else 'completed','study' if active else 'idle',at,at,'historical-'+session_id))
         connection.commit()
 
 
@@ -348,8 +348,8 @@ def test_parent_can_retract_only_own_local_observation_and_restart_keeps_evidenc
     with client_for(tmp_path) as client:
         headers = parent_headers(client)
         model = client.app.state.behavior_model
-        historical_behavior_session(client, "child-junior-3", "session-a", "2026-08-28T10:00:00Z")
-        historical_behavior_session(client, "child-primary-4", "session-b", "2026-08-28T10:00:00Z")
+        behavior_session(client, "child-junior-3", "session-a", "2026-08-28T10:00:00Z")
+        behavior_session(client, "child-primary-4", "session-b", "2026-08-28T10:00:00Z", active=False)
         model.ingest(ObservableEvent(event_id="vision-junior", child_id="child-junior-3", session_id="session-a", occurred_at="2026-08-28T10:00:00Z", event_type="work.stall", source="local_vision", confidence=.95))
         model.ingest(ObservableEvent(event_id="vision-primary", child_id="child-primary-4", session_id="session-b", occurred_at="2026-08-28T10:00:00Z", event_type="work.stall", source="local_vision", confidence=.8))
         state = model.replay("child-junior-3")["states"][0]
@@ -434,7 +434,7 @@ def test_managed_behavior_records_follow_backup_restore_and_child_deletion(tmp_p
 def test_parent_behavior_personalization_is_authorized_isolated_and_resettable(tmp_path: Path) -> None:
     with client_for(tmp_path) as client:
         model = client.app.state.behavior_model
-        historical_behavior_session(client, "child-junior-3", "session-a", "2025-08-28T10:00:00Z")
+        behavior_session(client, "child-junior-3", "session-a", "2025-08-28T10:00:00Z")
         model.ingest(ObservableEvent(event_id="personalization-state", child_id="child-junior-3", session_id="session-a", occurred_at="2025-08-28T10:00:00Z", event_type="work.stall", source="local_vision", confidence=.95))
         decision = model.decide_intervention("child-junior-3", "session-a", "2025-08-28T10:01:00Z")
         model.record_feedback(decision["intervention_id"], False, "2025-08-28T10:02:00Z")
@@ -531,12 +531,15 @@ def test_main_behavior_flow_persists_plan_child_correction_and_intervention_acro
 
 def test_global_behavior_feedback_and_effect_are_bound_to_the_current_session_child(tmp_path: Path) -> None:
     with client_for(tmp_path) as client:
-        session_id, _ = to_study(client, "bound-feedback")
         model = client.app.state.behavior_model
-        historical_behavior_session(client, "child-primary-4", "primary-source-session", datetime.now(timezone.utc).isoformat())
+        behavior_session(client, "child-primary-4", "primary-source-session", datetime.now(timezone.utc).isoformat())
         model.ingest(ObservableEvent(event_id="other-child-prompt", child_id="child-primary-4", session_id="primary-source-session", occurred_at=datetime.now(timezone.utc).isoformat(), event_type="work.stall", source="local_vision", confidence=.95))
         decision = model.decide_intervention("child-primary-4", "primary-source-session", datetime.now(timezone.utc).isoformat())
         assert decision["status"] == "suggested"
+        with model.database.connect() as c:
+            c.execute("UPDATE daily_session SET status='completed', state='idle' WHERE session_id='primary-source-session'")
+            c.commit()
+        session_id, _ = to_study(client, "bound-feedback")
         forged_feedback = client.post(f"/v1/behavior/interventions/{decision['intervention_id']}/feedback", json={"session_id": session_id, "accepted": True, "client_action_id": "bound-feedback-action-001"})
         forged_effect = client.post(f"/v1/behavior/interventions/{decision['intervention_id']}/effect", json={"session_id": session_id, "outcome_state": "writing", "probability": .8, "client_action_id": "bound-effect-action-001"})
     assert forged_feedback.status_code == 404

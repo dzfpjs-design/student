@@ -1,3 +1,4 @@
+import { watchPublicReply } from './publicReplyLifetime'
 import { type CompanionSpeechOptions, type CompanionSpeechResult, type TtsProvider } from './companionVoice'
 import { queueManagedReply, cancelLocalSpeech } from './LocalInputs'
 import { bindPublicReplyProviderMetadata } from './managedPlaybackSourceMetadata'
@@ -13,35 +14,66 @@ export async function playPublicReply(source: PublicReplySpeechSource, message: 
   const { openPublicReplySpeech, generatePublicReplySpeech, settlePublicReplySpeech,
     cancelPublicReplySpeech, onPublicReplySpeechRetired } = bridge
   if (options.isCurrent?.() === false) return 'handled'
-  let opened
-  try { opened = await openPublicReplySpeech(source) }
-  catch { onResult('unconfirmed'); options.onNotDelivered?.('unavailable'); return 'handled' }
-  if (opened.status === 'unavailable') return 'unavailable'
-  if (opened.status === 'unconfirmed') { onResult('unconfirmed'); options.onNotDelivered?.('unavailable'); return 'handled' }
-  const leaseId = opened.leaseId, speechKey = `runtime-public-${source.agentTurnId}`
-  let retired = false, settled = false, receiptTail = Promise.resolve()
-  const unsubscribe = onPublicReplySpeechRetired(id => {
-    if (id !== leaseId || settled) return
-    retired = true; cancelLocalSpeech(speechKey)
+  let retired = false, settled = false, generated = false, started = false
+  let cancelQueued: (() => void) | undefined
+  const unwatch = watchPublicReply(source, () => {
+    retired = true
+    cancelQueued?.()
   })
   const current = () => !retired && (options.isCurrent?.() ?? true)
-  const cancel = () => { void cancelPublicReplySpeech(leaseId).catch(() => undefined) }
+  const abandon = (interrupted: boolean) => {
+    onResult(interrupted ? 'interrupted' : 'unconfirmed')
+    options.onNotDelivered?.(interrupted ? 'cancelled' : 'unavailable')
+  }
+  let opened
+  try { opened = await openPublicReplySpeech(source) }
+  catch { unwatch(); abandon(!current()); return 'handled' }
+  if (!current()) {
+    unwatch()
+    if (opened.status === 'eligible') void cancelPublicReplySpeech(opened.leaseId).catch(() => undefined)
+    abandon(true)
+    return 'handled'
+  }
+  if (opened.status !== 'eligible') {
+    unwatch()
+    if (opened.status === 'unavailable') return 'unavailable'
+    abandon(false)
+    return 'handled'
+  }
+  const leaseId = opened.leaseId, speechKey = `runtime-public-${source.agentTurnId}`
+  let cancelled = false, receiptTail = Promise.resolve()
+  const cancel = () => {
+    if (cancelled) return
+    cancelled = true
+    void cancelPublicReplySpeech(leaseId).catch(() => undefined)
+  }
   const finish = (event: 'rendered' | 'interrupted' | 'unconfirmed') => {
     if (settled) return
-    settled = true; unsubscribe()
-    if (event !== 'rendered') retired = true
+    settled = true; unsubscribe(); unwatch()
+    if (event !== 'rendered') {
+      retired = true
+      // Main cannot settle an ungenerated reservation. Retire it instead.
+      if (!generated && !started) { cancel(); abandon(event === 'interrupted'); return }
+    }
     receiptTail = receiptTail.then(() => settlePublicReplySpeech(leaseId, event))
     void receiptTail.then(() => {
       if (event === 'rendered' && current()) { onResult('managed'); options.onPlaybackEnd?.() }
-      else if (event !== 'rendered') {
-        onResult(event === 'interrupted' ? 'interrupted' : 'unconfirmed')
-        options.onNotDelivered?.(event === 'interrupted' ? 'cancelled' : 'unavailable')
-      }
-    }, () => { onResult('unconfirmed'); options.onNotDelivered?.('unavailable'); cancel() })
+      else if (event !== 'rendered') abandon(event === 'interrupted')
+    }, () => { abandon(false); cancel() })
   }
+  cancelQueued = () => {
+    if (settled) return
+    retired = true
+    finish('interrupted')
+    cancelLocalSpeech(speechKey)
+  }
+  const unsubscribe = onPublicReplySpeechRetired(id => {
+    if (id !== leaseId || settled) return
+    cancelled = true
+    cancelQueued?.()
+  })
   const provider: TtsProvider = { id: 'runtime-public-qwen-reply', isProductionVoice: true,
     async *stream(request) {
-      let generated = false
       // After samples arrive, the arbiter's cancellation receipt owns the
       // terminal event. Retiring main first would turn a known interruption
       // into an unknown attempt and race that receipt.
@@ -63,17 +95,22 @@ export async function playPublicReply(source: PublicReplySpeechSource, message: 
       } finally { request.signal.removeEventListener('abort', aborted) }
     },
   }
-  if (!current()) { unsubscribe(); cancel(); return 'handled' }
   bindPublicReplyProviderMetadata(provider, { mainLeaseId: leaseId, sessionId: source.sessionId, childId: source.childId, agentTurnId: source.agentTurnId, speechKey })
   const result = await queueManagedReply(provider, message, source.sessionId, () => {
-    if (!current() || settled) return
+    if (!current() || settled || started) return
+    started = true
     receiptTail = receiptTail.then(() => settlePublicReplySpeech(leaseId, 'started'))
     // A lost started acknowledgment prevents an ended acknowledgment; no replay.
-    void receiptTail.catch(() => { retired = true; cancelLocalSpeech(speechKey); cancel(); onResult('unconfirmed') })
+    void receiptTail.catch(() => { if (!settled) { finish('unconfirmed'); cancelLocalSpeech(speechKey) } })
     onStarted?.()
   }, { ...options, localOnly: false, managedVoiceRequired: true, speechKey, isCurrent: current,
-    onPlaybackEnd: () => {onNativeEnd?.();finish('rendered')},
-    onNotDelivered: reason => finish(reason === 'cancelled' || reason === 'superseded' ? 'interrupted' : 'unconfirmed') })
-  if (result !== 'managed' && !settled) { unsubscribe(); cancel(); finish('unconfirmed') }
+    onPlaybackEnd: () => {
+      if (settled) return
+      if (!current()) { finish('interrupted'); return }
+      finish('rendered')
+      onNativeEnd?.()
+    },
+    onNotDelivered: reason => finish(reason === 'cancelled' || reason === 'superseded' ? 'interrupted' : 'unconfirmed') }).catch(() => 'text_only' as const)
+  if (result !== 'managed' && !settled) finish('unconfirmed')
   return 'handled'
 }

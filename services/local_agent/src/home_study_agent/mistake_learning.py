@@ -16,7 +16,10 @@ from time import monotonic
 
 from .cloud_privacy import sanitize_cloud_text
 from .config import validate_tutor_explanation_url, validate_tutor_explanation_model
-from .mistake_graph_study import (cloud_targets, independent_practice_proof, independently_sourced_practice, practice_graph_is_stale, practice_graph_target,
+from .tutor_independent_reply import _current_help_disclosure
+from .mistake_graph_study import (cloud_targets, independent_correct, practice_answer_proof, practice_answers,
+                                 independent_practice_proof, independently_sourced_practice,
+                                 practice_graph_is_stale, practice_graph_target,
                                  prerequisite_checks, reviewed_graph_subject, review_targets, study_targets)
 from .mistake_graph_semantic import SEMANTIC_INSTRUCTION, parse_semantic_assessments
 from .model_gateway import ModelRequest
@@ -972,6 +975,9 @@ class MistakeLearningService:
                     'request_hash': request_hash, 'modality': modality, 'artifact_id': artifact_id,
                     'voice_input_id': voice_input_id, 'utterance': utterance, 'guard': guard}
             answer = self._original_review_input(c, work)
+            # An OCR page may include a story about a parent. Only a spoken
+            # disclosure about this attempt can shorten the child's next check.
+            work['reported_help'] = modality == 'voice' and bool(answer and _current_help_disclosure({'1': answer}))
             if answer:
                 result, basis = prepare_grade(c, child_id, session_id, mid, source['question'], answer, modality)
             else:
@@ -1026,6 +1032,8 @@ class MistakeLearningService:
 
     def _record_original_review(self, c, work, grade, *, metadata=None):
         judgement, feedback, hint = grade
+        if judgement == 'correct' and work['reported_help']:
+            feedback = '这次答案对了。明天再试一次，看看不用提示能做到哪一步。'
         mid, child_id, session_id = work['mid'], work['child_id'], work['session_id']
         revision, action = work['source_revision'], work['client_action_id']
         now = _now()
@@ -1041,7 +1049,7 @@ class MistakeLearningService:
             graph = self._current_graph(c,row)
             analysis = analysis_for_graph(row, graph, _tutor_route_identity(self.gateway))
             targets, _ = review_targets(c, row, graph, _hash(graph) if graph else None, analysis)
-            days = 1 if targets and targets[0]['kind'] == 'prerequisite' else 2
+            days = 1 if work['reported_help'] or (targets and targets[0]['kind'] == 'prerequisite') else 2
             next_review_at = (datetime.fromisoformat(now) + timedelta(days=days)).isoformat() if judgement == 'correct' else now
             c.execute('''INSERT INTO mistake_learning_original_review(mistake_id,child_id,source_revision,session_id,
                 client_action_id,judgement,artifact_id,voice_input_id,result_json,next_review_at,created_at)
@@ -1546,6 +1554,13 @@ class MistakeLearningService:
                     if operation == 'analyze':
                         analysis_key = self._analysis_context_key(semantic_graph)
                     metadata['graph_semantic_verified'] = True
+                if operation == 'answer':
+                    # The scheduler reads the same verified evidence as future lessons. This
+                    # receipt remains private to this transaction until the full view commits.
+                    metadata['practice_answer_proof'] = practice_answer_proof(
+                        item, client_action_id, session_id, utterance, parsed, item['attempts']+1)
+                    c.execute('UPDATE mistake_learning_action SET status="completed",provider_json=? WHERE client_action_id=?',
+                              (_json(metadata), client_action_id))
                 self._persist(c, operation, mid, child_id, session_id, client_action_id, parsed, item, count, style, original_review)
                 if tracked_coach:
                     origin = _coach_origin_proof(c,child_id,mid,source_revision,session_id,client_action_id,coach_graph_sha)
@@ -2049,22 +2064,33 @@ class MistakeLearningService:
             text = value['text'] if operation == 'coach' else value['feedback']+'\n'+value['explanation']
             c.execute('INSERT INTO mistake_learning_turn VALUES(?,?,?,?,?,?,?,?,?,?,?)', (str(uuid4()), mid, child_id, row['source_revision'], session_id, action, 'assistant', 'coach' if operation == 'coach' else 'feedback', text, item['practice_item_id'] if item else None, now))
             if operation == 'coach':
-                if item: c.execute('UPDATE mistake_learning_item SET help_count=help_count+1 WHERE practice_item_id=?', (item['practice_item_id'],))
+                # A follow-up explanation cannot change the support present
+                # when a graded answer was submitted, or invalidate its receipt.
+                after_answer = bool(item and item['answered_at'])
+                if item and not after_answer:
+                    c.execute('UPDATE mistake_learning_item SET help_count=help_count+1 WHERE practice_item_id=? AND answered_at IS NULL',
+                              (item['practice_item_id'],))
                 if 'variant' in value:
                     self._insert_practice_item(c, mid, child_id, row['source_revision'],
                         _coach_variant_batch(mid, row['source_revision']), 1, value['variant'], now)
-                if not original_review:
+                if not original_review and (not after_answer or row['needs_explanation']):
                     c.execute('UPDATE mistake_learning_state SET needs_explanation=0,fail_streak=0,interval_index=0,next_review_at=? WHERE mistake_id=?', ((datetime.now(timezone.utc)+timedelta(days=1)).isoformat(), mid))
             else:
-                if item['batch_id'] == _coach_variant_batch(mid, row['source_revision']):
-                    c.execute('UPDATE mistake_learning_item SET attempts=attempts+1,feedback_json=?,answered_at=? WHERE practice_item_id=? AND answered_at IS NULL',
-                              (_json(value), now if value['judgement'] != 'uncertain' else None, item['practice_item_id']))
+                uncertain = value['judgement'] == 'uncertain'
+                c.execute('UPDATE mistake_learning_item SET attempts=attempts+1,feedback_json=?,answered_at=? WHERE practice_item_id=? AND answered_at IS NULL',
+                          (_json(value), None if uncertain else now, item['practice_item_id']))
+                if uncertain or item['batch_id'] == _coach_variant_batch(mid, row['source_revision']):
                     return
                 correct = value['judgement'] == 'correct'
                 failures = 0 if correct else row['fail_streak']+1
-                answered=c.execute('SELECT count(*) FROM mistake_learning_item WHERE batch_id=? AND answered_at IS NOT NULL',(row['batch_id'],)).fetchone()[0]
-                index = min(4, row['interval_index']+1) if correct and not item['help_count'] and answered+1>=row['target_count'] else row['interval_index'] if correct else max(0, row['interval_index']-1)
-                c.execute('UPDATE mistake_learning_item SET attempts=attempts+1,feedback_json=?,answered_at=? WHERE practice_item_id=? AND answered_at IS NULL', (_json(value), now if value['judgement'] != 'uncertain' else None, item['practice_item_id']))
+                answers = list(practice_answers(c, child_id, mistake_id=mid, batch_id=row['batch_id'], allow_standalone=True))
+                index = row['interval_index']
+                if not correct:
+                    index = max(0, index-1)
+                elif len(answers) == row['target_count'] and all(independent_correct(a) for a in answers):
+                    index = min(len(INTERVALS)-1, index+1)
+                elif not any(a['practice_item_id'] == item['practice_item_id'] and independent_correct(a) for a in answers):
+                    index = 0
                 graph = self._current_graph(c,row)
                 analysis = analysis_for_graph(row, graph, _tutor_route_identity(self.gateway))
                 targets, _ = review_targets(c, row, graph, _hash(graph) if graph else None, analysis)

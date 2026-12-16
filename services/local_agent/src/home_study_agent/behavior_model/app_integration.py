@@ -101,7 +101,8 @@ class BehaviorAppIntegration:
         cooldown/frequency decision.  This adapter only checks gentle mode, a live
         task, and a child-initiated snooze before asking the model for a suggestion.
         """
-        if not analysis.get("prompt_candidate") or analysis.get("shadow", True):
+        if (analysis.get("prompt_candidate") is not True or analysis.get("observation_ready") is not True
+                or analysis.get("shadow") is not False):
             return False
         return self._session_allows_intervention(session_id, now, connection=connection)
 
@@ -114,22 +115,14 @@ class BehaviorAppIntegration:
         now = now or datetime.now(timezone.utc)
         with (self.database.connect() if connection is None else nullcontext(connection)) as connection:
             control = connection.execute(
-                """SELECT ds.snooze_until, fr.observation_mode
-                   FROM daily_session ds JOIN family_rule fr ON fr.child_id = ds.child_id
-                   WHERE ds.session_id = ?""", (session_id,),
+                """SELECT ds.child_id FROM daily_session ds
+                   JOIN family_rule fr ON fr.child_id = ds.child_id
+                   JOIN daily_plan dp ON dp.session_id = ds.session_id AND dp.child_id = ds.child_id
+                   JOIN plan_item pi ON dp.plan_id = pi.plan_id
+                   WHERE ds.session_id = ? AND ds.observation_status = 'enabled' AND fr.observation_mode = 'gentle'
+                     AND dp.status = 'active' AND pi.status = 'active' LIMIT 1""", (session_id,),
             ).fetchone()
-            active_item = connection.execute(
-                """SELECT pi.plan_item_id FROM plan_item pi JOIN daily_plan dp ON dp.plan_id = pi.plan_id
-                   WHERE dp.session_id = ? AND pi.status = 'active' LIMIT 1""", (session_id,),
-            ).fetchone()
-        if not control or control["observation_mode"] != "gentle" or not active_item:
-            return False
-        if control["snooze_until"]:
-            try:
-                return datetime.fromisoformat(control["snooze_until"]) <= now
-            except ValueError:
-                return False
-        return True
+            return bool(control and not self.service._prompt_block(connection, control["child_id"], session_id, now))
 
     def plan(self, session_id: str, event_type: str, client_action_id: str, payload: dict | None = None) -> dict:
         session = self._session(session_id)

@@ -1041,15 +1041,18 @@ class ChildModelService:
     def _specialized_progress(self, connection: sqlite3.Connection, child_id: str) -> list[dict[str, Any]]:
         if not self._table_exists(connection, "specialized_assessment_event"):
             return []
+        as_of = _utc_now().isoformat()
         rows = connection.execute(
-            """SELECT sae.track,sae.subject,sae.assessment_type,sae.score,sae.max_score,
+            """SELECT julianday(?) - julianday(sae.occurred_at) AS age_days,
+                      sae.child_id,sae.client_action_id,sae.track,sae.subject,sae.assessment_type,sae.score,sae.max_score,
                       sae.domain_results_json,sae.occurred_at,sae.source_ref
                FROM specialized_assessment_event sae
-               WHERE sae.child_id=? AND sae.occurred_at=(
-                 SELECT MAX(latest.occurred_at) FROM specialized_assessment_event latest
+               WHERE sae.child_id=? AND julianday(sae.occurred_at)=(
+                 SELECT MAX(julianday(latest.occurred_at)) FROM specialized_assessment_event latest
                  WHERE latest.child_id=sae.child_id AND latest.track=sae.track
+                   AND julianday(latest.occurred_at)<=julianday(?)
                ) ORDER BY sae.track""",
-            (child_id,),
+            (as_of, child_id, as_of),
         ).fetchall()
         result = []
         for row in rows:
@@ -1057,8 +1060,23 @@ class ChildModelService:
                 domains = json.loads(row["domain_results_json"])
             except (TypeError, json.JSONDecodeError):
                 domains = {}
-            guided = row["assessment_type"].startswith("guided_")
-            if guided:
+            score, maximum = row["score"], row["max_score"]
+            evidence_status = "parent_reported_reference"
+            weak_threshold = .55
+            if row["client_action_id"].startswith("exam-assessment:"):
+                from .exam_simulation import ExamSimulationService
+                from .specialized_program import REFERENCE_PLANNING_DAYS
+                # Never expose the immutable submission index as a live score.
+                # An original answer can be reviewed, corrected or withdrawn later.
+                exam = ExamSimulationService.current_assessment_result(connection, row)
+                expired = row["age_days"] > REFERENCE_PLANNING_DAYS
+                domains = exam["domain_results"] if exam and not expired else {}
+                score = exam["score"] if exam and not expired else None
+                maximum = exam["max_score"] if score is not None else None
+                weak_threshold = .60
+                evidence_status = ("expired_reference" if expired else
+                                   "current_exam_reference_only" if score is not None else "needs_verification")
+            elif row["assessment_type"].startswith("guided_"):
                 from .specialized_program import SpecializedProgramService
                 try:
                     current = SpecializedProgramService(self.database).guided_status(
@@ -1067,13 +1085,15 @@ class ChildModelService:
                                and current["track"] == row["track"] else {})
                 except (KeyError, ValueError):
                     domains = {}
+                score = maximum = None
+                evidence_status = "qualified_observations" if domains else "needs_verification"
             scores = [float(value) for value in domains.values() if isinstance(value, (int, float))]
             result.append({
                 "track": row["track"], "subject": row["subject"],
-                "assessment_type": row["assessment_type"], "score": None if guided else row["score"],
-                "max_score": None if guided else row["max_score"], "domain_count": len(scores),
-                "evidence_status": ("qualified_observations" if scores else "needs_verification") if guided else "parent_reported_reference",
-                "weak_domain_count": sum(value < .55 for value in scores),
+                "assessment_type": row["assessment_type"], "score": score,
+                "max_score": maximum, "domain_count": len(scores),
+                "evidence_status": evidence_status,
+                "weak_domain_count": sum(value < weak_threshold for value in scores),
                 "occurred_at": row["occurred_at"],
             })
         return result

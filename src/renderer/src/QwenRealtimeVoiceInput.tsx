@@ -1,3 +1,4 @@
+import { interruptPublicReplies } from './publicReplyLifetime'
 import { cancelExactLocalSpeech } from './LocalInputs'
 import { Mic, Square } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
@@ -22,6 +23,7 @@ import { matchWakeWord, shouldReturnToWakeStandby } from './wakeWordRuntime'
 import type { QwenNativeRuntimeBridge,QwenNativeLocalSafetyControl, QwenCurriculumTutorDispatch } from './qwenNativeProtocol'
 import { currentNativeRuntime } from './currentNativeRuntime'
 import { nativeVoiceOnsetContext } from './nativeVoiceOnsetContext'
+import { sameRealtimeInputCapture } from './realtimeInputCapture'
 import { mistakeLearningOnset } from './mistakeLearningVoice'
 import { privacyStopPending } from './deviceCommandReceipt'
 import { PLAYBACK_TAIL_FAILURE, protectedPlaybackBarrier } from './protectedPlaybackBarrier'
@@ -198,7 +200,7 @@ export function QwenRealtimeVoiceInput({
   onTurn: (utterance: string, capture?: QwenRealtimeInputCapture) => Promise<QwenRealtimeToolResult>
   onInputCompleted?: (utterance: string, capture?: QwenRealtimeInputCapture) => void
   onWorkspaceInput?: (utterance: string, capture: QwenRealtimeInputCapture, voiceInputId: string) => boolean
-  onCurriculumTutor?: (utterance: string, dispatch: QwenCurriculumTutorDispatch, isCurrent: () => boolean) => boolean
+  onCurriculumTutor?: (utterance: string, dispatch: QwenCurriculumTutorDispatch, isCurrent: () => boolean, signal: AbortSignal) => boolean
   localTutorPlayback?: boolean
   onStatus: (status: RealtimeVoiceStatus) => void
   onUserTranscript?: (text: string) => void
@@ -227,8 +229,8 @@ export function QwenRealtimeVoiceInput({
   controlsVisible.current = explicitControlsVisible
   const revealKeyboardControls = useRef(onKeyboardCaptureStart)
   revealKeyboardControls.current = onKeyboardCaptureStart
-  const refreshKeyboardScope = useRef<(() => void) | null>(null)
-  useLayoutEffect(() => { refreshKeyboardScope.current?.() }, [visibleLearningSource])
+  const refreshExplicitScope = useRef<(() => void) | null>(null)
+  useLayoutEffect(() => { refreshExplicitScope.current?.() }, [visibleLearningSource])
   useLayoutEffect(() => { explicitControls.current?.setMode(inputMode) }, [inputMode])
   useLayoutEffect(() => { if (!explicitControlsVisible) explicitControls.current?.cancel() }, [explicitControlsVisible])
   const manualRetry = useRef<(() => void) | null>(null)
@@ -307,8 +309,16 @@ export function QwenRealtimeVoiceInput({
     let replyGeneration = 0
     let connectionGeneration = 0
     const recoveryCancellations = new Set<() => void>()
+    let curriculum: { controller: AbortController; scope: ReturnType<typeof readLearningScope> } | null = null
+    const retireCurriculum = () => {
+      const previous = curriculum
+      curriculum = null
+      previous?.controller.abort()
+    }
     const invalidateReplies = (): void => {
       replyGeneration += 1
+      retireCurriculum()
+      if (session) interruptPublicReplies(playbackScope)
       for (const cancel of [...recoveryCancellations]) cancel()
     }
     const interruptExplicitPlayback = (): boolean => {
@@ -323,14 +333,35 @@ export function QwenRealtimeVoiceInput({
         if (!stoppedLocalPlayback && tail) protectedPlaybackBarrier.rollback(tail)
       }
       const stoppedTutorPresentation = handlers.current.onExplicitPlaybackInterrupt?.() === true
-      if (stoppedLocalPlayback || stoppedTutorPresentation) invalidateReplies()
+      // A reservation may still be awaiting main and have no local lease yet.
+      invalidateReplies()
       return stoppedLocalPlayback || stoppedTutorPresentation
     }
     let session: QwenRealtimeVoiceSession | null = null
     let explicitSource: ExplicitControlSource | null = null
     let explicitFinishing = false
+    // Both gestures belong to the question at the child's first press, even
+    // when the sender must wait for playback to stop before it can record.
+    const readInputContext = () => {
+      const mistake = mistakeLearningOnset(sessionId, childId)
+      if (mistake) return {sessionId, reference: {child_id:childId, mistake_learning:mistake}, carryoverConfirmationId:null}
+      return handlers.current.visibleLearningSource ? nativeVoiceOnsetContext(sessionId, childId)
+        : {sessionId, reference: {child_id:childId}, carryoverConfirmationId:null}
+    }
+    const readLearningScope = () => ({
+      ...voiceCaptureScopeStamp(sessionId, childId),
+      learningVisible: handlers.current.visibleLearningSource,
+      mistake: JSON.stringify(mistakeLearningOnset(sessionId, childId)),
+    })
+    let explicitScope: ReturnType<typeof readLearningScope> | null = null
+    const sameScope = (scope: ReturnType<typeof readLearningScope> | null): boolean => {
+      if (!scope) return false
+      const now = readLearningScope()
+      return scope.value === now.value && scope.documentOwner === now.documentOwner
+        && scope.learningVisible === now.learningVisible && scope.mistake === now.mistake
+    }
     const updateExplicitCapture = (state: ExplicitCaptureState, detail?: string): void => {
-      if (state === 'idle') { explicitSource = null; explicitFinishing = false }
+      if (state === 'idle') { explicitSource = null; explicitScope = null; explicitFinishing = false }
       setExplicitCapture({ scope: conversationKey, state, source: explicitSource ?? undefined, detail })
     }
     authority.current=()=>session?.syncNativeAuthority()
@@ -846,7 +877,12 @@ export function QwenRealtimeVoiceInput({
         captureMetadata: {binding:()=>({owner:owner.current,sessionId,childId,generation,current:ownsConnection(),captureOwner:getVoiceCaptureOwner(),leaseId,deviceHash:metadataDeviceHash})},
         callbacks: {
           onExplicitVoiceCapture: (state, detail) => {
-            if (ownsConnection()) updateExplicitCapture(state, detail)
+            if (!ownsConnection()) return
+            if (state !== 'idle' && (!explicitSource || !sameScope(explicitScope))) {
+              session?.cancelExplicitVoiceTurn()
+              return
+            }
+            updateExplicitCapture(state, detail)
           },
           onExplicitVoiceInterrupt: () => {
             if (ownsConnection()) interruptExplicitPlayback()
@@ -854,14 +890,23 @@ export function QwenRealtimeVoiceInput({
           onWorkspaceInput: (text, capture, voiceId) => ownsConnection() && capture.source === 'accepted_onset'
             && capture.sessionId === sessionId && capture.reference.child_id === childId
             && handlers.current.onWorkspaceInput?.(text, capture, voiceId) === true,
-          onCurriculumTutor: (text, capture, dispatch, current) => ownsConnection() && capture.source === 'accepted_onset'
-            && capture.sessionId === sessionId && capture.reference.child_id === childId
-            && handlers.current.onCurriculumTutor?.(text, dispatch, () => ownsConnection() && current()) === true,
-          captureInputContext: () => {
-            const mistake = mistakeLearningOnset(sessionId,childId)
-            return mistake ? {sessionId,reference:{child_id:childId,mistake_learning:mistake},carryoverConfirmationId:null}
-              : handlers.current.visibleLearningSource?nativeVoiceOnsetContext(sessionId,childId):{sessionId,reference:{child_id:childId},carryoverConfirmationId:null}
+          onCurriculumTutor: (text, capture, dispatch, current) => {
+            if (capture.source !== 'accepted_onset' || capture.sessionId !== sessionId
+              || capture.reference.child_id !== childId || !nativeRuntimeCurrent() || !current()
+              || !handlers.current.onCurriculumTutor) return false
+            // Native admission already persisted this utterance. When the
+            // original topic changed, do not ask Tutor or create a second
+            // supplier response for the stale input.
+            if (!sameRealtimeInputCapture(capture, {...capture, ...readInputContext()})) return true
+            retireCurriculum()
+            const owner = { controller: new AbortController(), scope: readLearningScope() }
+            curriculum = owner
+            const valid = () => curriculum === owner && nativeRuntimeCurrent() && current() && sameScope(owner.scope)
+            const accepted = handlers.current.onCurriculumTutor(text, dispatch, valid, owner.controller.signal)
+            if (!accepted && curriculum === owner) retireCurriculum()
+            return accepted
           },
+          captureInputContext: readInputContext,
           onInputCompleted: (utterance, capture) => {
             const owned = ownsConnection()
             try {
@@ -1059,6 +1104,7 @@ export function QwenRealtimeVoiceInput({
         if (!session || retryExhausted) {
           return interruptWhileConnecting('语音还在连接，请稍后再试。')
         }
+        explicitScope = readLearningScope()
         explicitSource = source
         updateExplicitCapture('waiting')
         if (session.beginExplicitVoiceTurn()) {
@@ -1070,7 +1116,7 @@ export function QwenRealtimeVoiceInput({
       finish(source: ExplicitControlSource): void {
         if (source !== explicitSource || explicitFinishing) return
         explicitFinishing = true
-        if (stillAuthorized()) session?.finishExplicitVoiceTurn()
+        if (stillAuthorized() && sameScope(explicitScope)) session?.finishExplicitVoiceTurn()
         else controls.cancel()
       },
       cancel(): void {
@@ -1084,33 +1130,22 @@ export function QwenRealtimeVoiceInput({
       },
     }
     explicitControls.current = controls
-    const keyboardScope = () => ({ ...voiceCaptureScopeStamp(sessionId, childId), learningVisible: handlers.current.visibleLearningSource,
-      mistake: JSON.stringify(mistakeLearningOnset(sessionId, childId)) })
-    let pressedScope: ReturnType<typeof keyboardScope> | null = null
-    const sameKeyboardScope = (): boolean => {
-      if (!pressedScope) return false
-      const now = keyboardScope()
-      return pressedScope.value===now.value && pressedScope.documentOwner===now.documentOwner
-        && pressedScope.learningVisible===now.learningVisible && pressedScope.mistake===now.mistake
-    }
     const spaceBinding = registerAppSpaceVoice({ priority: APP_SPACE_VOICE_PRIORITY.focused,
       eligible: stillAuthorized,
-      begin: () => {
-        pressedScope = keyboardScope()
-        if (controls.begin('keyboard')) return true
-        pressedScope = null
-        return false
-      },
-      finish: () => {
-        if (sameKeyboardScope()) controls.finish('keyboard')
-        else if (explicitSource === 'keyboard') controls.cancel()
-        pressedScope = null
-      },
-      cancel: () => { pressedScope = null; if (explicitSource === 'keyboard') controls.cancel() } })
-    const verifyKeyboardScope = (): void => { if (pressedScope && !sameKeyboardScope()) spaceBinding.cancel() }
-    refreshKeyboardScope.current = verifyKeyboardScope
-    const unsubscribeKeyboardScope = subscribeVoiceCaptureContext(verifyKeyboardScope)
-    window.addEventListener('hsc-mistake-learning-surface', verifyKeyboardScope)
+      begin: () => controls.begin('keyboard'),
+      finish: () => controls.finish('keyboard'),
+      cancel: () => { if (explicitSource === 'keyboard') controls.cancel() } })
+    const verifyExplicitScope = (): void => {
+      if (curriculum && !sameScope(curriculum.scope)) retireCurriculum()
+      if (!explicitSource || sameScope(explicitScope)) return
+      if (explicitSource === 'keyboard') spaceBinding.cancel()
+      // A change can occur synchronously inside begin(), before the keyboard
+      // router owns the press. A screen gesture is never owned by that router.
+      controls.cancel()
+    }
+    refreshExplicitScope.current = verifyExplicitScope
+    const unsubscribeExplicitScope = subscribeVoiceCaptureContext(verifyExplicitScope)
+    window.addEventListener('hsc-mistake-learning-surface', verifyExplicitScope)
     const cancelScreen = (): void => { if (explicitSource === 'screen') controls.cancel() }
     const visibilityChange = (): void => { if (document.hidden) cancelScreen() }
     window.addEventListener('blur', cancelScreen)
@@ -1158,9 +1193,9 @@ export function QwenRealtimeVoiceInput({
       window.removeEventListener('hsc-stop-realtime-speech', interrupt)
       window.removeEventListener('hsc-privacy-pause', privacyPause)
       spaceBinding.unregister()
-      if (refreshKeyboardScope.current === verifyKeyboardScope) refreshKeyboardScope.current = null
-      unsubscribeKeyboardScope()
-      window.removeEventListener('hsc-mistake-learning-surface', verifyKeyboardScope)
+      if (refreshExplicitScope.current === verifyExplicitScope) refreshExplicitScope.current = null
+      unsubscribeExplicitScope()
+      window.removeEventListener('hsc-mistake-learning-surface', verifyExplicitScope)
       window.removeEventListener('blur', cancelScreen)
       document.removeEventListener('visibilitychange', visibilityChange)
       if (retryTimer !== null) window.clearTimeout(retryTimer)

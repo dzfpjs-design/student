@@ -12,7 +12,7 @@ const fixture=vi.hoisted(()=>({root:'',children:[] as any[]}))
 vi.mock('electron',()=>({app:{getVersion:()=> '0.1.4',isPackaged:false,getAppPath:()=>process.cwd(),getPath:()=>fixture.root}}))
 vi.mock('node:child_process',async()=>{const real=await vi.importActual<any>('node:child_process');return {...real,spawn:(_exe:string,args:string[],options:any)=>{
  const port=Number(args[args.indexOf('--port')+1])
- const script=`const http=require('node:http');const server=http.createServer((req,res)=>{res.writeHead(req.url==='/v1/runtime/shutdown'?202:200);res.end('{"build_component":"home-study-local-agent","build_version":"0.1.4"}');if(req.url==='/v1/runtime/shutdown'){server.closeAllConnections();server.close(()=>process.exit(0))}}).listen(${port},'127.0.0.1');`
+ const script=`const http=require('node:http');const server=http.createServer((req,res)=>{res.writeHead(req.url==='/v1/runtime/shutdown'?202:200);res.end('{"build_component":"home-study-local-agent","build_version":"0.1.4","status":"ok"}');if(req.url==='/v1/runtime/shutdown'){server.closeAllConnections();server.close(()=>process.exit(0))}}).listen(${port},'127.0.0.1');`
  const child=real.spawn(process.execPath,['-e',script],options);child.once('exit',(code:number,signal:string|null)=>{child.originalExit={code,signal}});child.once('close',(code:number,signal:string|null)=>{child.originalClose={code,signal}});fixture.children.push(child);return child
 }}})
 import {LocalServiceManager} from './local-service'

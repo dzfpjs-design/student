@@ -273,11 +273,12 @@ def consulted_sources_current(c, child_id, envelope):
 
 
 def _checked_by_variant(c, row):
+    from .mistake_graph_study import independent_correct, practice_answers
     if not c.execute("SELECT 1 FROM sqlite_master WHERE name='mistake_learning_item'").fetchone():
         return False
     # The host binds one concrete reviewed variant to this exact step. A general
     # correct notebook response, or a note merely consulted as context, cannot settle it.
-    candidates = c.execute("""SELECT a.*, i.answered_at, i.feedback_json FROM mistake_learning_action a
+    candidates = c.execute("""SELECT a.*, i.practice_item_id FROM mistake_learning_action a
         JOIN mistake_learning_item i ON i.practice_item_id=json_extract(a.provider_json,'$.teaching_note_practice_item_id')
         AND i.child_id=a.child_id AND i.mistake_id=a.mistake_id AND i.source_revision=a.source_revision
         WHERE a.child_id=? AND a.operation='coach' AND a.status='completed' AND i.answered_at IS NOT NULL
@@ -291,7 +292,8 @@ def _checked_by_variant(c, row):
             source = _source(c, row['child_id'], candidate['session_id'], row['subject'], 'mistake', candidate['client_action_id'])
         except (ValueError, KeyError, TypeError):
             continue
-        if source:
+        if source and any(independent_correct(answer) for answer in practice_answers(
+                c, row['child_id'], mistake_id=candidate['mistake_id'], item_id=candidate['practice_item_id'])):
             return True
     return False
 

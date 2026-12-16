@@ -199,6 +199,23 @@ def reviewed_variants(case, *, duplicate_far=False):
         "review:" + r["candidate_id"])["diagnostic_item_id"] for r in supply.list(CHILD)["items"]}
 
 
+def test_cancelled_competition_transfer_is_not_fresh_or_independent(case):
+    from home_study_agent.diagnostic_prompt import DiagnosticPromptService
+    answer(case, baseline(case))
+    item = reviewed_variants(case)["near_transfer"]
+    case[3][0] += timedelta(minutes=1)
+    assert node(case)["next_action"]["diagnostic_item_id"] == item
+    prompts = DiagnosticPromptService(case[0])
+    shown = prompts.prepare(case[2], track="competition_math", preferred_item_id=item,
+                            client_action_id="shown-near")["prompt"]
+    prompts.cancel(case[2], prompt_id=shown['prompt_id'], item_version=shown['item_version'])
+    assert node(case)["next_action"]["execution_status"] == "blocked"
+    # A later correct solution is still practice, never an unseen transfer.
+    case[3][0] += timedelta(minutes=1)
+    answer(case, item)
+    assert node(case)["qualified_stage"] == "baseline"
+
+
 def chain(case):
     base = baseline(case)
     b = answer(case, base)

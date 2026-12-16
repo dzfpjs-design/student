@@ -93,7 +93,7 @@ function keyUp(event: KeyboardEvent): void {
   if (!held) return
   const binding = held
   held = null
-  if (winner() !== binding || !allowsTalk(event)) {
+  if (event.isComposing || event.key === 'Process' || winner() !== binding || !allowsTalk(event)) {
     cancel(binding)
     return
   }
@@ -117,7 +117,9 @@ function startListening(): void {
   if (listening) return
   listening = true
   window.addEventListener('keydown', keyDown)
-  window.addEventListener('keyup', keyUp)
+  // A child view can stop bubbling. A held microphone must still see its release.
+  window.addEventListener('keyup', keyUp, true)
+  window.addEventListener('compositionstart', cancelHeld, true)
   window.addEventListener('blur', leftAppWindow)
   window.addEventListener('focusin', focusChanged)
   window.addEventListener('hsc-privacy-pause', cancelHeld)
@@ -130,7 +132,8 @@ function stopListening(): void {
   consumedDown = false
   blurredDuringHold = false
   window.removeEventListener('keydown', keyDown)
-  window.removeEventListener('keyup', keyUp)
+  window.removeEventListener('keyup', keyUp, true)
+  window.removeEventListener('compositionstart', cancelHeld, true)
   window.removeEventListener('blur', leftAppWindow)
   window.removeEventListener('focusin', focusChanged)
   window.removeEventListener('hsc-privacy-pause', cancelHeld)

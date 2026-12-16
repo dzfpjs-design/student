@@ -46,7 +46,11 @@ def _previous_writing_exposure(c, child_id, item):
     # Reuse the existing exact-content/owned-review Tutor index and its receipt
     # quality rules, but do not age assistance into a never-seen writing task.
     from .learning_obligations import _question_catalog, _tutor_exposure_index
+    from .specialized_stages import cancelled_question_exposures
     catalog, identities = _question_catalog(c)
+    if any(seen == identity for seen, _, _ in cancelled_question_exposures(
+            c, child_id, identities, datetime.now(timezone.utc))):
+        return True
     exact, bound = _tutor_exposure_index(c, child_id, catalog, identities)
     return bool(bound.get(identity) or (not item.get('stimulus_text') and not item.get('stimulus_asset')
                 and exact.get(' '.join(item['prompt'].split()))))

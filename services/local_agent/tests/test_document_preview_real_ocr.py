@@ -45,6 +45,30 @@ def paper(*, first, desk_lamp=False):
     return base64.b64encode(data.getvalue()).decode()
 
 
+def test_high_quality_flicker_reread_on_dim_paper_is_readable_only_as_history(tmp_path):
+    page = Image.open(io.BytesIO(base64.b64decode(paper(first=True, desk_lamp=True))))
+    encoded = io.BytesIO()
+    page.save(encoded, format='JPEG', quality=94)
+    with client_for(tmp_path) as client:
+        root, db, generation = start_homework(client)
+        response = client.post(root + '/previews', json={
+            'image_base64': base64.b64encode(encoded.getvalue()).decode(), 'client_action_id': str(uuid4()),
+            'expected_generation': generation, 'expected_lease_id': 'preview-lease',
+            'expected_phase': 'homework_capture', 'history_only': True,
+        })
+        assert response.status_code == 200, response.status_code
+        result = response.json()
+        assert result['history_reason'] == 'fixed_flicker'
+        assert 'page_draft' not in result and 'cloud_vision_fallback' not in result
+        assert 'equivalent fractions' in result['text'].lower()
+        assert 'change in volume' not in result['text'].lower()
+        with db.connect() as c:
+            assert c.execute('SELECT count(*) FROM capture_artifact').fetchone()[0] == 0
+            assert c.execute('SELECT count(*) FROM document_page_revision').fetchone()[0] == 0
+    with client_for(tmp_path) as restarted:
+        assert restarted.get(root + '/previews').json()['items'] == [result]
+
+
 def test_dim_light_correction_preserves_original_coordinates_and_unreadable_frames():
     from home_study_agent.local_ocr.service import _prepare_page
     raw = base64.b64decode(paper(first=True, desk_lamp=True))

@@ -876,15 +876,20 @@ export const localApi = {
   parentRestoreRecoveryHealth: (): Promise<{status:string;normal_business_ready?:boolean}> => request('/v1/health', {cache:'no-store'}),
   parentRestoreRecoveryStatus: (): Promise<import('./ParentRestoreRecovery').ParentRestoreStatus> => requestParentLocal('/v1/parent/recovery-status', {cache:'no-store'}),
   bootstrap: (): Promise<BootstrapState> => request('/v1/bootstrap'),
+  enterPaperWorkspace: (sessionId: string, childId: string, coldStart: boolean): Promise<DailySession> =>
+    request(`/v1/sessions/${encodeURIComponent(sessionId)}/paper-entry`, {
+      method: 'POST',
+      body: JSON.stringify({ child_id: childId, cold_start: coldStart })
+    }),
   startSession: (childId: string): Promise<DailySession> =>
     request('/v1/sessions', {
       method: 'POST',
-      body: JSON.stringify({ child_id: childId, client_action_id: crypto.randomUUID() })
+      body: JSON.stringify({ child_id: childId, client_action_id: crypto.randomUUID(), paper_entry: true })
     }),
   switchSessionChild: (sessionId: string, targetChildId: string, clientActionId?: string): Promise<DailySession> =>
     request(`/v1/sessions/${sessionId}/switch-child`, {
       method: 'POST',
-      body: JSON.stringify({ target_child_id: targetChildId, client_action_id: clientActionId ?? crypto.randomUUID() })
+      body: JSON.stringify({ target_child_id: targetChildId, client_action_id: clientActionId ?? crypto.randomUUID(), paper_entry: true })
     }),
   sessionWorkspace: (sessionId: string): Promise<SessionWorkspaceState> =>
     observationIntents.workspace(sessionId, () => request<SessionWorkspaceState>(`/v1/sessions/${sessionId}`)),
@@ -1753,6 +1758,17 @@ export const localApi = {
       body: JSON.stringify({ image_base64: imageBase64, expected_generation: generation, expected_lease_id: leaseId,
         client_action_id: actionId, frame_signature: frameSignature, inspection_turn_id: inspectionTurnId, expected_phase: phase, page_token: pageToken }),
       signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)])
+    }, false, true),
+  rereadFlickeringDocument: (sessionId: string, image: string, generation: number, leaseId: string, actionId: string): Promise<DocumentOcrPreview> =>
+    request(`/v1/sessions/${encodeURIComponent(sessionId)}/document-monitor/previews`, {
+      method: 'POST', body: JSON.stringify({ image_base64: image, expected_generation: generation,
+        expected_lease_id: leaseId, expected_phase: 'homework_capture', history_only: true, client_action_id: actionId }),
+      signal: AbortSignal.timeout(180_000)
+    }, false, true),
+  archiveInterruptedDocument: (sessionId: string, artifactId: string, generation: number, leaseId: string): Promise<DocumentOcrPreview> =>
+    request(`/v1/sessions/${encodeURIComponent(sessionId)}/document-monitor/previews/interrupted`, {
+      method: 'POST', body: JSON.stringify({ artifact_id: artifactId, expected_generation: generation, expected_lease_id: leaseId }),
+      signal: AbortSignal.timeout(30_000)
     }, false, true),
   resolveDocumentMonitorPreview: (sessionId: string, actionId: string, generation: number, leaseId: string, phase: DocumentOcrPreviewPhase, pageToken: string, signal: AbortSignal, inspectionTurnId?: string): Promise<DocumentOcrPreviewResolution> =>
     request(`/v1/sessions/${encodeURIComponent(sessionId)}/document-monitor/previews/${encodeURIComponent(actionId)}/resolve`, {

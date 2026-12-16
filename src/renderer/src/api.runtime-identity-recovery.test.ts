@@ -72,3 +72,17 @@ it('an unresponsive native identity check is bounded and its late result cannot 
  await prime();vi.useFakeTimers();let finish!:(v:typeof fresh)=>void;desktop.getRuntimeConfig.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}));vi.stubGlobal('fetch',vi.fn(async()=>{throw new TypeError('public offline')}));const pending=localApi.startSession('child-a').catch(e=>e)
  await vi.advanceTimersByTimeAsync(2000);expect(await pending).toMatchObject({code:'LOCAL_SERVICE_OFFLINE'});finish(fresh);await Promise.resolve();expect(events).toHaveLength(0);vi.useRealTimers()
 })
+
+it('requests paper entry for new and switched sessions and checks the current child on startup',async()=>{
+  const fetcher = vi.fn(async (_url:string,_options:RequestInit)=>json())
+  vi.stubGlobal('fetch',fetcher)
+  await localApi.startSession('public-grade')
+  await localApi.enterPaperWorkspace('public-session','public-grade',true)
+  await localApi.switchSessionChild('public-session','public-other','switch-public-key')
+  const calls=fetcher.mock.calls.map(([url,opts])=>[url.slice(old.localApiUrl.length),opts.method,JSON.parse(String(opts.body))])
+  expect(calls).toEqual([
+    ['/v1/sessions','POST',{child_id:'public-grade',client_action_id:expect.any(String),paper_entry:true}],
+    ['/v1/sessions/public-session/paper-entry','POST',{child_id:'public-grade',cold_start:true}],
+    ['/v1/sessions/public-session/switch-child','POST',{target_child_id:'public-other',client_action_id:'switch-public-key',paper_entry:true}]
+  ])
+})

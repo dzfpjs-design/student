@@ -188,3 +188,38 @@ def test_shadowed_mixed_operator_remains_visible_literal_and_unassigned():
     work=attach_written_responses(img,blocks,lines)
     assert [(r['text'],r['binding'],r['notation_uncertain']) for r in work]==[('82+9＃3=77（个）','page_only',True)]
     assert 'written_response_candidates' not in blocks[0]
+
+
+def test_a_solution_block_vetoes_a_second_overlapping_question_even_when_detected_last():
+    image, blocks, lines = sample(['怎样算出每组的人数？', '96÷8=12'])
+    blocks.append({**blocks[0], 'block_kind': 'fragment', 'text': '参考答案\n96÷8=12'})
+    assert attach_written_responses(image, blocks, lines) == []
+    assert 'written_response_candidates' not in blocks[0]
+    assert 'printed_question_text' not in blocks[0]
+
+
+def test_wide_question_box_does_not_steal_a_handwritten_line_from_an_adjacent_column():
+    image, blocks, lines = sample(['4. 一共多少辆？', '12+3=15'], dim=True)
+    image[:, 350:500] = image[:, 40:190].copy()
+    lines[1]['box'] = [[x+310, y] for x, y in lines[1]['box']]
+    work = attach_written_responses(image, blocks, lines)
+    assert [(w['text'], w['binding']) for w in work] == [('12+3=15', 'page_only')]
+    assert 'written_response_candidates' not in blocks[0]
+
+
+def test_same_ink_reread_disagreement_vetoes_original_binding_without_hiding_either_reading():
+    image, blocks, lines = sample(['4. 一共多少辆？', '12+3=15'], dim=True)
+    lines.append(dict(lines[1], text='12÷3=15', review_only=True, local_reread_conflict=True))
+    work = attach_written_responses(image, blocks, lines)
+    assert {w['text'] for w in work} == {'12+3=15', '12÷3=15'}
+    assert all(w.get('reading_conflict') and w['binding']=='page_only' for w in work)
+    assert 'written_response_candidates' not in blocks[0]
+
+
+def test_unreadable_internal_gap_never_silently_joins_two_digits_or_supplies_missing_operand():
+    for answer in ['12+3=1 5', '12+=15', '96÷=12', '80－=60', '35×=70']:
+        image, blocks, lines = sample(['4. 一共多少辆？', answer], dim=True)
+        work = attach_written_responses(image, blocks, lines)
+        assert [w['text'] for w in work] == [answer]
+        assert work[0]['binding']=='page_only' and work[0].get('notation_uncertain')
+        assert 'written_response_candidates' not in blocks[0]

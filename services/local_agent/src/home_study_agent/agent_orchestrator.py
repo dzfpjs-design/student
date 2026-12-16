@@ -606,6 +606,16 @@ class AgentOrchestrator:
                 return self._persist_controlled_stop(session_id, session['child_id'], session['state'],
                     received_transcript, client_action_id, input_revision_arrival['arrival_id'],
                     local_stop_kind, voice_capture)
+            from .intake_retry import request_kind
+            intake_retry = request_kind(received_transcript)
+            if (intake_retry and input_revision_arrival and not input_revision_arrival.get('pending')
+                    and not playback_overlap_id and not pure_speech_echo and not speech_echo_removed
+                    and not activity_speech_pending and not (voice_capture or {}).get('task_choice_reference')
+                    and not self.agent_runtime.captured_question(voice_capture or {})):
+                retried = self._persist_intake_retry(session_id, session['child_id'], session['state'],
+                    received_transcript, client_action_id, input_revision_arrival['arrival_id'], intake_retry, voice_capture)
+                if retried is not None:
+                    return retried
             if (unplaced_arrival and not pure_speech_echo and not speech_echo_removed
                     and not input_revision_arrival.get('pending') and not classify_child_safety(received_transcript)):
                 unplaced_choice = self.agent_runtime.resolve_unplaced_voice(unplaced_arrival, received_transcript)
@@ -3544,6 +3554,41 @@ class AgentOrchestrator:
             c.commit()
             return self._get(c, tid)
 
+    def _persist_intake_retry(self, session_id, child_id, state, transcript, key, arrival_id, kind, voice_capture):
+        from .intake_retry import RETRY, select
+        with self.database.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            existing = c.execute("SELECT * FROM agent_turn WHERE client_action_id=?", (key,)).fetchone()
+            if existing:
+                self._assert_action_payload(existing, session_id, transcript)
+                self._assert_replayed_voice(existing, (voice_capture or {}).get('voice_input_id'))
+                return self._get_replayed(c, existing['agent_turn_id'])
+            manifest = {'learning_input_arrival_id': arrival_id}
+            source, response = select(c, session_id, child_id, state, arrival_id, kind,
+                                      voice_id=(voice_capture or {}).get('voice_input_id'), manifest=manifest)
+            if not response:
+                return None
+            cap = self.capability_registry.require(source['capability_name'] if source else 'conversation.respond', state)
+            args = json.loads(source['arguments_json']) if source else {'response': response}
+            decision = AgentPlanDecision(ObjectiveDraft('none', None, None, (), 'execution'),
+                PlannedStep(cap, args, 'Local school intake recovery', cap.expected_evidence), response, False, 1)
+            action = {**action_from_plan(decision, transcript, None), 'local_only': True,
+                      'cloud_transmission_allowed': False}
+            if source:
+                manifest[RETRY] = source['agent_turn_id']
+            self._freeze_local_voice(c, session_id, child_id, transcript, voice_capture, action, manifest)
+            turn = str(uuid4())
+            c.execute("""INSERT INTO agent_turn(agent_turn_id,child_id,session_id,transcript,intent,response_text,
+                action_json,orchestrator_version,created_at,client_action_id) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (turn,child_id,session_id,transcript,'school_intake_retry',response,
+                 json.dumps(action,ensure_ascii=False), PLANNER_VERSION,utc_now(),key))
+            metadata = self.agent_runtime.persist_plan(c,child_id=child_id,session_id=session_id,agent_turn_id=turn,
+                client_action_id=key,decision=decision,context_manifest=manifest)
+            c.execute("UPDATE agent_turn SET action_json=json_set(action_json,'$.agent_runtime',json(?)) WHERE agent_turn_id=?",
+                      (json.dumps(metadata,ensure_ascii=False),turn))
+            c.commit()
+            return self._get(c,turn)
+
     def _persist_input_revision_control(self, session_id, child_id, state, transcript, key, arrival, choice, *, voice_capture=None, semantic_field_request=None):
         cap = self.capability_registry.require('learning_inputs.select_target' if choice == 'supply' else f"learning_inputs.{choice}_revision", state)
         decision = AgentPlanDecision(ObjectiveDraft("none", None, None, (), "execution"),
@@ -5834,7 +5879,9 @@ class AgentOrchestrator:
             return intent, response, {"type": "ask_tutor", "question": question, "subject": subject, "hint_level": hint_level}
         if state == "check_in" and intent == "check_in_complete":
             return intent, "好，我们先用自己的话回想今天课堂上讲了什么。", {"type": "transition", "target": "classroom_recall"}
-        if state == "classroom_recall" and intent == "add_classroom_recall":
+        if state == "homework_capture" and intent == "add_classroom_recall" and not self._explicit_recall_note(transcript.replace(" ", "")):
+            return "supportive_chat", "这是想让我记下的课堂内容，还是需要一起讨论的问题？", {"type": "none"}
+        if state in {"classroom_recall", "homework_capture"} and intent == "add_classroom_recall":
             items = AgentOrchestrator._compound_recall_items(transcript)
             if len(items) > 1:
                 subjects = "、".join(item["subject"] for item in items)
@@ -6128,7 +6175,7 @@ class AgentOrchestrator:
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
-                "SELECT agent_turn_id, tool_status FROM agent_turn WHERE agent_turn_id = ?",
+                "SELECT agent_turn_id, tool_status, intent FROM agent_turn WHERE agent_turn_id = ?",
                 (turn_id,),
             ).fetchone()
             if not existing:
@@ -6139,12 +6186,16 @@ class AgentOrchestrator:
             self.agent_runtime.validate_writing_reference_execution(connection, turn_id)
             from .school_oral_reference import validate as validate_oral_reference
             validate_oral_reference(connection,turn_id,final_response=final_response)
-            server = self.agent_runtime.input_revision_execution_receipt(connection, turn_id)
+            server = self.agent_runtime.learning_input_execution_receipt(connection, turn_id)
             if server is not None:
                 if server["result"] is not None:
                     result = server["result"]
                     final_response, tool_status, tool_error_code = result["response_text"], "completed", None
-                elif tool_status == "completed" or server["status"] == "cancelled" or server["plan_status"] == "cancelled":
+                elif tool_status == "completed" or server["status"] in {"completed", "cancelled"} or server["plan_status"] == "cancelled":
+                    raise InvalidAgentTurnOutcomeError("INPUT_REVISION_SERVER_RECEIPT_REQUIRED")
+            elif existing["intent"] == "school_intake_retry":
+                from .intake_retry import acknowledgement_current
+                if not acknowledgement_current(connection, turn_id):
                     raise InvalidAgentTurnOutcomeError("INPUT_REVISION_SERVER_RECEIPT_REQUIRED")
             replayed = existing["tool_status"] == "completed"
             if is_partial_inspection(result):
@@ -6343,6 +6394,15 @@ class AgentOrchestrator:
                 {"type": "complete_active_task", "completion_evidence_type": "voice_confirmed"},
             )
         return None
+
+    @staticmethod
+    def _explicit_recall_note(text: str) -> bool:
+        # A local fallback must not reinterpret a question or a quoted example as a lesson.
+        return (bool(re.match(r"^(?:请|麻烦)?(?:帮我)?(?:记下|记一下|记录(?:一下)?)(?:今天的?)?(?:课堂回顾|课上|我今天|今天)", text))
+                and AgentOrchestrator._subject_from_text(text) in text
+                and any(word in text for word in ("学了", "讲了", "学习了", "复习了"))
+                and not any(word in text for word in ("没", "不是", "不要", "别记", "不记", "他", "她", "同学",
+                                                       "如果", "比如", "假如", "吗", "不确定", "为什么", "怎么", "?", "？")))
 
     @staticmethod
     def _classify(
@@ -6593,7 +6653,8 @@ class AgentOrchestrator:
             return "set_tomorrow_event", f"记下了，明天的这项检查会优先安排{minutes}分钟准备。", {"type": "update_planning_context", "tomorrow_event_subject": subject, "tomorrow_event_title": text, "tomorrow_event_minutes": minutes}
         if state == "check_in" and any(word in compact for word in ("准备好了", "开始吧", "可以开始")):
             return "check_in_complete", "好，我们先用自己的话回想今天课堂上讲了什么。", {"type": "transition", "target": "classroom_recall"}
-        if state == "classroom_recall" and any(word in compact for word in ("老师讲了", "今天学了", "课上讲了", "我记得")):
+        if (state == "classroom_recall" and any(word in compact for word in ("老师讲了", "今天学了", "课上讲了", "我记得"))
+                or state == "homework_capture" and AgentOrchestrator._explicit_recall_note(compact)):
             items = AgentOrchestrator._compound_recall_items(text)
             if len(items) > 1:
                 subjects = "、".join(item["subject"] for item in items)
@@ -6991,12 +7052,23 @@ class AgentOrchestrator:
             result["runtime_execution_location"] = runtime_step["execution_location"]
             result["runtime_capability"] = runtime_step["capability_name"]
             result["after_execution"] = json.loads(runtime_step["plan_json"]).get("after_execution", "stop")
-            if runtime_step["capability_name"].startswith("learning_inputs."):
-                server = AgentRuntimeStore.input_revision_execution_receipt(connection, turn_id)
+            stale_intake = False
+            if AgentRuntimeStore.needs_learning_input_receipt(runtime_step["capability_name"]):
+                server = AgentRuntimeStore.learning_input_execution_receipt(connection, turn_id)
                 if server and server["result"] is not None:
                     # Shared by same-key replay and recovery readers. No dispatch
                     # or completion checkpoint is performed by this projection.
                     result["response_text"] = server["result"]["response_text"]
+                elif server and server["status"] == "completed":
+                    stale_intake = runtime_step["capability_name"] in AgentRuntimeStore.INTAKE_CAPABILITIES
+            elif result['intent'] == 'school_intake_retry':
+                from .intake_retry import acknowledgement_current
+                stale_intake = not acknowledgement_current(connection, turn_id)
+            if stale_intake:
+                from .intake_retry import CHANGED
+                result["response_text"] = CHANGED
+                result["action"] = {"type": "none", "local_only": True, "cloud_transmission_allowed": False}
+                result["after_execution"] = "stop"
         return result
 
 

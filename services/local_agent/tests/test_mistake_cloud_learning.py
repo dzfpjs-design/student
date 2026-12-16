@@ -208,7 +208,7 @@ def test_revised_prior_case_blocks_stale_shared_note_between_coach_calls(world):
                          ('signed-square-new-case',)).fetchone()[0] == 0
 
 
-@pytest.mark.parametrize('received_help', [False, True])
+@pytest.mark.parametrize('received_help', [False, True, 'reported'])
 @pytest.mark.parametrize('with_updated_note', [False, True])
 def test_checked_variant_only_retires_matching_concern_after_independent_work(world, received_help, with_updated_note):
     from home_study_agent import teaching_notes
@@ -237,16 +237,16 @@ def test_checked_variant_only_retires_matching_concern_after_independent_work(wo
         assert active[0]['source_id'] == ('issue-variant' if with_updated_note else 'variant-open')
         assert bool(meta.get('teaching_note_practice_matches_source')) == with_updated_note
         assert meta['teaching_note_practice_item_id'] == variant['practice_item_id']
-    if received_help:
+    if received_help is True:
         controls['coach_response'] = {'phase': 'question', 'text': '你先看哪个系数？'}
         assert post(world, 'coach', 'hint-for-variant', practice_item_id=variant['practice_item_id'],
                     utterance='想先听点提示。').json()['action_status'] == 'completed'
     result = post(world, 'answer', 'answer-variant', practice_item_id=variant['practice_item_id'],
-                  utterance='判别式是十六，有两个不同实根。').json()
+                  utterance=('这是妈妈帮我写的。' if received_help == 'reported' else '') + '判别式是十六，有两个不同实根。').json()
     assert result['action_status'] == 'completed'
     with db.connect() as c:
         remaining = teaching_notes.relevant_notes(c, child_id=CHILD, session_id=sid, subject='数学', question='判别式')
-        assert bool(remaining) == received_help
+        assert bool(remaining) == bool(received_help)
 
 
 def native_onset(db, sid, key, utterance, visible_practice_id, *, expected_validation='current', full_witness=False, current_graph_version=None):
@@ -643,7 +643,8 @@ def test_dedicated_tutor_analysis_is_visible_only_for_the_same_route(world,reque
         assert tuple(c.execute('SELECT analysis_json,analysis_context_key FROM mistake_learning_state WHERE mistake_id=?',(mid,)).fetchone())==previous
 
 
-def test_graph_guides_case_practice_and_next_review_without_promoting_mastery(world):
+@pytest.mark.parametrize('helped',[False,True])
+def test_graph_guides_case_practice_and_next_review_without_promoting_mastery(world, helped):
     db, service, client, mid, sid, calls, controls, _ = world
 
     class Matcher:
@@ -682,8 +683,9 @@ def test_graph_guides_case_practice_and_next_review_without_promoting_mastery(wo
     first, second = practice['practice_items']
     assert [first['graph_target']['title'], second['graph_target']['title']] == ['平方运算', '根的判别式']
     assert practice['graph_review_focus']['state'] == 'scheduled'
-    answer = post(world, 'answer', 'graph-answer', practice_item_id=first['practice_item_id'], utterance='十六，两个不同的实数根。').json()
-    assert answer['graph_review_focus']['title'] == '根的判别式' and answer['next_review_at']
+    answer = post(world, 'answer', 'graph-answer', practice_item_id=first['practice_item_id'],
+                  utterance=('这是妈妈帮我写的。' if helped else '')+'十六，两个不同的实数根。').json()
+    assert answer['graph_review_focus']['title'] == ('平方运算' if helped else '根的判别式') and answer['next_review_at']
     reopened = MistakeLearningService(Database(db.path), service.gateway, graph_matcher=service.graph_matcher)
     saved = reopened.state(mid, child_id=CHILD, session_id=sid)
     assert saved['graph_review_focus'] == answer['graph_review_focus']
@@ -1827,3 +1829,83 @@ def test_unreviewed_match_produces_independent_analysis_without_graph_or_old_his
     reopened = MistakeLearningService(Database(db.path), service.gateway, graph_matcher=service.graph_matcher)
     saved = reopened.state(mid, child_id=CHILD, session_id=sid)
     assert saved['analysis_independent'] is True and saved['analysis'] == result['analysis']
+
+
+@pytest.mark.parametrize('first_result,expected_index', [
+    ('correct', 1), ('incorrect', 0), ('partly_correct', 0), ('uncertain', 0), ('reported', 0)
+])
+def test_practice_spacing_checks_each_independent_answer_after_restart(world, first_result, expected_index):
+    from home_study_agent.learner_state import project_learner_state
+    db, service, client, mid, sid, calls, controls, privacy = world
+    first, second = post(world, 'practice', 'batch', count=2).json()['practice_items']
+    item_id = first['practice_item_id']
+    controls['response'] = dict(FEEDBACK, judgement='correct' if first_result=='reported' else first_result)
+    words = ('这是妈妈帮我写的。' if first_result == 'reported' else '') + '十六，两个不同实根。'
+    first_answer = post(world,'answer','batch-first',practice_item_id=item_id,utterance=words).json()
+    assert first_answer['action_status']=='completed'
+    controls['response'] = FEEDBACK
+    if first_result == 'uncertain':
+        with db.connect() as c:
+            assert c.execute('SELECT fail_streak FROM mistake_learning_state WHERE mistake_id=?',(mid,)).fetchone()[0] == 0
+        assert post(world,'answer','batch-retry',practice_item_id=item_id,utterance=words).json()['action_status']=='completed'
+    assert post(world,'answer','batch-second',practice_item_id=second['practice_item_id'],
+                utterance='两个不同实根。').json()['today']['completed_count']==2
+    with Database(db.path).connect() as c:
+        assert c.execute('SELECT interval_index FROM mistake_learning_state WHERE mistake_id=?',(mid,)).fetchone()[0] == expected_index
+        state = project_learner_state(c,child_id=CHILD,session_id=sid)
+        skill, = [s for s in state['skills'] if 'notebook:'+item_id in s['evidence_refs']]
+        counts = skill['counts']
+        assert counts['graded_correct'] + counts['graded_incorrect'] + counts['graded_partial'] == 2
+        assert counts['graded_partial'] == int(first_result == 'partly_correct')
+        assert counts['assisted_correct'] == int(first_result == 'reported')
+        c.execute("UPDATE mistake_learning_turn SET text='被改写的答案' WHERE role='user' AND practice_item_id=?", (item_id,))
+        after = project_learner_state(c,child_id=CHILD,session_id=sid)
+        assert not any('notebook:'+item_id in s['evidence_refs'] for s in after['skills'])
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_explanation_after_grading_preserves_original_independence_and_next_review(world, legacy):
+    from home_study_agent.learner_state import project_learner_state
+    db, _, _, mid, sid, _, _, _ = world
+    items = post(world, 'practice', 'after-grade-practice', count=2).json()['practice_items']
+    first = items[0]['practice_item_id']
+    for index, item in enumerate(items):
+        reply = post(world, 'answer', 'after-grade-ans-'+str(index),
+                     practice_item_id=item['practice_item_id'], utterance='十六，两个不同实根。')
+        assert reply.json()['action_status'] == 'completed'
+
+    def evidence():
+        with Database(db.path).connect() as c:
+            review = tuple(c.execute('SELECT interval_index,next_review_at FROM mistake_learning_state WHERE mistake_id=?',
+                                     (mid,)).fetchone())
+            state = project_learner_state(c, child_id=CHILD, session_id=sid)
+            skill, = [s for s in state['skills'] if 'notebook:'+first in s['evidence_refs']]
+            return review, skill['counts']
+
+    if legacy:
+        with db.connect() as c:
+            c.execute("""UPDATE mistake_learning_action SET provider_json=json_remove(provider_json,'$.practice_answer_proof')
+                         WHERE client_action_id='after-grade-ans-0'""")
+            c.commit()
+    before = evidence()
+    assert before[0][0] == 1 and before[1]['graded_correct'] == 2 and not before[1]['assisted_correct']
+    reply = post(world, 'coach', 'after-grade-explain', practice_item_id=first, utterance='这道题还有其他做法吗？')
+    assert reply.json()['action_status'] == 'completed'
+    assert reply.json()['today']['completed_count'] == 2
+    assert evidence() == before
+
+
+def test_standalone_notebook_review_does_not_invent_or_require_a_lesson(world):
+    from home_study_agent.learner_state import project_learner_state
+    db, _, client, mid, _, _, _, _ = world
+    root = f'/v1/mistakes/{mid}/learning/'
+    items = client.post(root+'practice',json={'child_id':CHILD,'client_action_id':'standalone','count':2}).json()['practice_items']
+    for i, item in enumerate(items):
+        response = client.post(root+'answer',json={'child_id':CHILD, 'client_action_id':'alone-'+str(i),
+            'practice_item_id':item['practice_item_id'], 'utterance':'判别式是十六，有两个不同实根。'})
+        assert response.json()['action_status']=='completed'
+    with Database(db.path).connect() as c:
+        assert c.execute('SELECT interval_index FROM mistake_learning_state WHERE mistake_id=?',(mid,)).fetchone()[0]==1
+        state = project_learner_state(c,child_id=CHILD)
+        assert not any('notebook:'+item['practice_item_id'] in skill['evidence_refs']
+                       for skill in state['skills'] for item in items)

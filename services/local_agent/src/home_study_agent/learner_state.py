@@ -543,7 +543,7 @@ def _courses(c, child, subject, session_id):
 
 
 def _notebook(c, child, subject, tables, session_id):
-    from .mistake_graph_study import independently_sourced_practice, practice_graph_is_stale, practice_graph_target, study_targets
+    from .mistake_graph_study import practice_answers, independently_sourced_practice, practice_graph_is_stale, practice_graph_target, study_targets
     from .mistake_learning import _source as notebook_source, _hash as graph_hash, graph_version_from_reader
     from .teaching_context import _source as approved_node
     child_id = child['child_id']
@@ -613,18 +613,7 @@ def _notebook(c, child, subject, tables, session_id):
                          _identity(r['prompt_summary']), 'assisted')
     if 'mistake_learning_item' not in tables:
         return
-    for r in c.execute("""SELECT i.*,t.session_id,a.client_action_id,a.provider_json,m.graph_json,u.text AS response FROM mistake_learning_item i
-          JOIN mistake_learning_state m ON m.mistake_id=i.mistake_id AND m.child_id=i.child_id AND m.source_revision=i.source_revision
-          JOIN mistake_learning_turn t ON t.practice_item_id=i.practice_item_id AND t.child_id=i.child_id
-          AND t.source_revision=i.source_revision AND t.mistake_id=i.mistake_id AND t.role='assistant' AND t.kind='feedback'
-          JOIN mistake_learning_turn u ON u.client_action_id=t.client_action_id AND u.role='user' AND u.kind='answer'
-          AND u.child_id=i.child_id AND u.session_id=t.session_id AND u.practice_item_id=i.practice_item_id
-          AND u.mistake_id=i.mistake_id AND u.source_revision=i.source_revision
-          JOIN mistake_learning_action a ON a.client_action_id=t.client_action_id AND a.session_id=t.session_id
-          AND a.child_id=i.child_id AND a.mistake_id=i.mistake_id AND a.source_revision=i.source_revision
-          AND a.status='completed' AND a.operation='answer' JOIN daily_session s ON s.session_id=a.session_id
-          AND s.child_id=i.child_id WHERE i.child_id=? AND i.answered_at IS NOT NULL AND (? IS NULL OR t.session_id=?)""",
-          (child_id,session_id,session_id)):
+    for r in practice_answers(c, child_id, session_id=session_id):
         try:
             source, revision = notebook_source(c, child_id, r['mistake_id'])
         except (ValueError, KeyError, TypeError):
@@ -649,8 +638,8 @@ def _notebook(c, child, subject, tables, session_id):
                 if not node:
                     continue
         judgment = _obj(r['feedback_json']).get('judgement', 'uncertain')
-        if judgment not in {'correct','incorrect','partial','uncertain'}:
-            continue
+        if judgment == 'partly_correct':
+            judgment = 'partial'
         actual_grade = judgment
         if r['help_count'] or _current_help_disclosure({'1': r['response']}):
             judgment = 'assisted'

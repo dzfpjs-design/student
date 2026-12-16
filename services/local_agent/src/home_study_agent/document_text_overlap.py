@@ -14,10 +14,18 @@ import numpy as np
 _MATH = re.compile(r'^[\d\s+\-−×*÷/=<>≤≥≠:：.．,，()（）\[\]{}%％²³]+$')
 _OPERATOR_SPACE = re.compile(r'\s*([+\-−×*÷/=<>≤≥≠:：])\s*')
 _OPERATORS = frozenset('+-−×*÷/=<>≤≥≠:：')
+_HALFWIDTH_MATH = str.maketrans('０１２３４５６７８９＋－＝＊／＜＞％．（）', '0123456789+-=*/<>%.()')
+
+
+def _piece(text):
+    original = ' '.join(normalize('NFC', text).split())
+    # Fold width only for arithmetic comparison. NFKC would turn ² into 2.
+    folded = original.translate(_HALFWIDTH_MATH)
+    return folded if _MATH.fullmatch(folded) else original
 
 
 def text_key(text):
-    key = ' '.join(normalize('NFC', text).split())
+    key = _piece(text)
     return _OPERATOR_SPACE.sub(r'\1', key) if _MATH.fullmatch(key) else key
 
 
@@ -38,9 +46,10 @@ def _complete_extent(old, new):
 
 def _math_reading(lines, low, high, indices):
     """Only one horizontally ordered line can be an exact arithmetic tiling."""
-    if not all(_MATH.fullmatch(' '.join(normalize('NFC', lines[n]['text']).split())) for n in indices):
-        return None
     ordered = sorted(indices, key=lambda n: (low[n, 0], low[n, 1]))
+    pieces = [_piece(lines[n]['text']) for n in ordered]
+    if not all(_MATH.fullmatch(piece) for piece in pieces):
+        return None
     if len(ordered) > 1:
         heights = high[ordered, 1] - low[ordered, 1]
         centers = (high[ordered, 1] + low[ordered, 1]) / 2
@@ -51,7 +60,6 @@ def _math_reading(lines, low, high, indices):
             # Large overlap is an alternative reading, not adjacent fragments.
             if high[left, 0] - low[right, 0] > min(widths) * .25:
                 return None
-    pieces = [' '.join(normalize('NFC', lines[n]['text']).split()) for n in ordered]
     joined = pieces[0]
     for piece in pieces[1:]:
         # A detector boundary between digits cannot prove the absence of a
@@ -85,6 +93,36 @@ class Overlap:
     matched_new: frozenset
 
 
+def _convex_intersection(subject, clip):
+    """Clip a convex OCR polygon against each half-plane of a CCW hull.
+
+    Coordinates are normalized to a page. OpenCV's float intersection can
+    lose most of a thin, almost coincident line at this scale. Use Python
+    doubles after the hull and keep the actual oblique edges.
+    """
+    points = subject
+    x0, y0 = clip[-1]
+    for x1, y1 in clip:
+        dx, dy = x1 - x0, y1 - y0
+        clipped = []
+        x, y = points[-1]
+        last = dx * (y - y0) - dy * (x - x0)
+        for u, v in points:
+            side = dx * (v - y0) - dy * (u - x0)
+            if (side < 0) != (last < 0):
+                t = last / (last - side)
+                clipped.append((x + t * (u - x), y + t * (v - y)))
+            if side >= 0:
+                clipped.append((u, v))
+            x, y, last = u, v, side
+        if len(clipped) < 3:
+            return 0.
+        points, x0, y0 = clipped, x1, y1
+    x, y = points[0]
+    return .5 * abs(sum((u-x)*(b-y) - (v-y)*(a-x)
+                       for (u, v), (a, b) in zip(points[1:], points[2:])))
+
+
 def polygon_intersections(previous, incoming):
     """Measure actual OCR quadrilaterals, including oblique printed lines."""
     old, new = (np.asarray([r['canonical_polygon'] for r in rows], dtype=np.float32) for rows in (previous, incoming))
@@ -92,8 +130,12 @@ def polygon_intersections(previous, incoming):
     old_areas, new_areas = (np.asarray([cv2.contourArea(p) for p in shapes]) for shapes in (old_polygons, new_polygons))
     box_overlap = (np.minimum(new.max(1)[:, None], old.max(1)) > np.maximum(new.min(1)[:, None], old.min(1))).all(2)
     intersections = np.zeros((len(new), len(old)))
+    old_points, new_points = ([p.reshape(-1, 2).tolist() for p in polygons]
+                              for polygons in (old_polygons, new_polygons))
     for n, o in zip(*np.nonzero(box_overlap)):
-        intersections[n, o] = max(0., cv2.intersectConvexConvex(new_polygons[n], old_polygons[o])[0])
+        limit = min(old_areas[o], new_areas[n])
+        if limit > 0:
+            intersections[n, o] = min(limit, _convex_intersection(new_points[n], old_points[o]))
     return intersections, old_areas, new_areas
 
 

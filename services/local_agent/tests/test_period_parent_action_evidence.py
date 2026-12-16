@@ -6,6 +6,7 @@ import sqlite3
 import pytest
 
 from home_study_agent.database import Database
+from home_study_agent.family_clock import family_today
 from home_study_agent.parent_action_evidence import ParentActionEvidenceService
 from home_study_agent.parent_reports import ParentReportService, SnapshotStateError
 from home_study_agent.period_reports import PeriodReportService
@@ -53,7 +54,7 @@ def test_period_review_execution_restart_retract_and_source_invalidation(flow, k
     assert receipt['period_report_id'] == frozen['period_report_id']
     assert receipt['evidence_kind'] == 'parent_reported_action'
     assert receipt['action_snapshot_id'] == frozen['snapshot_id']
-    tomorrow = (datetime.now().date() + timedelta(days=1)).isoformat()
+    tomorrow = (family_today() + timedelta(days=1)).isoformat()
     followup = ReportFollowupService(f.db)
     projected = followup.project_for_plan(CHILD, tomorrow)
     assert [item['feedback_id'] for item in projected['items'] if item['evidence_kind'] == 'parent_reported_action'] == [receipt['feedback_id']]
