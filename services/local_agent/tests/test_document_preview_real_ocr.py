@@ -14,7 +14,7 @@ from test_app import client_for
 from test_document_ocr_preview import start_homework
 
 
-def paper(*, first, desk_lamp=False):
+def paper(*, first, desk_lamp=False, uncovered=False):
     image = Image.new('RGB', (1600, 1600), (48, 48, 48))
     draw = ImageDraw.Draw(image)
     draw.rectangle((90, 65, 1510, 1535), fill='white')
@@ -32,7 +32,8 @@ def paper(*, first, desk_lamp=False):
     for text, x, y in observations:
         draw.text((x, y), text, fill='black', font=font)
     covered = (850, 807, 1400, 875) if first else (165, 495, 715, 575)
-    draw.rectangle(covered, fill=(174, 125, 93) if desk_lamp else 'white')
+    if not uncovered:
+        draw.rectangle(covered, fill=(174, 125, 93) if desk_lamp else 'white')
     if desk_lamp:
         # White paper peaks below the old browser threshold on both sides.
         # Otsu sees only the brighter half as a page; text spans the shadow.

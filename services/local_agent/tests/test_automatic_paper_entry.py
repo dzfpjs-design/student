@@ -1,4 +1,5 @@
 """Desktop paper entry, permission boundaries and restart through the public API."""
+from contextlib import closing
 import sqlite3
 import pytest
 from test_app import client_for
@@ -48,7 +49,7 @@ def test_new_bound_session_and_voice_switch_skip_check_in_without_fabricating_re
     with client_for(tmp_path) as client:
         restored = client.get('/v1/sessions/' + switched.json()['session_id']).json()['session']
         assert restored['paper_entry'] and restored['state'] == 'homework_capture'
-    with sqlite3.connect(tmp_path/'test.db') as db:
+    with closing(sqlite3.connect(tmp_path/'test.db')) as db:
         assert db.execute('SELECT count(*) FROM session_declaration').fetchone()[0] == 0
         assert db.execute('SELECT count(*) FROM classroom_recall').fetchone()[0] == 0
 
@@ -68,9 +69,10 @@ def test_existing_check_in_without_active_child_confirmation_never_advances(tmp_
         assert client.get('/v1/sessions/'+sid).json()['session']['state'] == 'check_in'
         for _ in range(2):
             assert open_paper(client, sid).json()['state'] == 'homework_capture'
-        with sqlite3.connect(tmp_path/'test.db') as db:
+        with closing(sqlite3.connect(tmp_path/'test.db')) as db:
             assert db.execute("SELECT count(*) FROM session_transition WHERE reason='automatic_paper_entry'").fetchone()[0] == 1
             db.execute("UPDATE daily_session SET state='study' WHERE session_id=?", (sid,))
+            db.commit()
         assert open_paper(client, sid).json()['state'] == 'study'
 
 
@@ -91,15 +93,15 @@ def test_only_previous_run_document_pause_can_resume_at_clean_launch(tmp_path, p
         open_paper(client,sid).raise_for_status()
         assert client.get(monitor).json()['status']=='paused'
         if privacy:
-            with sqlite3.connect(tmp_path/'test.db') as db:
-                db.execute("UPDATE daily_session SET observation_status='paused' WHERE session_id=?", (sid,))
+            client.post(base+'/observation/pause', json={'client_action_id':'privacy-pause'}).raise_for_status()
+            assert client.get('/v1/bootstrap').json()['privacy_paused'] is True
     with client_for(tmp_path) as client:
         open_paper(client,sid,cold=False).raise_for_status()
         assert client.get(monitor).json()['status']=='paused'
         for _ in range(2):
             open_paper(client,sid).raise_for_status()
         assert client.get(monitor).json()['status']==('active' if manual and not privacy else 'paused')
-        with sqlite3.connect(tmp_path/'test.db') as db:
+        with closing(sqlite3.connect(tmp_path/'test.db')) as db:
             assert db.execute("SELECT count(*) FROM audit_event WHERE action='document_launch_resumed'").fetchone()[0] == int(manual and not privacy)
 
 
@@ -115,7 +117,7 @@ def test_child_can_save_voluntary_recall_without_check_in_or_changing_stage(tmp_
     with client_for(tmp_path) as client:
         session = client.get('/v1/sessions/' + sid).json()['session']
         assert session['state'] == 'homework_capture' and session['paper_entry']
-        with sqlite3.connect(tmp_path/'test.db') as db:
+        with closing(sqlite3.connect(tmp_path/'test.db')) as db:
             rows = db.execute("SELECT subject,record_kind,confirmation_status FROM classroom_recall WHERE session_id=?", (sid,)).fetchall()
             assert sorted(r[0] for r in rows if r[1:] == ('child_statement','child_confirmed')) == ['数学','语文']
             assert sum(kind=='system_candidate' and status!='child_confirmed' for _,kind,status in rows) == 2
@@ -133,3 +135,50 @@ def test_optional_local_recall_distinguishes_a_request_a_question_and_an_example
     for text in ['今天数学课老师讲了长方形面积，为什么要相乘？','不要记录今天数学课讲了什么',
                  '记下今天同学数学课学了什么','今天学了长方形面积']:
         assert action(text) not in ('add_recall', 'add_recall_batch')
+
+
+def test_bound_auto_entry_reads_two_views_then_saves_one_stable_revision_across_restart(tmp_path):
+    """No manual phase transitions, seeded leases or injected OCR in this journey."""
+    from uuid import uuid4
+    from test_document_preview_real_ocr import paper
+
+    with client_for(tmp_path) as client:
+        bind(client)
+        session = start(client)
+        sid = session['session_id']
+        root = '/v1/sessions/' + sid
+        monitor = root + '/document-monitor'
+        generation = client.post(monitor + '/start', json={'client_action_id': str(uuid4())}).json()['generation']
+        lease = client.post(root+'/devices/register', json={
+            'device_type':'document_camera', 'system_id_hash': CAMERA, 'capabilities':{'label':'Paper'}})
+        lease.raise_for_status()
+        lid = lease.json()['lease_id']
+        camera = '/v1/device-leases/' + lid
+        client.post(camera+'/confirm-frame', json={'width':1600,'height':1600}).raise_for_status()
+        token = str(uuid4())
+        for first in (True,False):
+            image = paper(first=first, desk_lamp=True)
+            client.post(camera+'/renew').raise_for_status()
+            response = client.post(monitor+'/previews',json={
+                'expected_generation':generation,'expected_lease_id':lid,'image_base64':image,
+                'page_token':token,'expected_phase':'homework_capture','client_action_id':str(uuid4())})
+            response.raise_for_status()
+        result = response.json()
+        assert result['page_draft']['merged'] and result['page_draft']['frame_count'] == 2
+        assert client.get(monitor).json()['latest_revision'] is None
+        client.post(camera+'/renew').raise_for_status()
+        clear_image = paper(first=False, desk_lamp=True, uncovered=True)
+        formal = client.post(monitor+'/ocr', json={'image_base64':clear_image, 'client_action_id':str(uuid4())})
+        formal.raise_for_status()
+        assert 'change in volume' in formal.json()['extracted_text'].lower()
+        payload = {'artifact_id':formal.json()['artifact_id'],'content_signature':'stable-paper',
+                   'client_action_id':str(uuid4())}
+        saved = client.post(monitor+'/revisions',json=payload)
+        saved.raise_for_status()
+        revision = saved.json()['revision_id']
+        assert client.post(monitor+'/revisions',json=payload).json()['revision_id'] == revision
+        client.post(camera+'/release',json={'reason':'document_monitor_unmounted'}).raise_for_status()
+    with client_for(tmp_path) as restarted:
+        assert restarted.get(root).json()['session']['paper_entry']
+        assert restarted.get(monitor+'/previews').json()['items'][0]['page_draft']==result['page_draft']
+        assert restarted.get(monitor).json()['latest_revision']['revision_id']==revision
