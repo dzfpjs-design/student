@@ -200,6 +200,17 @@ def _combine_readings(previous, incoming, support, scale):
             incoming[n]['corroborating_preview_ids'] = [previous[o]['preview_id']]
         accounted.add(o)
     new_keys = [text_key(line['text']) for line in incoming]
+    # Two versions of the same field from different frames are not a
+    # split line. Re-reading one version must not hide the unresolved other
+    # version. Only carry over previously marked one-to-one disagreements.
+    previous_counts, incoming_counts = comparable.sum(axis=1), comparable.sum(axis=0)
+    same_field = previous_counts == 1
+    for n in np.flatnonzero(previous_counts > 1):
+        members = np.flatnonzero(comparable[n])
+        same_field[n] = (
+            len({previous[o]['preview_id'] for o in members}) == len(members)
+            and all(previous[o].get('conflict') and incoming_counts[o] == 1 for o in members)
+        )
     hull = np.float32(np.asarray(support) * scale)
     kept, separate = list(incoming), []
     for o, source in enumerate(previous):
@@ -207,7 +218,8 @@ def _combine_readings(previous, incoming, support, scale):
             continue
         line = {**source, 'status': 'historical'}
         key = text_key(line['text'])
-        if any(key == new_keys[n] for n in np.flatnonzero(comparable[:, o])):
+        if any(key == new_keys[n] and line.get('ink_reading') == incoming[n].get('ink_reading')
+               for n in np.flatnonzero(comparable[:, o])):
             continue
         shape = np.asarray(line['canonical_polygon']) * scale
         nearby = np.flatnonzero(neighbours[:, o])
@@ -224,15 +236,18 @@ def _combine_readings(previous, incoming, support, scale):
             if len(strong) == 1:
                 n = int(strong[0])
                 other = new_keys[n]
-                if comparable[n].sum() == 1 and incoming[n]['confidence'] >= .9:
+                if same_field[n] and incoming[n]['confidence'] >= .9:
                     # Only the exact observed longer printed reading may supply
                     # its missing suffix/prefix. A change to a numeric answer
                     # remains a competing reading even if one value is a prefix.
-                    if (min(len(key), len(other)) >= 8 and (key in other or other in key)
-                            and not (key.isdecimal() or other.isdecimal())):
+                    if (key != other and (key in other or other in key)
+                            and not line.get('ink_reading') and not incoming[n].get('ink_reading')
+                            and min(sum(c.isalpha() for c in text) for text in (key, other)) >= 8):
                         longer, shorter = sorted((key, other), key=len, reverse=True)
                         extra = longer.replace(shorter, '', 1)
-                        if not any(c.isdigit() for c in extra):
+                        # A leading minus, decimal point, operation or
+                        # percent sign can change the child's whole answer.
+                        if all(c.isalpha() or c in ' ，。！？、' for c in extra):
                             if longer == key and any(c.isalnum() for c in extra):
                                 kept.append(line)
                             continue

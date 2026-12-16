@@ -84,8 +84,12 @@ function SettingsForm({childId,today,plan,pending,onSave,onCancel}:{childId:stri
 function PracticeCount({day}:{day?:ReviewDay}){
   const progress=day?.practice_progress
   if(!progress)return null
-  return <p>本课练习已判 {progress.checked} / {progress.total} 题
-    {progress.awaiting_review>0&&<> · 待核对 {progress.awaiting_review} 题</>}</p>
+  return <>
+    <p>本课练习已判 {progress.checked} / {progress.total} 题
+      {progress.awaiting_review>0&&<> · 待核对 {progress.awaiting_review} 题</>}</p>
+    {!!progress.paper_positions?.length&&<p>第 {progress.paper_positions.join('、')} 题请先核对纸面识别结果，再提交作答。</p>}
+    {!!progress.resubmit_positions?.length&&<p>第 {progress.resubmit_positions.join('、')} 题上次未判分，请回到原练习重新提交。</p>}
+  </>
 }
 
 function Outcomes({day}:{day:ReviewDay}){

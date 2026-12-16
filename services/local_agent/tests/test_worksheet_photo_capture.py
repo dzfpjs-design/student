@@ -58,6 +58,17 @@ def test_camera_turn_or_mirror_preserves_the_exact_upright_photo(degrees,mirrore
     assert rotated.jpeg==base.jpeg
 
 
+def test_local_inline_candidate_does_not_add_a_work_region_to_the_photo():
+    _,result=worksheet()
+    printed=[dict(question_text=b['text'],region=dict(zip(('x','y','width','height'),b['bbox_xywh'])))
+             for b in result['question_blocks']]
+    works=[dict(region=dict(x=173,y=147,width=165,height=31),inline_kind='after_question')]
+    def targets(items):
+        return worksheet_photo._targets(result['lines'],result['text_geometry'],items,printed,set())
+    assert targets(works)==targets([])
+    assert len(targets([dict(region=works[0]['region'])]))>len(targets([]))
+
+
 def test_numbered_arithmetic_only_sheet_retains_its_located_questions():
     photo=prepare(*worksheet(numeric=True,side_note=True))
     assert photo and [r['question_number'] for r in photo.rows if r['role']=='printed']==[1,2]

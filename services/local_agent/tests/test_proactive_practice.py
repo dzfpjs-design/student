@@ -310,6 +310,63 @@ def test_old_unchecked_box_is_unconfirmed_on_every_read_without_rewriting_histor
         assert c.execute('SELECT independent FROM proactive_practice_item WHERE position=1').fetchone()[0] == 1
 
 
+def test_parent_sees_ungraded_draft_after_close_without_counting_it_as_an_attempt(classroom,monkeypatch):
+    import sqlite3
+    from home_study_agent import proactive_practice
+    from home_study_agent.daily_learner_progress import report_progress
+    from home_study_agent.learner_state import project_learner_state
+    from home_study_agent.report_delivery import render_message
+    db, _, cloud, service, (scope, other) = classroom
+    monkeypatch.setattr(proactive_practice, '_now', lambda:'2026-11-28T08:00:00Z')
+    item = run(service.generate(**scope,client_action_id='draft-sheet'))['items'][1]
+    answer = '妈妈提示我先把图上的数量圈出来。'
+    reply = run(service.answer(**scope,item_id=item['item_id'],answer=answer,assisted=True,client_action_id='retry'))
+    assert reply['judgement']=='needs_review' and reply['pending_assisted']
+    with db.connect() as c:
+        c.execute("""UPDATE daily_session SET started_at='2026-11-28T07:00:00Z', status='completed',
+                    ended_at='2026-11-28T09:00:00Z' WHERE session_id='a'""")
+        c.commit()
+    reopened = ProactivePlan(Database(db.path))
+    def day():
+        return reopened.get(child_id='student',plan_id=scope['plan_id'])['days'][0]
+    assert day()['practice_progress'] == dict(total=3,checked=0,awaiting_review=1,resubmit_positions=[2])
+    assert sum(day()['outcome_counts'].values())==0 and not day()['completed_at']
+    assert 'practice_progress' not in reopened.get(child_id='student',plan_id=other['plan_id'])['days'][0]
+    with sqlite3.connect(db.path) as c:
+        entry = report_progress(c,'student','a')
+        assert '变式题 1 题待核对' in str(entry['items']) and '独立答对' not in str(entry)
+        assert not project_learner_state(c,child_id='student')['skills']
+        assert all(secret not in str(entry) for secret in (answer,item['question'],item['item_id'],scope['plan_id'],'周末班'))
+        snapshot = {'content':{'summary':{'learner_progress':entry['items']}},'parent_edit':{},'confidence':{}}
+        _, text, html = render_message(snapshot)
+        assert all('变式题 1 题待核对' in body and answer not in body for body in (text,html))
+        assert '变式题' not in str(render_message(snapshot, 'minimal'))
+        assert report_progress(c,'other','a') == {}
+        c.execute("UPDATE daily_session SET ended_at='2026-11-28T07:45:00Z' WHERE session_id='a'")
+        assert report_progress(c,'student','a') == {}
+        c.rollback()
+        c.execute("UPDATE proactive_practice_item SET validation_json=json_remove(validation_json, '$.pending_submitted_at')")
+        assert report_progress(c,'student','a') == {}
+        c.rollback()
+        c.execute("UPDATE proactive_practice_item SET validation_json=json_set(validation_json, '$.pending_submitted_at', '2026-11-28T00:01:00Z')")
+        c.execute("UPDATE daily_session SET started_at='2026-11-27T15:59:00Z' WHERE session_id='a'")
+        assert report_progress(c,'student','a') == {}  # first minute after the family day ended
+        c.rollback()
+        assert report_progress(c,'student','a') == entry
+        c.execute("""INSERT INTO daily_session(session_id,child_id,status,state,started_at,last_checkpoint_at,client_action_id,
+            observation_status) VALUES('b','student','active','study','2026-11-28T10:00:00Z','now','later','enabled')""")
+        c.commit()
+    later = dict(scope,session_id='b')
+    retry = ProactivePractice(Database(db.path), cloud)
+    assert 'pending_answer' not in retry.list_items(**later)['items'][1]
+    result = run(retry.answer(**later,item_id=item['item_id'],answer='6',assisted=False,client_action_id='resolved'))
+    assert result['independent'] is False and result['judgement']=='correct'
+    assert day()['practice_progress']==dict(total=3,checked=1,awaiting_review=0)
+    assert day()['outcome_counts']['correct_assisted']==1
+    with sqlite3.connect(db.path) as c:
+        assert report_progress(c,'student','a') == {}
+
+
 def test_paper_scope_manual_confirmation_restart_and_uncertainty(classroom):
     db,_,cloud,svc,(scope,_) = classroom
     first,second,last=run(svc.generate(**scope,client_action_id='g'))['items']
@@ -336,11 +393,28 @@ def test_paper_scope_manual_confirmation_restart_and_uncertainty(classroom):
     assert run(capture(first,'photo',text))==paper
     reopen=ProactivePractice(db,cloud)
     assert reopen.list_items(**scope)['items'][0]['pending_capture']==paper
+    def progress():
+        return ProactivePlan(Database(db.path)).get(child_id='student',plan_id=scope['plan_id'])['days'][0]['practice_progress']
+    assert progress()==dict(total=3,checked=0,awaiting_review=1,paper_positions=[1])
+    from home_study_agent.daily_learner_progress import report_progress
+    with db.connect() as c:
+        c.execute("""UPDATE daily_session SET started_at='2026-11-28T07:00:00Z', status='completed',
+                    ended_at='2026-11-28T09:00:00Z' WHERE session_id='a'""")
+        c.execute("UPDATE capture_artifact SET created_at='2026-11-28T08:00:00Z'")
+        entry = report_progress(c, 'student', 'a')
+        assert '基础题 1 题待核对' in str(entry['items']) and text not in str(entry)
+        c.execute("UPDATE daily_session SET observation_revision=observation_revision+1 WHERE session_id='a'")
+        assert report_progress(c, 'student', 'a') == {}
+        c.execute("UPDATE daily_session SET observation_revision=observation_revision-1 WHERE session_id='a'")
+        c.execute("DELETE FROM capture_artifact WHERE artifact_id=?", (paper['artifact_id'],))
+        assert report_progress(c, 'student', 'a') == {}
+        c.rollback()
     with pytest.raises(ProactivePracticeError,match='PRACTICE_CAPTURE_CHANGED'):
         run(reopen.answer(**scope,item_id=second['item_id'],answer='6',artifact_id=paper['artifact_id'],client_action_id='cross'))
     with pytest.raises(ProactivePracticeError,match='PRACTICE_SELECT_CURRENT_RESPONSE'):
         run(reopen.answer(**scope,item_id=first['item_id'],answer=text,artifact_id=paper['artifact_id'],client_action_id='whole'))
     assert run(reopen.answer(**scope,item_id=first['item_id'],answer='3',artifact_id=paper['artifact_id'],client_action_id='r'))['judgement']=='correct'
+    assert progress()==dict(total=3,checked=1,awaiting_review=0)
     # A paragraph not addressed by the structured checks cannot advance the class.
     r=run(reopen.answer(**scope,item_id=last['item_id'],answer='我准备先从图上看看',client_action_id='ambiguous'))
     assert r['judgement']=='needs_review' and not r['day_completed']
@@ -348,14 +422,17 @@ def test_paper_scope_manual_confirmation_restart_and_uncertainty(classroom):
     assert saved['status']=='ready' and saved['pending_answer']=='我准备先从图上看看'
     from home_study_agent.proactive_plan import purge_course_data
     pending = run(capture(last,'photo2',last['worksheet_ref']+' 17'))
+    assert progress()['awaiting_review']==1
     r = run(reopen.answer(**scope,item_id=last['item_id'],answer='我准备先从图上看看',
                           artifact_id=pending['artifact_id'],assisted=False,client_action_id='ambiguous-photo'))
     assert r['judgement']=='needs_review' and r['pending_assisted'] is False
+    assert progress()['awaiting_review']==1
     with db.connect() as c:
         purge_course_data(c,'student','media',pending['artifact_id'])
         c.commit()
         row = c.execute('SELECT * FROM proactive_practice_item WHERE item_id=?',(last['item_id'],)).fetchone()
         assert row['pending_assisted'] is None and 'pending_independent' not in json.loads(row['validation_json'])
+    assert progress()==dict(total=3,checked=1,awaiting_review=0)
 
 
 def test_real_local_ocr_on_printed_paper_keeps_response_bound_after_restart(classroom,tmp_path):

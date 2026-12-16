@@ -161,6 +161,18 @@ it('shows partial practice on the active course and keeps unfinished work out of
   fireEvent.click(screen.getByRole('button',{name:'完成记录'}))
   expect(screen.queryByText(/独立答对/)).toBeNull()
 })
+it('points parents to captured and unresolved work without treating either as an incorrect answer',async()=>{
+  const plan=course('photographed','数学')
+  plan.days[0].practice_progress={checked:0,total:3,awaiting_review:2,paper_positions:[1],resubmit_positions:[3]}
+  vi.mocked(api.parent).mockResolvedValue(list([plan]))
+  render(<ParentReviewCourse childId="c1"/>)
+  expect(await screen.findByText(/本课练习已判 0 \/ 3 题/)).toHaveTextContent('待核对 2 题')
+  expect(screen.getByText(/第 1 题.*核对纸面/)).toBeVisible()
+  expect(screen.getByText(/第 3 题.*重新提交/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button',{name:'管理课程'}))
+  expect(screen.getByText(/第 3 题.*重新提交/)).toBeVisible()
+  expect(screen.queryByText(/独立答对|需巩固/)).toBeNull()
+})
 it('separates correct work awaiting independent confirmation in the parent history',async()=>{
   const plan=course('history','数学')
   plan.days[0].completed_at='2026-11-29T08:00:00Z'

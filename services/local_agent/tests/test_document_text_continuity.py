@@ -164,6 +164,32 @@ def test_http_text_reading_preserves_complementary_lines_and_versions_without_vi
                 FROM document_ocr_preview WHERE preview_id=?""", (second['preview_id'],)).fetchone()[0] is None
 
 
+def test_http_missing_minus_and_repeated_reading_keep_both_origins_after_restart(
+        tmp_path, monkeypatch, cpu_observations):
+    from home_study_agent import document_ocr_preview as previews
+    monkeypatch.setattr(previews, 'extract_landmarks', lambda *_args, **_kwargs: None)
+    signed, unsigned = '-1250+300=950', '1250+300=950'
+    with client_for(tmp_path) as client:
+        root, _, gen = start_homework(client)
+        route = root + '/previews'
+        captures = []
+        for index, reading in enumerate([signed, unsigned, unsigned], start=165):
+            response, _ = upload(client, route, gen, cpu_observations,
+                                 [*ANCHORS, (reading, .24, .69)], index)
+            assert response.status_code == 200
+            captures.append(response.json())
+        latest = captures[-1]
+        view = latest['page_draft']['text_continuity']
+        assert not latest['page_draft']['merged'] and view['status'] == 'candidate'
+        assert {(r['preview_id'], r['text'], r['status']) for r in view['lines'] if r['conflict']} == {
+            (captures[0]['preview_id'], signed, 'historical'),
+            (latest['preview_id'], unsigned, 'current'),
+        }
+    with client_for(tmp_path) as restarted:
+        saved = {p['preview_id']: p for p in restarted.get(route).json()['items']}
+        assert all(saved[item['preview_id']] == item for item in captures)
+
+
 def test_short_partial_read_does_not_break_direct_comparison_or_grant_a_pair(
         tmp_path, monkeypatch, cpu_observations):
     from home_study_agent import document_ocr_preview as previews
@@ -242,14 +268,61 @@ def test_slanting_lines_with_intersecting_bounding_boxes_remain_independent():
 def test_observed_suffix_and_numeric_revision_stay_distinct():
     from home_study_agent.document_text_continuity import _reading_view
     a, b = document('old'), document('new')
-    for idx, before, after in [(4, '请记录上午水位的变化情况', '请记录上午水位的变化'),
+    for idx, before, after in [(3, '3. 观察两个正方形的位置关系。', '3. 观察两个正方形的位置关系'),
+                               (4, '请记录上午水位的变化情况', '请记录上午水位的变化'),
                                (5, 'The child recorded 93', 'The child recorded 9')]:
         a['lines'][idx]['text'] = before
         b['lines'][idx]['text'] = after
     view = _reading_view([('old', a), ('new', b)])
     lines = {x['text']: x for x in view['lines']}
+    assert not lines[b['lines'][3]['text']]['conflict']
     assert lines[a['lines'][4]['text']]['status'] == 'historical' and not lines[a['lines'][4]['text']]['conflict']
     assert lines[a['lines'][5]['text']]['conflict'] and lines[b['lines'][5]['text']]['conflict']
+
+
+@pytest.mark.parametrize('before,after', [
+    ('−1250+300=950', '1250+300=950'),
+    ('1250+300=950', '−1250+300=950'),
+    ('计算煤炭的年增长率为100%', '计算煤炭的年增长率为100'),
+    ('1250+300=950', '1250+300=950。'),
+])
+def test_truncated_operator_is_not_a_printed_suffix(before, after):
+    from home_study_agent.document_text_continuity import _reading_view
+    a, b = document('old'), document('new')
+    a['lines'][4]['text'], b['lines'][4]['text'] = before, after
+    view = _reading_view([('old', a), ('new', b)])
+    assert {(x['preview_id'], x['text']) for x in view['lines'] if x['conflict']} == {('old', before), ('new', after)}
+
+
+@pytest.mark.parametrize('new_ink', [None, '246÷82=1234', '2468÷2=1234'])
+def test_equal_raw_digits_never_discard_an_earlier_division_candidate(new_ink):
+    from home_study_agent.document_text_continuity import _reading_view
+    a, b = document('old'), document('new')
+    raw = '24682=1234'
+    a['lines'][4].update(text=raw, ink_reading='2468÷2=1234')
+    b['lines'][4].update(text=raw)
+    if new_ink:
+        b['lines'][4]['ink_reading'] = new_ink
+    view = _reading_view([('old', a), ('new', b)])
+    rows = {x['preview_id']:x for x in view['lines'] if x['text']==raw}
+    assert rows['new']['status'] == 'current' and rows['new'].get('ink_reading') == new_ink
+    if new_ink == '2468÷2=1234':
+        assert len(rows) == 1 and not rows['new']['conflict']
+    else:
+        assert rows['old']['status'] == 'historical' and rows['old']['ink_reading'] == '2468÷2=1234'
+        assert rows['new']['conflict'] and rows['old']['conflict']
+
+
+@pytest.mark.parametrize('last', ['63+18=71','63+18=81','63+18=91'])
+def test_repeat_does_not_vote_away_competing_readings(last):
+    from home_study_agent.document_text_continuity import _reading_view
+    texts = ['63+18=71', '63+18=81', last]
+    frames = [(str(i),document(str(i), replacements={4:text})) for i,text in enumerate(texts)]
+    view = _reading_view(frames)
+    conflicts = [x for x in view['lines'] if x['conflict']]
+    assert len(conflicts) == len(set(texts))
+    assert {x['text'] for x in conflicts} == set(texts)
+    assert [(x['text'],x['preview_id']) for x in conflicts if x['status']=='current'] == [(last,'2')]
 
 
 def test_old_missing_geometry_remains_a_single_frame():

@@ -280,6 +280,112 @@ def _rectified_work(image, row):
     return crop, full, points
 
 
+_INLINE = re.compile(r'(?P<math>\d{1,7}(?:\.\d+)?(?:[+×÷*/−-]\d{1,7}(?:\.\d+)?){1,6}'
+                     r'=\d{1,7}(?:\.\d+)?)(?:\(?[\u3400-\u9fffA-Za-z]{1,4}\)?)?')
+_LABEL = re.compile(r'^[甲乙丙丁]:?')
+
+
+def _inline_part(raw):
+    if len(raw)>160 or re.search(r'示例|参考|解析|举例|例题|例如|样例|示范',raw):
+        return None
+    if raw.count('?') == 1 and raw.index('?') >= 2:
+        kind = 'after_question'
+        part = raw.split('?',1)[1]
+    elif (label := _LABEL.match(raw)):
+        kind = 'label'
+        part = raw[label.end():]
+    else:
+        return None
+    match = _INLINE.fullmatch(part)
+    if match:
+        return kind, match['math'], part if kind=='after_question' else raw
+
+
+def _below_label(row, above):
+    """A misread label is only a possibility on a neighbouring, aligned row."""
+    if not above:
+        return False
+    try:
+        a,b = (np.asarray(r.get('box'),dtype=np.float32) for r in (above,row))
+    except (ValueError, TypeError, OverflowError):
+        return False
+    if a.shape!=(4,2) or b.shape!=(4,2) or not np.isfinite([a,b]).all():
+        return False
+    h = float(np.linalg.norm(a[3]-a[0]))
+    return (h>0 and abs(b[0,0]-a[0,0]) <= .5*h and .55*h <= b[0,1]-a[0,1] <= 2.1*h
+            and .55*h <= np.linalg.norm(b[3]-b[0]) <= 1.6*h)
+
+
+def inline_pair(original, reread, aligned_label):
+    """Only literal digit/operator agreement. Never solve, repair or strip a digit."""
+    raw, other = _form(original), _form(reread)
+    a, b = _inline_part(raw), _inline_part(other)
+    if a and b and a[:2]==b[:2] and (a[0]!='label' or raw[0]==other[0]):
+        return a[0],a[2],b[2]
+    if (aligned_label and _INLINE.fullmatch(raw) and re.match(r'^\d:\d',other)
+            and other[0]+other[2:] == raw):
+        return 'possible_label',raw,other
+
+
+def verified_inline_pair(lines, index, labels):
+    row = lines[index]
+    data = row.get('inline_equation_review')
+    if (not isinstance(data,dict) or data.get('review_only') is not True
+            or row.get('local_reread_conflict') is not True
+            or not isinstance(data.get('reread'),str) or not 0<len(data['reread'])<=160
+            or type(data.get('confidence')) not in (int,float) or not .8<=data['confidence']<=1):
+        return None
+    original = row['text']
+    reread = data['reread']
+    if data.get('kind')=='after_question':
+        # Only the arithmetic tail is stored. Do not copy the question into an answer.
+        part = _inline_part(_form(original))
+        other = _INLINE.fullmatch(reread)
+        parts = re.split(r'[?？]',original)
+        if (part and part[0]=='after_question' and other and part[1]==other['math']
+                and len(parts)==2 and _form(parts[1])==part[2]):
+            return part[0],parts[1].strip(),reread
+        return None
+    link = data.get('label_index')
+    aligned = type(link) is int and link in labels and _below_label(row,lines[link])
+    pair = inline_pair(original,reread,aligned)
+    if pair and pair[0]==data.get('kind'):
+        return pair[0],original,pair[2]
+    return None
+
+
+def reread_inline_work(image, rows, read_line):
+    """Look for work joined to a question or a short item label, for local review only."""
+    labels = []
+    remaining = 6
+    for i,row in enumerate(rows):
+        if not remaining:
+            break
+        raw = _form(row['text'])
+        if ('=' not in raw or len(raw)>160 or row.get('confidence',0)<.80
+                or row.get('local_reread_conflict') or 'box' not in row):
+            continue
+        aligned = next((j for j in reversed(labels) if _below_label(row,rows[j])),None)
+        if not _inline_part(raw) and not (aligned is not None and _INLINE.fullmatch(raw)):
+            continue
+        located = _rectified_work(image,row)
+        if not located:
+            continue
+        remaining -= 1
+        read = read_line(located[0])
+        if not read or not .80 <= read[1] <= 1 or len(read[0])>180:
+            continue
+        pair = inline_pair(raw,read[0],aligned is not None)
+        if not pair:
+            continue
+        kind, _, alternate = pair
+        if kind=='label':
+            labels.append(i)
+        row['local_reread_conflict'] = True
+        row['inline_equation_review'] = dict(kind=kind,reread=alternate,confidence=round(read[1],4),
+            review_only=True, **({'label_index':aligned} if kind=='possible_label' else {}))
+
+
 def reread_open_group(image, rows, read_line):
     """Record an alternate only when two different pixel windows read the entire closing mark."""
     checked = 0

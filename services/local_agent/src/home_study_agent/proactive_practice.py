@@ -568,6 +568,7 @@ class ProactivePractice:
             digest = _answer_hash(fields, assisted, independent)
             validation = json.loads(row['validation_json'])
             validation['pending_independent'] = independent == 1
+            validation['pending_submitted_at'] = _now()
             pending_validation = _json(validation)
             c.execute('''UPDATE proactive_practice_item SET pending_answer=?,pending_artifact_ref=?,
                       pending_assisted=?,pending_session=?,validation_json=? WHERE item_id=?''',
@@ -620,6 +621,7 @@ class ProactivePractice:
                 return previous
             fresh(c)
             validation.pop('pending_independent')
+            validation.pop('pending_submitted_at')
             validation['answer_check'] = {'method':'two_assessments' if local is None else 'local_exact','checks':checks,
                                           'calls':model_calls,'submitted_at':_now(), 'reported_assisted':assisted}
             c.execute("""UPDATE proactive_practice_item SET answer=?,judgement=?,feedback=?,independent=?,

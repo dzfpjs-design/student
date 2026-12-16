@@ -218,6 +218,21 @@ def _filled_equation(blank, completed):
             and high[1,0]-high[0,0] >= .05*widths[0])
 
 
+def _ink_objections(previous, incoming):
+    """Allow a local ink reread to veto replacement, never to establish a match."""
+    if not any(line.get('ink_reading') for rows in (previous, incoming) for line in rows):
+        return {}
+
+    def readings(rows):
+        # Reuse the same polygon and split/join checks without rewriting any
+        # source text. A line cannot supply an operator to a neighbouring row.
+        return [{**line, 'text': line['ink_reading']} if line.get('ink_reading') else line for line in rows]
+
+    return {old: group.conflicting_new
+            for group in compare_text_overlap(readings(previous), readings(incoming))
+            for old in group.conflicting_old}
+
+
 def _merge(previous, incoming, anchor_id, *, allow_page_reset=True, compact_alternatives=False):
     # Compare placement in the fixed original coordinate system. A repeat at
     # another location is a different line. An overlapped contradictory line
@@ -227,11 +242,16 @@ def _merge(previous, incoming, anchor_id, *, allow_page_reset=True, compact_alte
     replaced = set()
     older_conflicts = set()
     broad_conflicts = []
+    objections = _ink_objections(previous, incoming)
     for group in compare_text_overlap(previous, incoming):
-        replaced.update(group.replaced_old)
-        disputed = group.conflicting_old
-        if compact_alternatives and group.conflicting_new and len(group.conflicting_new | group.matched_new) == 1:
-            new = incoming[next(iter(group.conflicting_new))]
+        # Equal raw digits may have different division marks, or the mark
+        # might be hidden in this frame. Neither case resolves the earlier read.
+        vetoed = group.replaced_old & objections.keys()
+        replaced.update(group.replaced_old - vetoed)
+        disputed = group.conflicting_old | vetoed
+        conflicting_new = group.conflicting_new.union(*(objections[i] for i in vetoed))
+        if compact_alternatives and conflicting_new and len(conflicting_new | group.matched_new) == 1:
+            new = incoming[next(iter(conflicting_new))]
             filled = {old for old in disputed if _filled_equation(previous[old], new)}
             replaced.update(filled)
             # A new partial reading does not erase digits seen earlier, or
@@ -240,7 +260,7 @@ def _merge(previous, incoming, anchor_id, *, allow_page_reset=True, compact_alte
             if not disputed:
                 continue
         older_conflicts.update(disputed)
-        for index in group.conflicting_new:
+        for index in conflicting_new:
             incoming[index]['conflict'] = True
         if group.broad_conflict:
             broad_conflicts.extend(group.conflict_centers)

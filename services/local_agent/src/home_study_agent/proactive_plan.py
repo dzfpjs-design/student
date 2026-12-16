@@ -327,24 +327,66 @@ def _recorded_results(day):
     return results
 
 
+def ungraded_practice(c, child_id, *, plan_id=None, session_id=None):
+    """Pending work for parent follow-up. No transcript, grade or mastery evidence.
+
+    One row per item. A submitted draft takes precedence over any photo.
+    For an unsubmitted sheet, only the latest admitted capture may count.
+    A closed session does not authorize reopening a draft in another session.
+    """
+    if not all(_table(c, name) for name in ('proactive_practice_item', 'proactive_practice_capture',
+                                            'privacy_storage_generation', 'deletion_job')):
+        return []
+    rows = c.execute("""
+        SELECT i.item_id, p.subject, i.level, i.position, s.status, i.pending_answer IS NULL,
+            CASE WHEN i.pending_answer IS NULL THEN a.created_at
+                WHEN json_valid(i.validation_json) THEN json_extract(i.validation_json, '$.pending_submitted_at') END
+        FROM proactive_plan p JOIN child_profile child ON child.child_id=p.child_id
+        JOIN proactive_practice_batch b ON b.plan_id=p.plan_id AND b.child_id=p.child_id
+             AND b.day_number=p.current_day AND b.state='ready'
+        JOIN proactive_practice_item i ON i.plan_id=p.plan_id AND i.day_number=b.day_number AND i.child_id=p.child_id
+        LEFT JOIN proactive_practice_capture pc ON pc.item_id=i.item_id AND pc.child_id=i.child_id
+             AND CASE WHEN i.pending_answer IS NULL THEN pc.rowid=(
+                 SELECT max(recent.rowid) FROM proactive_practice_capture recent
+                 WHERE recent.item_id=i.item_id AND recent.child_id=i.child_id)
+             ELSE pc.artifact_id=i.pending_artifact_ref END
+        JOIN daily_session s ON s.child_id=i.child_id AND s.status IN ('active','completed')
+             AND s.session_id=CASE WHEN i.pending_answer IS NULL THEN pc.session_id ELSE i.pending_session END
+        LEFT JOIN capture_artifact a ON a.artifact_id=pc.artifact_id AND a.child_id=i.child_id
+             AND a.session_id=s.session_id AND a.artifact_type='course_practice_ocr' AND a.local_path IS NULL
+        WHERE p.child_id=? AND child.status='active' AND p.grade=child.grade AND i.judgement IS NULL
+             AND (? IS NULL OR p.plan_id=?) AND (? IS NULL OR s.session_id=?)
+             AND NOT EXISTS (SELECT 1 FROM deletion_job d WHERE d.child_id=p.child_id
+                 AND d.target_type='child_scope' AND d.status!='completed'
+                 AND d.scope IN ('learning','tutor','knowledge','media','all_history'))
+             AND ((length(i.pending_answer)>0 AND i.pending_artifact_ref IS NULL) OR (
+                 pc.session_id=s.session_id AND pc.revision=s.observation_revision
+                 AND s.observation_status='enabled' AND pc.generation=(
+                     SELECT generation FROM privacy_storage_generation WHERE singleton=1)
+                 AND CASE WHEN json_valid(a.details_json)
+                     THEN json_extract(a.details_json,'$.local_pipeline.image_sha256')=pc.digest END))
+        ORDER BY i.position,i.item_id""", (child_id,plan_id,plan_id,session_id,session_id))
+    return [dict(item_id=item, subject=subject, level=level, position=position, submitted_at=at,
+                 followup='resubmit' if status=='completed' else 'paper' if paper else 'review')
+            for item,subject,level,position,status,paper,at in rows]
+
+
 def _ongoing_practice(c, plan):
     """Read the issued sheet only. Do not advance or rewrite a partially graded day."""
     if not _table(c, 'proactive_practice_item'):
         return [], None
     from .proactive_practice import answer_independence, saved_answer_hash
-    rows = c.execute("""SELECT i.*, pending.status AS pending_status
+    rows = c.execute("""SELECT i.*
         FROM proactive_practice_item i JOIN proactive_practice_batch b
         USING (plan_id,day_number,child_id)
-        LEFT JOIN daily_session pending ON pending.session_id=i.pending_session AND pending.child_id=i.child_id
         WHERE i.plan_id=? AND i.day_number=? AND i.child_id=? AND b.state='ready'""",
         (plan['plan_id'],plan['current_day'],plan['child_id'])).fetchall()
     if not rows:
         return [], None
-    checked, pending = [], 0
+    waiting = ungraded_practice(c, plan['child_id'], plan_id=plan['plan_id'])
+    checked, pending = [], len(waiting)
     for item in rows:
         if not item['judgement']:
-            if item['pending_answer'] and item['pending_status'] == 'active':
-                pending += 1
             continue
         validation = json.loads(item['validation_json']).get('answer_check', {})
         if (item['judgement'] not in ('correct','incorrect','partial') or not item['submit_key']
@@ -352,7 +394,12 @@ def _ongoing_practice(c, plan):
             pending += 1
             continue
         checked.append(dict(judgement=item['judgement'], independent=answer_independence(item), level=item['level']))
-    return checked, dict(total=len(rows), checked=len(checked), awaiting_review=pending)
+    progress = dict(total=len(rows), checked=len(checked), awaiting_review=pending)
+    for kind in ('paper','resubmit'):
+        positions = [row['position'] for row in waiting if row['followup']==kind]
+        if positions:
+            progress[kind+'_positions'] = positions
+    return checked, progress
 
 
 def _view(c,row):
@@ -708,7 +755,7 @@ def purge_course_data(c, child, scope, artifact_id=None):
     columns={row[1] for row in c.execute('PRAGMA table_info(proactive_practice_item)')}
     if 'pending_artifact_ref' in columns:
         c.execute("""UPDATE proactive_practice_item SET pending_artifact_ref=NULL,pending_answer=NULL,pending_assisted=NULL,
-                     validation_json=json_remove(validation_json,'$.pending_independent'),
+                     validation_json=json_remove(validation_json,'$.pending_independent','$.pending_submitted_at'),
                      pending_session=NULL,answer_claim=NULL,answer_lease=NULL
                      WHERE child_id=? AND pending_artifact_ref IS NOT NULL AND (? IS NULL OR pending_artifact_ref=?)""",
                   (child,artifact_id,artifact_id))

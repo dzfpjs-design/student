@@ -333,9 +333,18 @@ it('accepts explicit goals first but leaves bare topics and unrelated dialogue a
   expect(route('小明走了1000米用了5分钟求速度', false)).toBe(true)
   expect(route('今天几时睡觉？', true)).toBe(false)
   expect(route('换页，求速度。', true)).toBe(false)
-  for (const text of ['小明走了1000米。','用了5分钟。','5分钟','读错了。']) {
+  for (const text of ['5分钟','读错了。']) {
     expect(numberedPageVoiceRequest(text, capture, 'study', {...prompt, awaitingConditions:true})).toBe(true)
     expect(route(text, false)).toBe(false)
+  }
+  for (const text of ['小明走了1000米。','用了5分钟。','长方形的长是8厘米。','宽是5厘米。']) {
+    expect(route(text, false)).toBe(true)
+    expect(route(text, true)).toBe(true)
+    expect(numberedPageVoiceRequest(text, capture, 'study', {...prompt, awaitingConditions:true})).toBe(true)
+    expect(numberedPageVoiceRequest(text, capture, 'study', {...prompt, child: 'someone-else'})).toBe(false)
+  }
+  for (const text of ['为什么要用1000米除以5分钟？','帮我计时5分钟，再休息10分钟。','请问还要等5分钟吗？']) {
+    expect(numberedPageVoiceRequest(text, capture, 'study', {...prompt, awaitingConditions:true})).toBe(false)
   }
   expect(numberedPageVoiceRequest('现在是5分钟吗？', capture, 'study', {...prompt, awaitingConditions:true})).toBe(false)
 })

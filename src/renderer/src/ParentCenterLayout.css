@@ -240,6 +240,17 @@
 .worksheet-reader-body textarea { display: block; width: 100%; box-sizing: border-box; margin-top: .35rem; padding: .65rem; font: inherit; line-height: 1.6; border-radius: .5rem; border: 1px solid #839c95; resize: vertical; }
 .assisted-page-receipt li { margin-block: .35rem; white-space: pre-line; overflow-wrap: anywhere; }
 .assisted-page-source { display: block; margin-block: .25rem; }
+.assisted-work-rows { padding: 0; list-style: none; }
+.assisted-work-rows > li { border-top: 1px solid #d9e4df; padding-block: .75rem; }
+.assisted-work-rows fieldset { display: grid; gap: .65rem; margin-top: .5rem; }
+.assisted-work-rows fieldset label { display: grid; grid-template-columns: minmax(0,1fr); gap: .3rem; }
+.assisted-work-rows fieldset input { width: 100%; min-width: 0; box-sizing: border-box; }
+.assisted-work-rows fieldset > button { justify-self: start; }
+.assisted-reading-pair { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,11rem),1fr)); gap: .5rem; }
+.assisted-reading-pair > div { display: grid; align-content: start; gap: .3rem; background: #f4f8f6; border-radius: .5rem; padding: .6rem; }
+.assisted-reading-pair small { color: #39594f; }
+.assisted-reading-pair span { font-size: 1.08rem; font-variant-numeric: tabular-nums; line-height: 1.5; }
+.assisted-reading-pair mark { color: #713707; background: #ffe7b2; font-weight: 650; border-radius: .15rem; }
 
 .document-vision-settings { display: grid; gap: .65rem; margin-block: 1rem; padding: 1rem; border: 1px solid #d9e4df; border-radius: .75rem; overflow-wrap: anywhere; }
 .document-vision-settings label:not(.document-vision-consent) { display: grid; gap: .3rem; }

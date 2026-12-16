@@ -61,6 +61,11 @@ def test_multi_item_paper_is_scoped_before_the_child_confirms_and_after_restart(
         saved=ok(capture(raw))
         assert saved['needs_confirmation'] and '作答 6' in saved['recognized_text']
         assert all(t not in saved['recognized_text'] for t in ['作答 3','作答 18','第 3 题'])
+        overview = ok(client.get('/v1/parent/children/'+cid+'/review-course', headers=headers))['plans']
+        counts = {p['title']:p['days'][0]['practice_progress'] for p in overview}
+        assert counts['数学周末复习']==dict(total=3,checked=0,awaiting_review=1,paper_positions=[2])
+        assert counts['数学课前复习']==dict(total=3,checked=0,awaiting_review=0)
+        assert '作答 6' not in str(overview) and second not in str(overview)
     with client_for(tmp_path,model_gateway=gateway) as client:
         reopened=ok(client.get(path))['items']
         assert all(i['status']=='ready' for i in reopened)
@@ -68,4 +73,8 @@ def test_multi_item_paper_is_scoped_before_the_child_confirms_and_after_restart(
         grade=ok(client.post(target+'/answer',json={'answer':'6','artifact_id':saved['artifact_id'],
                                                    'client_action_id':'pupil-confirms-scoped-answer'}))
         assert grade['judgement']=='correct' and not grade['day_completed']
+        current = ok(client.get(f'/v1/sessions/{sid}/review-course'))['plans']
+        updated = next(p for p in current if p['title']=='数学周末复习')['days'][0]
+        assert updated['practice_progress']==dict(total=3,checked=1,awaiting_review=0)
+        assert updated['outcome_counts']['correct_unconfirmed']==1
         assert all(i['status']=='ready' for i in ok(client.get(lessons[1][0]))['items'])

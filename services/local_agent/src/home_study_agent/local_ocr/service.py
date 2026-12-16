@@ -47,7 +47,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 24
+OCR_PIPELINE_VERSION = 25
 
 
 def _incomplete_reread(reading: dict) -> bool:
@@ -459,7 +459,7 @@ class LocalOcrService:
             read_line = getattr(engine, 'read_rectified_line', None)
             if read_line and engine.name not in self._quarantined_engines:
                 from .arithmetic_focus import locate_mixed_units, reread_focal_transcripts
-                from .arithmetic_region import locate_equation_segments, reread_open_group, reread_compound_operator
+                from .arithmetic_region import locate_equation_segments, reread_open_group, reread_compound_operator, reread_inline_work
                 deadline = monotonic() + self.timeout_seconds
                 pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ocr-line')
 
@@ -483,6 +483,7 @@ class LocalOcrService:
                     reread_compound_operator(prepared_color, lines, read_current_line)
                     locate_mixed_units(prepared_color, lines, read_current_line)
                     reread_focal_transcripts(prepared_color, lines, read_current_line)
+                    reread_inline_work(prepared_color, lines, read_current_line)
                 except OcrJobCancelled:
                     raise
                 except TimeoutError:

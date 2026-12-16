@@ -58,7 +58,8 @@ def _targets(lines, geometry, works, printed, private):
     def bounds(region):
         return (region['x'], region['y'], region['x']+region['width'], region['y']+region['height'])
 
-    work = [(v,bounds(v['region'])) for v in works if v.get('region')]
+    # Inline review is a substring of an OCR row, never a crop authorization.
+    work = [(v,bounds(v['region'])) for v in works if v.get('region') and not v.get('inline_kind')]
     printed_spans = []
     for item in printed:
         text = item.get('question_text') or item.get('observed_text')

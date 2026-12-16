@@ -51,9 +51,11 @@ def _course_results(c, child_id, session_id, skills):
 
 
 def _report_progress(c, child_id, session_id):
-    from .learner_state import project_learner_state
+    from .learner_state import _moment, project_learner_state
+    from .proactive_plan import _hash, ungraded_practice
+    from .course_workload import LEVELS
 
-    row = c.execute('SELECT ended_at FROM daily_session WHERE session_id=? AND child_id=? AND status=\'completed\'',
+    row = c.execute('SELECT ended_at,started_at FROM daily_session WHERE session_id=? AND child_id=? AND status=\'completed\'',
                     (session_id, child_id)).fetchone()
     if not row or not row[0]:
         return {}
@@ -70,7 +72,19 @@ def _report_progress(c, child_id, session_id):
     from .learner_teaching_policy import family_guidance
     state = project_learner_state(c, child_id=child_id, session_id=session_id, since=start, as_of=end,
                                   compare_history=True)
-    if not state['skills']:
+    # A draft does not support a skill judgement. Include only an actionable count
+    # in the family's report, even when nothing on the sheet could be graded.
+    # Older drafts without a timestamp stay on the course, never guessed into a day.
+    waiting = {}
+    pending_refs = []
+    lower = max(start, _moment(row[1], stored=True) or start)
+    for item in ungraded_practice(c, child_id, session_id=session_id):
+        stamp = _moment(item['submitted_at'], stored=True)
+        if stamp and lower <= stamp <= end and item['level'] in LEVELS:
+            subject = item['subject'] if item['subject'] in _SUBJECTS else '本次学习'
+            waiting.setdefault(subject, Counter())[item['level']] += 1
+            pending_refs.append((item['item_id'],subject,item['level'],item['submitted_at']))
+    if not state['skills'] and not waiting:
         return {}
     from .learning_state import NODES, SPECIALIZED_NODES
     public_titles = {(node[0], node[2], node[5]) for node in (*NODES, *SPECIALIZED_NODES)}
@@ -93,6 +107,16 @@ def _report_progress(c, child_id, session_id):
         group['skill_count'] += 1
     version = state['source_version']
     if courses:
-        from .proactive_plan import _hash
         version = _hash([version, sorted(courses.items())])
-    return {'source_version': version, 'items': list(groups.values()), 'local_detail': detail}
+    entries = list(groups.values())
+    if waiting:
+        version = _hash([version, sorted(pending_refs)])
+        for subject, levels in sorted(waiting.items()):
+            description = '、'.join(f'{level} {levels[level]} 题待核对' for level in LEVELS if levels[level])
+            entry = dict(subject=subject, topic='课程练习待核对',
+                         observation=f'{description}。这些题尚未判分，未计入掌握记录。',
+                         next_step='先核对原题和作答，再根据重新提交的答案安排练习。',
+                         parent_action='在课程管理中查看待核对的题号，请孩子回到对应练习重新提交。')
+            entries.append(entry)
+            detail.append({**entry, 'probe':''})
+    return {'source_version': version, 'items': entries, 'local_detail': detail}

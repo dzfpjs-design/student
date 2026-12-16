@@ -428,6 +428,47 @@ def test_orphan_arithmetic_reread_is_review_only_and_never_becomes_a_question():
     assert not inventory_page_questions([src])['written_response_candidates']
 
 
+def _conflicting_strokes(offset=1):
+    s = source('stroke', [])
+    r = s['result']
+    r['written_response_candidates'] = []
+    r['local_arithmetic_reread'] = dict(lines=[])
+    for text, top, local in [('36÷6=60）', 225, False), ('36÷6=6（个）', 225+offset, True)]:
+        line = dict(text=text, confidence=.95, local_reread_conflict=True,
+                    box=[[80,top],[440,top],[440,top+24],[80,top+24]])
+        if local:
+            line['review_only'] = True
+            r['local_arithmetic_reread']['lines'].append(line)
+        else:
+            r['lines'].append(line)
+        r['written_response_candidates'].append(dict(text=text,confidence=.95,basis='response_layout',
+            bbox=[.1,top/1200,.55,(top+24)/1200],binding='page_only',review_required=True,reading_conflict=True))
+    return s
+
+
+def test_two_readings_of_the_same_stroke_are_one_review_not_two_solutions():
+    s = _conflicting_strokes()
+    s['result']['written_response_candidates'].reverse()
+    result = inventory_page_questions([s],parent_confirmed_physical_page=True)
+    assert not result['questions']
+    work, = result['written_response_candidates']
+    assert work['reading_conflict'] and work['review_required'] and work['binding']=='page_only'
+    assert work['number'] is None and work['text']=='36÷6=60）'
+    assert work['same_frame_reread']['text']=='36÷6=6（个）'
+    assert work['same_frame_reread']['region']['y']==226
+    assert len(s['result']['written_response_candidates'])==2
+    assert len(inventory_page_questions([_conflicting_strokes(15)])['written_response_candidates'])==2
+
+
+def test_never_merge_a_reread_with_multiple_possible_originals():
+    s = _conflicting_strokes()
+    r = s['result']
+    r['lines'].append(dict(r['lines'][0],text='36÷6=66'))
+    r['written_response_candidates'].append(dict(r['written_response_candidates'][0],text='36÷6=66'))
+    rows = inventory_page_questions([s])['written_response_candidates']
+    assert len(rows)==3 and all('same_frame_reread' not in row for row in rows)
+
+
 def test_identical_ocr_words_are_located_only_by_unique_neighbours_in_the_same_column():
     from home_study_agent.document_page_question_inventory import _fragment_rows
     from collections import defaultdict

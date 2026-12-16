@@ -10,6 +10,49 @@ def row(text, x, y, w, h, confidence=.95):
     return {'text': text, 'confidence': confidence, 'box': [[x,y],[x+w,y],[x+w,y+h],[x,y+h]]}
 
 
+def test_inline_math_is_only_a_review_of_the_original_line_not_a_fresh_answer():
+    from home_study_agent.local_ocr.arithmetic_region import reread_inline_work
+    from home_study_agent.document_page_question_inventory import inventory_page_questions
+    color = np.full((600,800,3),245,np.uint8)
+    words = ['一共要几份？72÷8=7份）','甲36×4=144c)','2110×3=330（元）']
+    reads = iter(['一共要几份？72÷8=7（份）','甲：36×4=144元）','2:110×3=330（元）'])
+    lines = [row(t,60,100+i*55,380,40) for i,t in enumerate(words)]
+    reread_inline_work(color,lines,lambda _: (next(reads),.92,[],1))
+    assert [l['text'] for l in lines] == words
+    assert all(l['local_reread_conflict'] for l in lines)
+    result = dict(lines=lines,question_blocks=[],quality={'transforms':{'prepared_size':[800,600]}},
+        written_response_candidates=[dict(text=words[2],confidence=.95,review_required=True,
+            basis='response_layout',binding='page_only',bbox=[60/800,210/600,440/800,250/600])])
+    inv=inventory_page_questions([dict(source_id='scan',result=result)],parent_confirmed_physical_page=True)
+    assert not inv['questions']
+    work=inv['written_response_candidates']
+    assert [w['text'] for w in work]==['72÷8=7份）',words[1],words[2]]
+    assert [w['same_frame_reread']['text'] for w in work]==['72÷8=7(份)','甲:36×4=144元)','2:110×3=330(元)']
+    assert all(w['binding']=='page_only' and w['review_required'] and w['reading_conflict']
+               and w['region_scope']=='inline_review' and not w.get('number') for w in work)
+    # Ambiguous label does not silently drop the first digit from the original.
+    assert work[2]['inline_kind']=='possible_label'
+    altered=lines[0]['inline_equation_review']
+    altered['reread']='72÷8=9(份)'
+    assert len(inventory_page_questions([dict(source_id='scan',result=result)])['written_response_candidates'])==2
+
+
+def test_inline_math_rejects_examples_unrelated_answers_low_confidence_and_unmarked_digits():
+    from home_study_agent.local_ocr.arithmetic_region import reread_inline_work
+    color = np.full((600,800,3),245,np.uint8)
+    for text,reading,confidence in [
+        ('示例：还剩多少？25-5=20','示例：还剩多少？25-5=20',.98),
+        ('还有几人？25-5=21','还有几人？25-5=20',.98),
+        ('题号25-5=20','25-5=20',.98),
+        ('乙：25-5=20','乙：25-5=20',.55),
+        ('123×4=492','123×4=492',.99),
+        ('25-5=20','2:5-5=20',.99),
+    ]:
+        line=row(text,50,60,400,50)
+        reread_inline_work(color,[line],lambda _:(reading,confidence,[],1))
+        assert 'inline_equation_review' not in line
+
+
 def paper():
     original = row('15+320=335 682+2=341', 600, 500, 450, 80)
     color = np.full((1200,1600,3),245,np.uint8)

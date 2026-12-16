@@ -642,6 +642,74 @@ def test_goal_then_two_short_utterances_use_only_current_child_facts(page_contex
             assert action.get('source') != 'numbered_page_dictation'
 
 
+def _continue_oral(j, phrases):
+    _ask_seventh(j)
+    for index, text in enumerate(phrases):
+        reply = _native_spoken(j, text, f'fragment-{index}')
+        assert reply['action'].get('source') == 'numbered_page_clarification'
+        assert reply['action']['type'] == 'none' and not j['gateway'].requests
+        done = j['client'].put(f"/v1/agent-turns/{reply['agent_turn_id']}/outcome",
+            json=dict(final_response=reply['response_text'], tool_status='completed'))
+        assert done.status_code == 200
+    return reply
+
+
+@pytest.mark.parametrize('phrases,last', [
+    (['求速度', '小明走了1000米。'], '走了八百米。'),
+    (['求速度', '小明走了1000米。'], '走了一千米。'),
+    (['求速度'], '第一段走了一千米，第二段走了800米。'),
+    (['小明走了1000米，又走了800米。'], '平均每分钟走多少米？'),
+    (['题目问的是周长。'], '带了5元，买了8本。'),
+])
+def test_fragmented_goal_checks_evidence_before_tutor(page_context, phrases, last):
+    j = page_context
+    _continue_oral(j, phrases)
+    reply = _native_spoken(j, last, 'not-a-match')
+    assert reply['action'].get('source') == 'numbered_page_clarification'
+    assert reply['action']['type'] == 'none' and not j['gateway'].requests
+    assert '第7题第2问' in reply['response_text']
+    assert not reply['action']['mastery_update_allowed']
+
+
+@pytest.mark.parametrize('phrases,last', [
+    (['小明走了1000米。','用了五分钟。'], '求速度。'),
+    (['小明走了1000米。','求速度。'], '用了五分钟。'),
+    (['长方形的长是8厘米。', '宽是5厘米。'], '求面积。'),
+])
+def test_reading_one_fact_before_goal_does_not_lose_the_first_clause(page_context, phrases, last):
+    j = page_context
+    _continue_oral(j, phrases)
+    action = _native_spoken(j, last, 'close-question')['action']
+    assert action.get('source') == 'numbered_page_dictation'
+    assert action['type'] == 'ask_tutor' and not action['mastery_update_allowed']
+    assert all(action['question'].count(phrase)==1 for phrase in ['第7题第2问', *phrases, last])
+
+
+@pytest.mark.parametrize('last', ['为什么要用1000米除以5分钟？', '帮我计时5分钟，再休息10分钟。'])
+def test_two_numbers_in_unrelated_speech_do_not_supply_missing_facts(page_context, last):
+    j = page_context
+    _continue_oral(j, ['求速度'])
+    action = _native_spoken(j, last, 'unrelated')['action']
+    assert action.get('source') != 'numbered_page_dictation'
+    assert '第7题第2问' not in action.get('question','')
+
+
+@pytest.mark.parametrize('change', ['first_source','second_source','another_page','another_question'])
+def test_split_facts_do_not_cross_revised_or_superseded_inputs(page_context, change):
+    j = page_context
+    _continue_oral(j, ['小明走了1000米。', '用了5分钟。'])
+    if change in ('first_source', 'second_source'):
+        with j['db'].connect() as c:
+            previous = '小明走了1000米。' if change=='first_source' else '用了5分钟。'
+            assert c.execute("UPDATE voice_input SET transcript='原输入已更正' WHERE session_id=? AND transcript=?",
+                             (j['sid'], previous)).rowcount == 1
+            c.commit()
+    action = _native_spoken(j, '第8题求速度' if change=='another_question' else '求速度', 'new-goal',
+                            reference=j['reference'] if change=='another_page' else None)['action']
+    assert action.get('source') != 'numbered_page_dictation'
+    assert '1000米' not in action.get('question', '') and '5分钟' not in action.get('question','')
+
+
 def test_corrected_quantities_require_new_stem_without_reusing_old_conditions(page_context):
     j = page_context
     _ask_seventh(j)

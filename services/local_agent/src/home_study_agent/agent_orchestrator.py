@@ -1311,8 +1311,13 @@ class AgentOrchestrator:
                 page_clarification = True
                 if oral_problem.get('repeated'):
                     numbered_request = f"我两次听到了相同的数。能把{oral_problem['label']}的条件和要求一起读一遍吗？"
+                elif oral_problem.get('missing'):
+                    request = '能把条件和要求一起读一遍吗？' if oral_problem.get('restart') else '能补读这一句吗？'
+                    numbered_request = f"我还没听清{oral_problem['label']}的{oral_problem['missing']}。{request}"
                 elif oral_problem.get('restart'):
                     numbered_request = f"前面那句我先不用。请把{oral_problem['label']}改好的条件和要求一起读一遍。"
+                elif oral_problem.get('one_fact'):
+                    numbered_request = f"我记下了{oral_problem['label']}的一个条件。能接着往下读吗？"
                 elif oral_problem.get('goal_turn'):
                     numbered_request = f"我记下了{oral_problem['label']}的一个条件。还有哪个已知条件？"
                 elif oral_problem.get('needs_facts'):
@@ -1325,6 +1330,7 @@ class AgentOrchestrator:
                 'type': 'none', 'source': 'numbered_page_clarification', 'local_only': True,
                 'numbered_page_phase': session['state'],
                 **({'spoken_goal_turn': oral_problem['goal_turn']} if oral_problem and oral_problem.get('goal_turn') else {}),
+                **({'spoken_condition_turn': oral_problem['fact_turn']} if oral_problem and oral_problem.get('fact_turn') else {}),
                 **({'numbered_page_prompt': oral_problem['prompt'],
                     'awaiting_spoken_conditions': bool(oral_problem.get('needs_facts')),
                     'awaiting_spoken_goal': not (oral_problem.get('restart') or oral_problem.get('needs_facts'))}

@@ -12,6 +12,47 @@ from test_document_page_question_inventory import A, B, add_work, source
 from test_parent_assisted_pages import BASE, CHILD, LOCAL, unlock
 
 
+def test_two_local_transcripts_share_one_reversible_parent_decision_across_restart(tmp_path,monkeypatch):
+    from test_document_page_question_inventory import _conflicting_strokes
+    settings = Settings(data_dir=tmp_path,database_path=tmp_path/'paper.sqlite',
+                        maintenance_enabled=False,session_token=LOCAL['X-HSC-Session'])
+    def app():
+        return TestClient(create_app(settings),client=('127.0.0.1',4139))
+    with app() as client:
+        client.headers.update(LOCAL)
+        route, db, generation = start_homework(client)
+        pin = unlock(client,setup=True)
+        result = _conflicting_strokes()['result']
+        monkeypatch.setattr(client.app.state.local_ocr,'_process',lambda *_a,**_kw:{
+            **result,'engine':'rapidocr-onnx','pipeline_version':OCR_PIPELINE_VERSION})
+        preview = client.post(route+'/previews',json={**image_request(generation,signed=True),
+                              'client_action_id':'local-reread-camera'}).json()
+        payload=dict(session_id=route.split('/')[3],preview_ids=[preview['preview_id']],subject='数学',
+                     helper='mother',whole_page_assisted=True,client_action_id='local-reread-register')
+        p=client.post(BASE+'/assisted-pages',json=payload,headers=pin).json()
+        row,=p['written_response_candidates']
+        assert not p['questions'] and row['same_frame_reread']['text']=='36÷6=6（个）'
+        detail=BASE+'/assisted-pages/'+p['page_id']
+        review=dict(line_key=row['line_key'],expected_revision=0,client_action_id='verify-alt',
+                    action='save',text=row['same_frame_reread']['text'],question_mistake_id=None)
+        for _ in range(2):
+            saved=client.post(detail+'/handwriting-reviews',json=review,headers=pin).json()
+            updated,=saved['written_response_candidates']
+            assert updated['parent_review_revision']==1
+    with app() as client:
+        client.headers.update(LOCAL)
+        pin=unlock(client,setup=False)
+        reopened,=client.get(detail,headers=pin).json()['written_response_candidates']
+        assert reopened['parent_review']['text']==row['same_frame_reread']['text']
+        assert reopened['text']==row['text'] and reopened['reading_conflict']
+        undo=dict(action='revoke',line_key=row['line_key'],expected_revision=1,client_action_id='undo-alt')
+        restored,=client.post(detail+'/handwriting-reviews',json=undo,headers=pin).json()['written_response_candidates']
+        assert restored['parent_review'] is None and restored['parent_review_revision']==2
+        assert restored['same_frame_reread']==row['same_frame_reread']
+        with db.connect() as c:
+            assert c.execute('SELECT count(*) FROM mistake_learning_original_review').fetchone()[0]==0
+
+
 def test_parent_transcription_is_owned_versioned_reversible_and_separate_from_ocr_and_grades(tmp_path, monkeypatch):
     settings = Settings(data_dir=tmp_path,database_path=tmp_path/'parent.sqlite',
                         maintenance_enabled=False,session_token=LOCAL['X-HSC-Session'])

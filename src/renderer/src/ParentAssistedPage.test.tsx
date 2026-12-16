@@ -97,6 +97,30 @@ it('links the adjacent complementary pair only, keeps opt-out and requires paper
   expect(screen.getByRole('checkbox',{name:/已比对所选 1 条/})).not.toBeChecked()
 })
 
+it('keeps the two readings next to one editor and never saves a guessed answer', async()=>{
+  const page={...receipt,written_response_candidates:[{text:'36÷6=60）',line_key:'f'.repeat(64),binding:'page_only',
+    reading_conflict:true,same_frame_reread:{text:'36÷6=6（个）'}}]}
+  let writes=0
+  async function request<T>(path:string, init?:RequestInit):Promise<T>{
+    if (init?.method==='POST') writes++
+    if (path.endsWith('include_published=true')) return {sessions:[]} as T
+    if (path.endsWith('/sheet-1')) return page as T
+    return {items:[page]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('button',{name:/已入 1 道/}))
+  const pair=await screen.findByRole('group',{name:'同一行的两种读数'})
+  expect(pair).toHaveTextContent('整行识别36÷6=60）同一行局部复读36÷6=6（个）')
+  expect([...pair.querySelectorAll('mark')].map(el=>el.textContent)).toEqual(['0','（个'])
+  fireEvent.click(screen.getByRole('button',{name:'对照原卷核对这行'}))
+  click('试填局部读数')
+  expect(screen.getByLabelText('原卷上的笔迹')).toHaveValue('36÷6=6（个）')
+  fireEvent.change(screen.getByLabelText('原卷上的笔迹'),{target:{value:'手动核对'}})
+  expect(screen.queryByText('试填整行读数')).toBeNull()
+  expect(writes).toBe(0)
+})
+
 it('prefills only the disputed symbol in the original row and never overwrites manual edits', async()=>{
   const page={...receipt,written_response_candidates:[{text:'８ ÷ 2 ÷ 3',line_key:'d'.repeat(64),binding:'page_only',
     operator_reread:{original_symbol:'÷',index:3,alternate_symbols:['+','#'],review_required:true}}]}
@@ -592,6 +616,32 @@ it('compares a new session capture with an old fragment and reads the amended pa
   await screen.findByText(/已入错题本 2 道/)
   expect(attempts[0]).toEqual(attempts[1])
   expect(attempts[0]).toMatchObject({partial_id:'f1',source_session_id:'new-session',preview_id:'newer',parent_confirms_original_page:true})
+})
+
+it.each(['previous','other-line','text','question','no-row'])('keeps an unsaved correction open on a mismatched %s receipt',async mismatch=>{
+  const row={...receipt.written_response_candidates[0],line_key:'a'.repeat(64),parent_review_revision:2}
+  const page={...receipt,written_response_candidates:[row]}
+  async function request<T>(path:string,init?:RequestInit):Promise<T> {
+    if (path.endsWith('/handwriting-reviews')) {
+      const body=JSON.parse(init?.body as string)
+      return {...page,written_response_candidates:mismatch==='no-row'?[]:[{...row,
+        line_key:mismatch==='other-line'?'b'.repeat(64):row.line_key,
+        parent_review_revision:mismatch==='previous'?2:3,
+        parent_review:{text:mismatch==='text'?'旧记录':body.text,question_mistake_id:mismatch==='question'?'mistake-1':null}
+      }]} as T
+    }
+    if (path.endsWith('include_published=true')) return {sessions:[]} as T
+    if (path.endsWith('/sheet-1')) return page as T
+    return {items:[page]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('button',{name:/已入 1 道/}))
+  fireEvent.click(await screen.findByRole('button',{name:'对照原卷核对这行'}))
+  fireEvent.change(screen.getByLabelText('原卷上的笔迹'),{target:{value:'我刚刚改的内容'}})
+  click('保存家长核对')
+  expect(await screen.findByText(/暂未读回核对记录/)).toBeVisible()
+  expect(screen.getByLabelText('原卷上的笔迹')).toHaveValue('我刚刚改的内容')
 })
 
 it('shows scoped cloud evidence and keeps parent corrections separate from machine readings', async () => {

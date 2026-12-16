@@ -26,6 +26,8 @@ type ReviewFocus = { component: 'unit' | 'closing_parenthesis' | 'operator'; str
 
 type ParentRow = {text: string; question_mistake_id: string | null; number: number | null; section: string; updated_at: string}
 type RowRevision = {line_key?: string; parent_review_revision?: number; parent_review?: ParentRow | null
+  same_frame_reread?: {text: string}
+  inline_kind?: 'after_question' | 'label' | 'possible_label'
   operator_reread?: { index?: number; original_symbol: string; alternate_symbols: string[]; review_required: boolean }}
 type Page = {
   page_id: string; child_id: string; session_id: string; subject: string; helper: Helper
@@ -269,6 +271,23 @@ function operatorOptions(initial: string, review: RowRevision['operator_reread']
   return []
 }
 
+function ReadingPair({whole, local}: {whole: string; local: string}) {
+  const a=Array.from(whole), b=Array.from(local)
+  const limit=Math.min(a.length,b.length)
+  let start=0, end=0
+  while(start<limit && a[start]===b[start]) start++
+  while(end<limit-start && a[a.length-1-end]===b[b.length-1-end]) end++
+  function reading(chars:string[]) {
+    const stop=chars.length-end
+    return <span>{chars.slice(0,start).join('')}{stop>start &&
+      <mark>{chars.slice(start,stop).join('')}</mark>}{chars.slice(stop).join('')}</span>
+  }
+  return <div className="assisted-reading-pair" role="group" aria-label="同一行的两种读数">
+    <div><small>整行识别</small>{reading(a)}</div>
+    <div><small>同一行局部复读</small>{reading(b)}</div>
+  </div>
+}
+
 function ParentRowReview({ row, page, initial, detached, request, refresh, onReviewed }: {
   row: RowRevision; page: Page; initial: string; detached?: boolean; request: Request; refresh: () => void
   onReviewed: (lineKey: string) => void
@@ -294,6 +313,20 @@ function ParentRowReview({ row, page, initial, detached, request, refresh, onRev
       const saved=await request<Page>(`/v1/parent/children/${encodeURIComponent(page.child_id)}/mistake-learning/assisted-pages/${encodeURIComponent(page.page_id)}/handwriting-reviews`,
         {method:'POST',body:JSON.stringify({...body,client_action_id}),signal:controller.signal})
       if (saved.child_id !== page.child_id || saved.page_id !== page.page_id) throw Error('scope')
+      const current=(saved.written_response_candidates ?? []).filter(r=>r.line_key===body.line_key)
+      const old=(saved.detached_parent_reviews ?? []).filter(r=>r.line_key===body.line_key)
+      // Revoking a detached correction removes it from the active list. A
+      // current line stays visible and must acknowledge this exact revision.
+      if (detached && action==='revoke') {
+        if (!Array.isArray(saved.detached_parent_reviews) || current.length || old.length) throw Error('review')
+      } else {
+        if (old.length || current.length!==1 || current[0].parent_review_revision!==body.expected_revision+1)
+          throw Error('review')
+        const decision=current[0].parent_review
+        if (action==='save'
+          ? !decision || decision.text!==body.text || decision.question_mistake_id!==body.question_mistake_id
+          : decision!==null) throw Error('review')
+      }
       if (!controller.signal.aborted) { onReviewed(row.line_key); setOpen(false); refresh() }
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -305,11 +338,16 @@ function ParentRowReview({ row, page, initial, detached, request, refresh, onRev
   }
   const saved=row.parent_review
   const options=operatorOptions(initial, row.operator_reread)
+  const localReading=row.same_frame_reread?.text
   return <div data-review-line={detached ? row.line_key : undefined}>{saved && <p>家长对照原卷记录　{saved.text} · {saved.number == null ? '题号待核对' : `${saved.section || ''}第 ${saved.number} 题`}</p>}
     {!detached && <button type="button" className="secondary-button" aria-expanded={open} disabled={busy} onClick={()=>setOpen(!open)}>
       {open ? '收起核对' : '对照原卷核对这行'}</button>}
     {open && <fieldset disabled={busy}><legend>按原卷记录，不计入孩子独立作答</legend>
       <label>原卷上的笔迹<input maxLength={300} value={answer} onChange={e=>setAnswer(e.target.value)}/></label>
+      {localReading && (answer===initial || answer===localReading) &&
+        <button type="button" className="secondary-button" onClick={()=>setAnswer(answer===initial ? localReading : initial)}>
+          {answer===initial ? '试填局部读数' : '试填整行读数'}
+        </button>}
       {options.length > 1 && options.some(o=>o.answer === answer) && <div className="assisted-page-actions">
         <span>对照原卷选择符号，核对整行后再保存。</span>
         {options.map(o=><button type="button" key={o.symbol} aria-pressed={answer===o.answer}
@@ -317,9 +355,9 @@ function ParentRowReview({ row, page, initial, detached, request, refresh, onRev
       </div>}
       <label>这行属于哪道题<select value={question} onChange={e=>setQuestion(e.target.value)}><option value="">暂时无法确定</option>
         {page.questions.filter(q=>q.number!=null).map(q=><option key={q.mistake_id} value={q.mistake_id}>{q.section}第 {q.number} 题　{q.question_text.slice(0,35)}</option>)}
-      </select></label><button type="button" disabled={!answer.trim()} onClick={()=>save('save')}>保存家长核对</button></fieldset>}
-    {saved && <button type="button" disabled={busy} onClick={()=>save('revoke')}>撤销这条家长核对</button>}
-    {feedback && <p role="status">{feedback}<button type="button" onClick={refresh}>刷新核对记录</button></p>}</div>
+      </select></label><button type="button" className="primary-button" disabled={!answer.trim()} onClick={()=>save('save')}>保存家长核对</button></fieldset>}
+    {saved && <button type="button" className="secondary-button" disabled={busy} onClick={()=>save('revoke')}>撤销这条家长核对</button>}
+    {feedback && <p role="status">{feedback}<button type="button" className="secondary-button" onClick={refresh}>刷新核对记录</button></p>}</div>
 }
 
 function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; request: Request; refresh: () => void; onReviewed: (lineKey: string) => void }) {
@@ -359,7 +397,8 @@ function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; reque
           <small>{p.possible_printed_reading.source_ids.length} 张画面的读值一致，是否属于本页仍待核对。</small>
         </details>}</li>)}</ul></section>}
     {!!page.written_response_candidates?.length && <section aria-label="纸面作答待核对"><h5>纸面作答待核对</h5>
-      <ul>{page.written_response_candidates.map((line, index) => <li key={line.line_key ?? index} data-review-line={line.line_key}>{line.text}
+      <ul className="assisted-work-rows">{page.written_response_candidates.map((line, index) => <li key={line.line_key ?? index} data-review-line={line.line_key}>
+        {line.same_frame_reread ? <ReadingPair whole={line.text} local={line.same_frame_reread.text}/> : line.text}
         <small className="assisted-page-source">{line.binding === 'question' && line.number != null ? `第 ${line.number} 题` : line.region_question ? `位于第 ${line.region_question.number} 题下方，读数待核对` : '所属题目待核对'}
           {line.binding === 'question' && line.binding_basis === 'same_frame_print_and_work_region' && '下方的算式'}
           {line.binding_basis === 'same_frame_reread_segment' && '下方的算式（已按笔迹区域复读）'}
@@ -369,7 +408,11 @@ function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; reque
           {' · '}{line.basis === 'separate_ink' ? '按笔迹颜色识别' : '按书写位置识别'}
           {line.reading_conflict && (line.reading_review_reason === 'changed_between_frames'
             ? ' · 同一位置前后读数不同，可能有改写，请对照原卷确认最后的写法'
-            : line.reading_review_reason === 'cloud_disagreement' ? ' · 云端和本机读数不同，请核对算式和题号' : ' · 同一处笔迹有不同读数')}
+            : line.reading_review_reason === 'cloud_disagreement' ? ' · 云端和本机读数不同，请核对算式和题号'
+            : line.inline_kind === 'possible_label' ? ' · 行首可能是标记，请核对第一个数从哪里开始'
+            : line.inline_kind === 'after_question' ? ' · 题干后紧接算式，请核对书写内容和单位'
+            : line.inline_kind === 'label' ? ' · 行首带标记，请核对算式和单位'
+            : ' · 同一处笔迹有不同读数')}
           {line.notation_uncertain && ' · 算式符号待核对'}</small>
         {line.agreed_equation && line.disputed_component === 'unit' && <small className="assisted-page-source">数与算符复读一致　{line.agreed_equation} · 单位待核对</small>}
         {line.notation_reread?.review_required && <small className="assisted-page-source">局部复读为 {line.notation_reread.text}，其中「{line.notation_reread.original_symbol}」也可能是「{line.notation_reread.alternate_symbol}」，请对照原卷确认。</small>}

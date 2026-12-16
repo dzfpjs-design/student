@@ -551,6 +551,75 @@ def _original_line_reading(region, lines):
     return matches[0] if len(matches) == 1 else None
 
 
+def _pair_same_frame_readings(result, seen):
+    """One physical line, one review. Never prefer a reading based on the arithmetic."""
+    lines = result.get('lines') or []
+    local = result.get('local_arithmetic_reread')
+    if not isinstance(local, dict) or not isinstance(local.get('lines'), list):
+        return
+    pairs = defaultdict(list)
+    for row in local['lines']:
+        if (not isinstance(row, dict) or row.get('review_only') is not True
+                or row.get('local_reread_conflict') is not True or not isinstance(row.get('text'), str)
+                or not (box := _line_box(row))):
+            continue
+        region = dict(zip(('x','y','width','height'), box))
+        witness = _original_line_reading(region, lines)
+        if witness:
+            pairs[witness['line_index']].append((row['text'], tuple(box)))
+    for index, matches in pairs.items():
+        if len(matches) != 1 or lines[index].get('local_reread_conflict') is not True:
+            continue
+        whole = seen.get((lines[index]['text'], tuple(_line_box(lines[index]))))
+        local_row = seen.get(matches[0])
+        if (not whole or not local_row or whole['text'] == local_row['text']
+                or not all(w['reading_conflict'] and w['binding'] == 'page_only'
+                           and w['region_scope'] == 'ocr_line' and not w.get('_prompt')
+                           and not w.get('_segment') for w in (whole, local_row))):
+            continue
+        whole['same_frame_reread'] = {k: local_row[k] for k in ('text','region','confidence')}
+        del seen[matches[0]]
+
+
+def _append_inline_reviews(source, seen, size, rows):
+    """Offer a locally cross-read expression without granting question or upload authority."""
+    if not size:
+        return
+    from .local_ocr.arithmetic_region import verified_inline_pair
+    result = source['result']
+    lines = result.get('lines') or []
+    labels = set()
+    examples = {text for block in result.get('question_blocks') or [] if isinstance(block,dict)
+                and isinstance(block.get('text'),str)
+                and re.search(r'示例|参考答案|答案解析|举例|例题|例如|样例|示范',block['text'])
+                for text in block['text'].splitlines()}
+    for index, line in enumerate(lines):
+        if (not isinstance(line,dict) or not line.get('inline_equation_review')
+                or not isinstance(line.get('text'),str) or line['text'] in examples
+                or not _confidence(line.get('confidence')) or not (box:=_line_box(line))):
+            continue
+        pair = verified_inline_pair(lines,index,labels)
+        if not pair:
+            continue
+        x,y,w,h = box
+        key = line['text'],tuple(box)
+        if any(k!=key and _near(k[1],box) for k in seen):
+            continue
+        candidate = dict(text=line['text'],confidence=line['confidence'],basis='response_layout',
+                         bbox=[x/size[0],y/size[1],(x+w)/size[0],(y+h)/size[1]],review_required=True)
+        work = _work_row(source,candidate,rows,size)
+        if not work or (key in seen and (seen[key].get('_prompt') or seen[key].get('same_frame_reread'))):
+            continue
+        kind, original, alternative = pair
+        if kind=='label':
+            labels.add(index)
+        work.update(text=original,inline_kind=kind,region_scope='inline_review',reading_conflict=True)
+        if original!=alternative:
+            work['same_frame_reread'] = dict(text=alternative,region=work['region'],
+                                            confidence=line['inline_equation_review']['confidence'])
+        seen[key]=work
+
+
 def _separate_responses(source):
     """Require the actual same-frame, individually located OCR rows behind each ink claim."""
     result = source['result']
@@ -641,7 +710,12 @@ def _separate_responses(source):
                 blocks.append({**block,'text':'\n'.join(run)})
         else:
             blocks.append(block)
-    return {**source,'result':{**result,'question_blocks':blocks}},list(seen.values())
+    _pair_same_frame_readings(result, seen)
+    _append_inline_reviews(source,seen,size,rows)
+    ordered = list(seen.values())
+    if any('inline_kind' in w for w in ordered):
+        ordered.sort(key=lambda w:(w['region']['y'],w['region']['x']))
+    return {**source,'result':{**result,'question_blocks':blocks}},ordered
 
 
 def _bind_reread_segment(work, segment):
@@ -680,7 +754,7 @@ def _bind_response_rows(works, questions, sources, confirmed_page):
             work.update(binding='question',number=matches[0]['number'],section=matches[0]['section'])
     from .document_answer_regions import corroborate_answer_locations, hold_changed_answer_rows, locate_review_work
     for sid, source in sources.items():
-        local_work = [w for w in works if w['source_id']==sid]
+        local_work = [w for w in works if w['source_id']==sid and not w.get('inline_kind')]
         locate_review_work(source['result'], sid, local_work, questions, confirmed_page=confirmed_page,
                            key=_key, strip_heading=_strip_head, printed_number=_printed_number)
     for work in works:
@@ -696,7 +770,7 @@ def _bind_response_rows(works, questions, sources, confirmed_page):
                       or focus.get('stroke_observation') == 'shorter_than_same_line_digit'):
             work['review_focus'] = focus
     return _group_observations(works, lambda p: (
-        p['region_source_id'] if 'review_focus' in p else None,
+        p['region_source_id'] if 'review_focus' in p or 'same_frame_reread' in p or 'inline_kind' in p else None,
         p['text'], p['number'], p['section'], p['basis'], p['binding'], p['region_scope'],
         p.get('binding_basis'), p.get('authorship'), p.get('reading_conflict'),
         p.get('notation_uncertain', False), tuple((p.get('region_question') or {}).items()),

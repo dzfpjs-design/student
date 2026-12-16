@@ -248,6 +248,93 @@ def test_registered_writing_tracks_fill_occlusion_and_correction_without_carryin
                    {'24+12=36','24+12=37'} for item in history)
 
 
+@pytest.mark.parametrize('first_ink,last_ink', [
+    ('2468÷2=1234', None), (None, '2468÷2=1234'),
+    ('2468÷2=1234', '246÷82=1234'), ('2468÷2=1234', '2468÷2=1234'),
+])
+def test_registered_matching_raw_digits_also_require_matching_ink(first_ink, last_ink):
+    from home_study_agent.document_preview_accumulator import build_page_draft
+    raw = '24682=1234'
+    def source(name, ink):
+        row = dict(text=raw, confidence=.98, original_polygon=[[.2,.3],[.5,.3],[.5,.33],[.2,.33]])
+        if ink:
+            row['ink_reading'] = ink
+        return dict(frame_size=[999.,999.], frame_sha256=sha256(name.encode()).hexdigest(), lines=[row])
+    a = source('first', first_ink)
+    draft = build_page_draft(PAGE, 'first', a, visual_anchor=True)
+    for tag in ['second', 'repeat']:
+        draft = build_page_draft(PAGE, tag, source(tag, last_ink), anchor_id='first', anchor=a,
+                                 previous=draft, visual_matrix=np.eye(2,3), registration={'status':'verified'})
+        assert draft['merged'] and draft['registration']['status'] == 'verified'
+        assert all(line['text'] == raw for line in draft['lines'])
+        if first_ink == last_ink:
+            assert len(draft['lines']) == 1 and not draft['lines'][0]['conflict']
+        else:
+            assert {(line['preview_id'],line.get('ink_reading'),line['status']) for line in draft['lines']
+                    if line['conflict']} == {('first',first_ink,'historical'), (tag,last_ink,'current')}
+
+
+def test_ink_agreement_cannot_replace_different_original_ocr():
+    from home_study_agent.document_preview_accumulator import _merge
+    raw, ink = '24682=1234', '2468÷2=1234'
+    common = dict(confidence=.98, conflict=False, status='current',
+                  canonical_polygon=[[.2,.3],[.5,.3],[.5,.33],[.2,.33]])
+    old = dict(common, preview_id='old', text=raw, ink_reading=ink)
+    new = dict(common, preview_id='new', text=ink)
+    rows, _, _ = _merge([old], [new], 'old', allow_page_reset=False, compact_alternatives=True)
+    assert {(r['preview_id'],r['text']) for r in rows if r['conflict']} == {('old', raw), ('new', ink)}
+
+
+def test_registered_division_candidate_keeps_its_source_through_occlusion_and_restart(
+        tmp_path, cpu_observations, monkeypatch):
+    from test_document_arithmetic_ink import arithmetic_photo
+    raw, ink = '24682=1234', '2468÷2=1234'
+    formula, box = arithmetic_photo(ink)
+    left, top = 88, 644
+    recognize = RapidOcrEngine.recognize_page_orientation
+    cpu_observations['entries'] = ANCHORS
+
+    def raw_ocr(engine, frame, route):
+        if frame.shape[:2] != (1600,1600) or frame[3,4,0] not in (210,211,212):
+            return []
+        lines = recognize(engine, frame, route)
+        if frame[3,4,0] != 212:
+            lines.append(dict(text=raw, confidence=.98, kind='printed',
+                              box=[[x+left,y+top] for x,y in box]))
+        return lines
+    monkeypatch.setattr(RapidOcrEngine, 'recognize_page_orientation', raw_ocr)
+    with client_for(tmp_path) as client:
+        root, _, generation = start_homework(client)
+        route = root + '/previews'
+        captures = []
+        for index in (210,211,212):
+            page = cv2.imdecode(np.frombuffer(raw_frame(index, ANCHORS, transform()), np.uint8), cv2.IMREAD_COLOR)
+            if index != 212:
+                page[top:top+formula.shape[0],left:left+formula.shape[1]] = formula
+            if index == 211:  # The upper dot is covered; raw OCR digits did not change.
+                cv2.rectangle(page, (left+145,top+33), (left+168,top+46), (245,245,245), -1)
+            image = cv2.imencode('.png', page)[1].tobytes()
+            response = client.post(route, json=dict(
+                image_base64=base64.b64encode(image).decode(), frame_signature=sha256(image).hexdigest(),
+                client_action_id=f'page-observation-frame-{index}', expected_generation=generation,
+                expected_lease_id='preview-lease', expected_phase='homework_capture', page_token=PAGE))
+            assert response.status_code == 200
+            captures.append(response.json())
+        first, second, third = captures
+        assert any(line.get('ink_reading') == ink for line in first['page_draft']['lines'])
+        for capture in (second, third):
+            draft = capture['page_draft']
+            assert draft['merged'] and draft['registration']['status'] == 'verified'
+            readings = [line for line in draft['lines'] if line['text'] == raw]
+            assert {(line['preview_id'],line.get('ink_reading')) for line in readings if line['conflict']} == {
+                (first['preview_id'], ink), (second['preview_id'], None)}
+            if capture is third:
+                assert all(line['status']=='historical' for line in readings)
+    with client_for(tmp_path) as restarted:
+        saved = {p['preview_id']:p for p in restarted.get(route).json()['items']}
+        assert all(saved[item['preview_id']] == item for item in captures)
+
+
 def test_answer_revisions_across_regions_keep_fixed_anchor_and_history(tmp_path, cpu_observations):
     first_page = [
         ('The measurement is exactly 917.', .25, .32),
