@@ -34,7 +34,7 @@ const realtimeHarness = vi.hoisted(() => ({ onTurn: null as null | ((text: strin
   props: null as null | { onStatus?: (status: import('./realtimeVoiceRuntime').RealtimeVoiceStatus) => void;
     onPendingInputHandoff?: (inputs: import('./qwenRealtimeVoice').QwenRealtimeQueuedInput[], signal: AbortSignal, retry?: boolean) => Promise<boolean>;
     onPermanentFailure?: (message: string, outcome?: 'input_saved') => void;
-    onRepeatRequired?: (scope: { sessionId: string; childId: string }) => void;
+    onRepeatRequired?: (scope: { sessionId: string; childId: string; savedNoReply?: true }) => void;
     onConversationActiveChange?: (active: boolean) => void; initialConversationActive?: boolean } }))
 vi.mock('./QwenRealtimeVoiceInput', async original => ({ ...await original<typeof import('./QwenRealtimeVoiceInput')>(),
   QwenRealtimeVoiceInput: (props: { onTurn: typeof realtimeHarness.onTurn; onInputCompleted: typeof realtimeHarness.onInputCompleted } & NonNullable<typeof realtimeHarness.props>) => {
@@ -214,7 +214,7 @@ afterEach(async () => {
 })
 
 describe('child interaction surface', () => {
-  it.each(['current', 'foreign_child', 'foreign_session', 'privacy'] as const)('speaks a fixed local recovery cue only for the current child/session: %s', async owner => {
+  it.each(['current', 'saved', 'foreign_child', 'foreign_session', 'privacy'] as const)('speaks a fixed local recovery cue only for the current child/session: %s', async owner => {
     vi.stubGlobal('desktop', ownedVoiceRuntimePolicyDesktop({ getQwenRealtimeSettings: async () => ({ configured: true, enabled: true,
       endpoint: 'synthetic-invalid', model: 'qwen3.8-omni-flash-realtime', voice: 'synthetic' }) }))
     vi.stubGlobal('navigator', { mediaDevices: { enumerateDevices: vi.fn().mockResolvedValue([]) } })
@@ -225,11 +225,15 @@ describe('child interaction surface', () => {
     speech.mockClear(); admission.mockClear()
     if (owner === 'privacy') await act(async () => window.dispatchEvent(new CustomEvent('hsc-privacy-pause')))
     await act(async () => realtimeHarness.props?.onRepeatRequired?.({
+      ...(owner === 'saved' ? { savedNoReply: true } : {}),
       sessionId: owner === 'foreign_session' ? 'other-session' : workspace.session.session_id,
       childId: owner === 'foreign_child' ? 'other-child' : workspace.session.child_id }))
-    if (owner === 'current') {
+    if (owner === 'current' || owner === 'saved') {
+      const guidance = owner === 'saved' ? '刚才的话已保存，但还没收到答复。请再说一次，我接着听。'
+        : '刚才有一段声音没有识别完成。现在可以再说一次。'
+      if (owner === 'saved') expect(await screen.findByText(guidance)).toBeVisible()
       expect(speech).toHaveBeenCalledWith(
-        '刚才有一段声音没有识别完成。现在可以再说一次。', workspace.session.session_id,
+        guidance, workspace.session.session_id,
         expect.any(Function), expect.any(Function), expect.objectContaining({ localOnly: true, isCurrent: expect.any(Function) }))
       const lease = speech.mock.calls[0][4]!.isCurrent!
       expect(lease()).toBe(true); view.unmount(); expect(lease()).toBe(false)

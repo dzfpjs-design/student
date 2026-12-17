@@ -90,6 +90,7 @@ it('prefers context recovery of the same canonical voice and never sends initial
  await f.session.maybeStartHouseholdInput();await f.session.nativeSendTail
  expect(f.sent.some(e=>e.type==='conversation.item.create')).toBe(false)
  f.witness();vi.mocked(f.runtime.loadContext).mockResolvedValue(f.session.nativeContext)
+ f.session.options.nativeActivation.takePersistedVoiceId=()=> 'entry-voice'
  await f.session.maybeRestorePersistedInput();await f.session.nativeSendTail
  f.emit({type:'conversation.item.created',item:{id:'restored-real-item',type:'message',role:'user',content:[{type:'input_text',text:entry.transcript}]}});await f.session.nativeSendTail
  expect(f.sent.filter(e=>e.type==='conversation.item.create')).toHaveLength(1);expect(f.sent.filter(e=>e.type==='response.create')).toHaveLength(1)
@@ -100,6 +101,7 @@ it('recovers only one witnessed persisted original per connection without admitt
  const first={voice_input_id:'canonical-first',client_action_id:'action-first',created_at:'2026-01-01T00:00:00Z',text:'第一句原话'}
  const second={voice_input_id:'canonical-second',client_action_id:'action-second',created_at:'2026-01-01T00:00:01Z',text:'第二句原话'}
  const pending={...context,pending_inputs:[first,second]}
+ f.session.options.nativeActivation.takePersistedVoiceId=()=>first.voice_input_id
  f.session.nativeContext=pending;vi.mocked(f.runtime.loadContext).mockResolvedValue(pending)
  expect(f.session.nativeAppendAllowed()).toBe(true)
  expect(f.session.nativeRestoreTried).toBe(false)
@@ -115,6 +117,7 @@ it('recovers only one witnessed persisted original per connection without admitt
  // owner receives a fresh context containing the second original only.
  f.session.close();const next=fixture(false);await next.ready();next.witness()
  const remaining={...context,pending_inputs:[second]}
+ next.session.options.nativeActivation.takePersistedVoiceId=()=>second.voice_input_id
  next.session.nativeContext=remaining;vi.mocked(next.runtime.loadContext).mockResolvedValue(remaining)
  await next.session.maybeRestorePersistedInput();await next.session.nativeSendTail
  expect(next.sent.filter(e=>e.type==='conversation.item.create')).toEqual([{type:'conversation.item.create',item:{type:'message',role:'user',content:[{type:'input_text',text:second.text}]}}])

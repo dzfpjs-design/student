@@ -155,6 +155,7 @@ it('the real restored-input identity deadline leaves the canonical original unto
  const original={voice_input_id:'public-saved-original',client_action_id:'public-saved-action',created_at:new Date().toISOString(),text:'公开尚未处理的问题'}
  const pending={...context,pending_inputs:[original]}
  f.session.options.nativeActivation.canRecoverPersisted=()=>true
+ f.session.options.nativeActivation.takePersistedVoiceId=()=>original.voice_input_id
  f.runtime.loadContext=vi.fn(async()=>pending);f.session.nativeContext=pending
  f.receive({type:'session.created',session:{id:'supplier-session'}})
  f.receive({type:'session.updated',session:{id:'supplier-session',turn_detection:null}})

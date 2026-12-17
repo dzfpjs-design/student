@@ -152,14 +152,17 @@ class DocumentLearningService:
             raise ValueError("document revision is unavailable in this session")
         source = dict(row)
         source["text"] = str(source.pop("extracted_text") or "")
-        previous = connection.execute("""SELECT r.revision_id,r.artifact_id,a.extracted_text
+        from .observed_question_regions import locally_restricted
+        previous = connection.execute("""SELECT r.revision_id,r.artifact_id,a.extracted_text,a.details_json
             FROM document_page_revision r JOIN capture_artifact a ON a.artifact_id=r.artifact_id
               AND a.child_id=r.child_id AND a.session_id=r.session_id AND a.artifact_type='document_ocr'
             WHERE r.revision_id=? AND r.child_id=? AND r.session_id=? AND r.monitor_id=?
               AND r.revision_index<? AND a.status IN ('completed','quality_warning')""",
             (source["previous_revision_id"], source["child_id"], session_id,
              source["monitor_id"], source["revision_index"])).fetchone()
-        source["previous"] = dict(previous) if previous else None
+        source["previous"] = None
+        if previous and not locally_restricted(previous["details_json"]):
+            source["previous"] = {key: previous[key] for key in ("revision_id", "artifact_id", "extracted_text")}
         source["vision"] = self._vision_evidence(connection, source)
         source["source_hash"] = _hash({key: source[key] for key in (
             "revision_id", "child_id", "session_id", "artifact_id", "text", "content_sha256",
@@ -295,6 +298,10 @@ class DocumentLearningService:
         # Only the purpose-bound paper projection may set isolated_response,
         # after verifying exact character/region provenance and text-only task.
         result = self._base(source, "blocked")
+        from .observed_question_regions import locally_restricted
+        if locally_restricted(source.get("details_json")):
+            result["reason"] = "slanted_layout_review_required"
+            return result, [], False
         text = source["text"]
         normalized = "\n".join(line.strip() for line in text.splitlines() if line.strip())[:12000]
         reason = None

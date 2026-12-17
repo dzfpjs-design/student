@@ -7,6 +7,17 @@ from .document_page_question_inventory import inventory_page_questions
 from .local_ocr.text_geometry import validate
 
 
+def locally_restricted(details):
+    """A tilted page is readable locally but cannot establish row ownership."""
+    from .document_vision import _local_review_only
+    if isinstance(details, str):
+        try:
+            details = json.loads(details)
+        except ValueError:
+            return False
+    return isinstance(details, dict) and _local_review_only(details.get('local_pipeline'))
+
+
 def ensure_schema(c):
     c.executescript('''
         CREATE TABLE IF NOT EXISTS observed_question_source_region(
@@ -27,7 +38,8 @@ def _local_source(c, revision_id, artifact_id, child_id):
     if not row:
         return None
     details=json.loads(row['details_json'] or '{}')
-    if not isinstance(details,dict) or details.get('monitor_capture_kind','single_frame')!='single_frame':
+    if (not isinstance(details,dict) or details.get('monitor_capture_kind','single_frame')!='single_frame'
+            or locally_restricted(details)):
         return None
     pipeline=details.get('local_pipeline') or {}
     frame=details.get('monitor_frame_sha256')
@@ -46,7 +58,8 @@ def _local_source(c, revision_id, artifact_id, child_id):
     if len(jobs)!=1:
         return None
     result=json.loads(jobs[0]['result_json'] or '{}')
-    if not isinstance(result,dict) or result.get('question_blocks')!=pipeline.get('question_blocks'):
+    from .document_vision import _local_review_only
+    if not isinstance(result,dict) or _local_review_only(result) or result.get('question_blocks')!=pipeline.get('question_blocks'):
         return None
     lines=result.get('lines')
     geometry=result.get('text_geometry')
@@ -189,7 +202,12 @@ def occurrence_supported(c, cache, child_id, revision_id, artifact_id, occurrenc
     """Modern region proofs must still verify; legacy contiguous evidence keeps its original rule."""
     key=(child_id,revision_id,artifact_id)
     if key not in cache:
-        cache[key]=verified_occurrences(c,revision_id,artifact_id,child_id)
+        row = c.execute('SELECT details_json FROM capture_artifact WHERE child_id=? AND artifact_id=?',
+                        (child_id,artifact_id)).fetchone()
+        cache[key] = (verified_occurrences(c,revision_id,artifact_id,child_id)
+                      if row and not locally_restricted(row[0]) else None)
+    if cache[key] is None:
+        return False
     bound,valid=cache[key]
     if occurrence_id in bound:
         return occurrence_id in valid and printed_word_key(valid[occurrence_id]['question_text'])==printed_word_key(question)

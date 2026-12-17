@@ -94,6 +94,7 @@ it('a confirmed curriculum dispatch uses the owned Tutor handoff without a concu
   f.receive({type:'input_audio_buffer.committed',item_id:'lesson-input'})
   f.receive({type:'conversation.item.input_audio_transcription.completed',item_id:'lesson-input',transcript:'这个现象是怎么产生的？'})
   await vi.waitFor(()=>expect(f.callbacks.onCurriculumTutor).toHaveBeenCalledTimes(1))
+  expect(f.session.takeUnansweredNativeInput()).toBeUndefined()
   const [text,capture,received,current]=f.callbacks.onCurriculumTutor.mock.calls[0]
   expect([text,capture.sessionId,received]).toEqual(['这个现象是怎么产生的？','local-session',dispatch])
   expect(current()).toBe(true)
@@ -121,6 +122,7 @@ it('two concrete tools share the exact persisted input and emit only true public
   f.receive({ type: 'response.created', response: { id: 'native-response' } })
   for (const call of ['first', 'second']) f.receive({ type: 'response.function_call_arguments.done', response_id: 'native-response',
     call_id: call, name: 'learning_prepare_request', arguments: JSON.stringify({ args: { subject: 'geography' } }) })
+  expect(f.session.takeUnansweredNativeInput()).toBeUndefined()
   f.receive({ type: 'response.done', response: { id: 'native-response', status: 'completed' } })
   await vi.waitFor(() => expect(f.sent.filter(e => e.type === 'conversation.item.create')).toHaveLength(2))
   expect(f.runtime.propose).toHaveBeenCalledTimes(2)

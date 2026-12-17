@@ -5650,7 +5650,9 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
           onRepeatRequired={(scope) => {
             if (!mountedRef.current || speechSuppressedRef.current || privacyStopped
               || scope.sessionId !== workspace.session.session_id || scope.childId !== workspace.session.child_id) return
-            const message = '刚才有一段声音没有识别完成。现在可以再说一次。'
+            const message = scope.savedNoReply
+              ? '刚才的话已保存，但还没收到答复。请再说一次，我接着听。'
+              : '刚才有一段声音没有识别完成。现在可以再说一次。'
             setReply(message)
             speakReply(message, undefined, { localOnly: true,
               isCurrent: () => mountedRef.current && !speechSuppressedRef.current

@@ -130,8 +130,15 @@ def project_daily_visual_evidence(database, child_id: str, day: str, *, local_re
             JOIN daily_session s ON s.session_id=r.session_id AND s.child_id=r.child_id
             WHERE r.child_id=? AND ((julianday(r.created_at)>=julianday(?) AND julianday(r.created_at)<julianday(?))'''
             + extra + ''') ORDER BY julianday(r.created_at),r.revision_id''', params).fetchall()
+        from .observed_question_regions import locally_restricted, occurrence_supported
         valid_pages = {}
+        local_revisions = set()
         for row in rows:
+            restricted = locally_restricted(row['details_json'])
+            if restricted:
+                local_revisions.add(row['revision_id'])
+                if not local_readings or not _timestamp(row['created_at'], start, end):
+                    continue
             confidence = _confidence(row['ocr_confidence'])
             observed_at = row['created_at'] if _timestamp(row['created_at'], start, end) else timed.get(row['revision_id'])
             if observed_at is None:
@@ -154,13 +161,15 @@ def project_daily_visual_evidence(database, child_id: str, day: str, *, local_re
                 invalid += 1
                 continue
             source = 'local_ocr'
+            if restricted and not normalized:
+                continue
             if not normalized:
                 normalized = cloud_page_candidate(row['details_json'])
                 source = 'cloud_page'
             if not normalized:
                 invalid += 1
                 continue
-            page_needs_review = bool(row['review_required']) or row['status'] == 'quality_warning' or confidence < .75
+            page_needs_review = restricted or bool(row['review_required']) or row['status'] == 'quality_warning' or confidence < .75
             if source == 'cloud_page': page_needs_review = True
             valid_pages[row['revision_id']] = (normalized, page_needs_review)
             content_hash = sha256(normalized.encode('utf-8')).hexdigest()
@@ -186,9 +195,10 @@ def project_daily_visual_evidence(database, child_id: str, day: str, *, local_re
             WHERE o.child_id=? AND julianday(o.observed_at)>=julianday(?) AND julianday(o.observed_at)<julianday(?)
             ORDER BY julianday(o.observed_at),o.occurrence_id''',
             (child_id, start.isoformat(), end.isoformat())).fetchall()
-        from .observed_question_regions import occurrence_supported
         proof_cache={}
         for row in occurrences:
+            if row['revision_id'] in local_revisions:
+                continue
             confidence = _confidence(row['confidence'])
             text = _text(row['canonical_text']) if isinstance(row['canonical_text'], str) else ''
             compact = re.sub(r'\s+', '', text).casefold()

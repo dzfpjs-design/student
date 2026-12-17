@@ -209,6 +209,17 @@ class HomeworkVisionCapture:
         return cls(generation, lease)
 
 
+def _local_review_only(result):
+    quality = result.get('quality') if isinstance(result, dict) else None
+    orientation = quality.get('orientation_evidence') if isinstance(quality, dict) else None
+    return isinstance(orientation, dict) and orientation.get('local_review_only') is True
+
+
+def _require_exportable_orientation(result):
+    if _local_review_only(result):
+        raise DocumentVisionError('DOCUMENT_VISION_REGIONS_UNPROVEN', diagnostic_stage='page_direction')
+
+
 def needs_document_vision(artifact: dict, *, include_diagram_hint: bool = True) -> bool:
     text = str(artifact.get('extracted_text') or '').strip()
     details = artifact.get('details') or {}
@@ -249,6 +260,9 @@ class PreviewVisionScope:
         current = _preview_job(db,self.child_id,self.preview_id)
         if current is None or _preview_scope(current) != self:
             raise DocumentVisionError('DOCUMENT_VISION_RECAPTURE_REQUIRED')
+        # A manual retry can supply a prepared sheet instead of a review_result.
+        # Check the persisted source before any new manifest or transmission.
+        _require_exportable_orientation(json.loads(current['result_json']))
 
 
 def _preview_job(db, child_id, preview_id):
@@ -826,6 +840,9 @@ class DocumentVisionService:
                 raise DocumentVisionError("DOCUMENT_VISION_CHILD_NOT_FOUND")
             names = tuple(row[0] for row in db.execute("SELECT nickname FROM child_profile").fetchall())
         session_id = self._require_permission(child_id, session_id, allowed, homework_capture=homework_capture)
+        # A missing crop would otherwise fall through to the whole-page gate.
+        # No image derivative is permitted from a local-only orientation.
+        _require_exportable_orientation(review_result)
         page = prepared_sheet
         photo_revision = None
         if (page is None and review_result and isinstance(homework_capture,(HomeworkVisionCapture, PreviewVisionScope))
@@ -1120,13 +1137,17 @@ class DocumentVisionService:
                 # already reportable, relinquish the SQLite writer before
                 # waiting for the submission guard, then revalidate everything.
                 merged = json.loads(row["details_json"])
+                # Return the blocked attempt to the caller without replacing
+                # a previous read-only result on this local-only capture.
+                keep_history = _local_review_only(review_result) and 'cloud_vision_fallback' in merged
                 merged["cloud_vision_fallback"] = cloud
-                encoded = json.dumps(merged, ensure_ascii=False)
-                if (not guarded and is_report_cloud_page(db, row)
-                        and cloud_page_dependency_bytes(encoded) != cloud_page_dependency_bytes(row["details_json"])):
-                    db.rollback()
-                    return None
-                db.execute("UPDATE capture_artifact SET details_json=? WHERE artifact_id=?", (encoded, artifact_id))
+                if not keep_history:
+                    encoded = json.dumps(merged, ensure_ascii=False)
+                    if (not guarded and is_report_cloud_page(db, row)
+                            and cloud_page_dependency_bytes(encoded) != cloud_page_dependency_bytes(row["details_json"])):
+                        db.rollback()
+                        return None
+                    db.execute("UPDATE capture_artifact SET details_json=? WHERE artifact_id=?", (encoded, artifact_id))
                 db.commit()
                 enriched = dict(row)
                 enriched.pop("details_json")
@@ -1152,6 +1173,9 @@ class DocumentVisionService:
         details = artifact.get('details') or {}
         pipeline = details.get('local_pipeline') or {}
         fallback = {**pipeline,'lines':details.get('lines') or []}
+        if _local_review_only(fallback):
+            # A partially restored or older job may lack the persisted veto.
+            return fallback
         with self.database.connect() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='ocr_job'").fetchone():
                 return fallback

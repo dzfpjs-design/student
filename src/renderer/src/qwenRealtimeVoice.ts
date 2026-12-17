@@ -68,6 +68,7 @@ export type QwenRealtimeSessionCallbacks = {
   /** Store accepted final input independently of supplier tool selection;
    * this notification never executes a semantic action. */
   onInputCompleted?: (utterance: string, capture?: QwenRealtimeInputCapture) => void
+  onNativeUnanswered?: (capture: QwenRealtimeInputCapture) => void
   onWorkspaceInput?: (utterance: string, capture: QwenRealtimeInputCapture, voiceInputId: string) => boolean
   onCurriculumTutor?: (utterance: string, capture: QwenRealtimeInputCapture, dispatch: QwenCurriculumTutorDispatch, isCurrent: () => boolean) => boolean
   onAssistantTranscript?: (text: string) => void
@@ -428,9 +429,9 @@ export class QwenRealtimeVoiceSession {
       inputMode?: VoiceInputMode
       explicitReplyBusy?: () => boolean
       householdEntry?:import('./types').HouseholdNativeEntry
-      onHouseholdEntryConsumed?:(recoveryEligible:boolean)=>void
+      onHouseholdEntryConsumed?:(recoveryEligible:boolean, voiceInputId?: string)=>void
       nativeAudioAllowed?: () => boolean
-      nativeActivation?: { canRecoverPersisted?:()=>boolean; isActive: () => boolean; word: () => string | undefined; onWake: (announce?:boolean) => void; onExplicit?: () => void; onRecoveryWake?: () => void; onPrivacyStop?: () => void;
+      nativeActivation?: { canRecoverPersisted?:()=>boolean; takePersistedVoiceId?:()=>string | undefined; isActive: () => boolean; word: () => string | undefined; onWake: (announce?:boolean) => void; onExplicit?: () => void; onRecoveryWake?: () => void; onPrivacyStop?: () => void;
         recognizeStandby: (wav: string, signal: AbortSignal, actionId: ReturnType<Crypto['randomUUID']>) => Promise<StandbyVoiceInput> }
       captureMetadata?: CaptureScope
       connectionGeneration?: number
@@ -736,6 +737,10 @@ export class QwenRealtimeVoiceSession {
       if(!this.nativeCanDuplex()&&(!this.remotePlaybackObservation||this.nativePlaybackObserverUnavailable||this.nativeAudioDeltaSeen&&!this.playbackStarted)){
         this.fail(new Error('保守收音路径无法确认播放观测健康，正在恢复连接。'));return
       }
+      const unanswered = this.manualAudio?.takeUnanswered(responseId)
+      if (unanswered && this.nativeConversation?.ownsResponse(responseId) && !this.playbackStarted) {
+        this.options.callbacks.onNativeUnanswered?.(unanswered)
+      }
       this.nativeRemoteMediaActive=false;this.syncMicrophoneGate();this.publish('listening',false)
     },1200)
   }
@@ -746,6 +751,7 @@ export class QwenRealtimeVoiceSession {
       &&this.options.nativeAudioAllowed?.()===true&&!!this.nativeConversation?.ownsResponse(responseId)
     const observed=():void=>{
       if(!owns())return
+      this.manualAudio?.takeUnanswered(responseId)
       this.nativeRemoteMediaActive=true;this.syncMicrophoneGate();this.publish('speaking',false)
       this.scheduleNativeQuiet(responseId)
       this.nativeActivityTimer=setTimeout(()=>{
@@ -991,17 +997,22 @@ export class QwenRealtimeVoiceSession {
         if(responseId)void this.runNativeTool(responseId,event)
         return
       case 'response.audio.delta':
-        if(responseId&&this.playbackAuthorized&&this.nativeResponseAllowed()&&this.nativeConversation?.ownsResponse(responseId)&&typeof event.delta==='string'&&this.nativeDownlink?.append(responseId,event.delta)){this.nativeAudioDeltaSeen=true;this.nativeResponseDiagnostics.scheduledPcm(responseId)}
+        if(responseId&&this.playbackAuthorized&&this.nativeResponseAllowed()&&this.nativeConversation?.ownsResponse(responseId)&&typeof event.delta==='string'&&this.nativeDownlink?.append(responseId,event.delta)){
+          this.manualAudio?.takeUnanswered(responseId)
+          this.nativeAudioDeltaSeen=true;this.nativeResponseDiagnostics.scheduledPcm(responseId)
+        }
         return
       case 'response.audio_transcript.delta':
       case 'response.text.delta':
         if(!responseId||!this.playbackAuthorized||!this.nativeConversation?.hasResponse(responseId)||typeof event.delta!=='string')return
         if(!this.nativeConversation.appendDialogue(responseId,event.delta)){this.fail(new Error('云端对话长度超过本轮记录边界。'));return}
+        if (/[^\p{P}\p{Cf}\s]/u.test(event.delta)) this.manualAudio?.takeUnanswered(responseId)
         this.assistantTranscript+=event.delta;this.options.callbacks.onAssistantTranscript?.(this.assistantTranscript);return
       case 'response.audio_transcript.done':
       case 'response.text.done':
         if(!responseId||!this.playbackAuthorized||!this.nativeConversation?.hasResponse(responseId))return
         if(eventText(event)){this.assistantTranscript=eventText(event);this.nativeConversation.replaceDialogue(responseId,this.assistantTranscript)
+          if (/[^\p{P}\p{Cf}\s]/u.test(this.assistantTranscript)) this.manualAudio?.takeUnanswered(responseId)
           this.options.callbacks.onAssistantTranscript?.(this.assistantTranscript)}
         return
       case 'response.audio.done':return // Generation EOS is not physical playback completion.
@@ -1009,6 +1020,10 @@ export class QwenRealtimeVoiceSession {
         if(!responseId)return
         this.responseActive=false
         const terminal=event.response?.status==='completed'?'completed':event.response?.status==='cancelled'?'interrupted':'failed'
+        const unanswered = terminal === 'completed' ? undefined : this.manualAudio?.takeUnanswered(responseId)
+        if (unanswered && terminal === 'failed' && this.nativeConversation?.hasResponse(responseId)) {
+          this.options.callbacks.onNativeUnanswered?.(unanswered)
+        }
         void this.nativeConversation?.finishDialogue(responseId,terminal).catch(()=>this.options.callbacks.onError?.('这轮自然对话尚未确认保存，不能当作学习记录。'))
         const group=this.nativeTools.get(responseId)
         if(group){group.done=true;this.flushNativeTools(responseId)}
@@ -1037,7 +1052,7 @@ export class QwenRealtimeVoiceSession {
       if(this.closed||this.nativeHostConnectionId!==host||!this.nativeOwnerCurrent()||this.options.nativeAudioAllowed?.()!==true)return
       if(admitted.local_control){this.householdEntryConsumed=true;this.options.onHouseholdEntryConsumed?.(false);const retained=this.enterLocalWakeRecovery();if(!retained)this.close('child_safety_recovery');this.options.callbacks.onLocalSafety?.(admitted.local_control,retained);return}
       if(admitted.entry_state!=='unprocessed'||this.nativeContext?.pending_inputs?.some(input=>input.voice_input_id===admitted.voice_input_id)){
-        this.householdEntryConsumed=true;this.options.onHouseholdEntryConsumed?.(admitted.entry_state==='unprocessed');return
+        this.householdEntryConsumed=true;this.options.onHouseholdEntryConsumed?.(admitted.entry_state==='unprocessed',admitted.voice_input_id);return
       }
       const timer=setTimeout(()=>{if(this.householdPending?.entry===entry){this.householdPending=null;this.fail(Error('首次语音原话的供应商身份尚未确认，没有重复操作。'))}},12000)
       this.householdPending={entry,voiceInputId:admitted.voice_input_id,timer}
@@ -1055,9 +1070,18 @@ export class QwenRealtimeVoiceSession {
       if(this.closed||hostId!==this.nativeHostConnectionId||this.nativeLiveInputObserved||!this.nativeAppendAllowed()
         ||this.manualAudio?.pendingCount()||this.responseActive||!activation.canRecoverPersisted?.())return
       qwenNativeContextInstructions(fresh)
-      const original=fresh.pending_inputs?.[0]
-      if(!original)return
       this.nativeRestoreTried=true
+      // A wake-up or another completed utterance is not authorization to
+      // execute an arbitrary orphan. Require a one-shot exact owner witness
+      // and the same original in both snapshots. Never move to the next row.
+      const voice = activation.takePersistedVoiceId?.()
+      if (!voice) return
+      const previous = this.nativeContext?.pending_inputs?.filter(row => row.voice_input_id === voice)
+      const candidates = fresh.pending_inputs?.filter(row => row.voice_input_id === voice)
+      if (previous?.length !== 1 || candidates?.length !== 1) return
+      const original = candidates[0]
+      if (previous[0].client_action_id !== original.client_action_id || previous[0].text !== original.text
+        || previous[0].source_kind !== original.source_kind || previous[0].created_at !== original.created_at) return
       const timer=setTimeout(()=>{if(this.nativeRestore?.original===original){this.clearNativeRestore();this.fail(new Error('已保存原话的恢复身份尚未确认，没有重新执行。'))}},12000)
       this.nativeRestore={original,timer}
       this.send({type:'conversation.item.create',item:{type:'message',role:'user',content:[{type:'input_text',text:original.text}]}})
@@ -1072,7 +1096,7 @@ export class QwenRealtimeVoiceSession {
       const current=()=>!this.closed&&this.nativeHostConnectionId===host&&this.nativeOwnerCurrent()&&this.options.nativeAudioAllowed?.()===true&&this.options.nativeActivation?.isActive()===true
       if(!current()||this.responseActive||this.manualAudio?.pendingCount())return
       if(this.nativeConversation?.startHouseholdInput(item.id,entry.voiceInputId,entry.entry.transcript,current,entry.entry.entry_receipt.issued_at_ms)){
-        this.householdEntryConsumed=true;this.options.onHouseholdEntryConsumed?.(true);this.manualAudio?.requestRestoredResponse(item.id)
+        this.householdEntryConsumed=true;this.options.onHouseholdEntryConsumed?.(false);this.manualAudio?.requestRestoredResponse(item.id)
       }else this.fail(Error('首次原话的持久来源尚未确认，没有执行操作。'))
       return
     }
@@ -1088,6 +1112,9 @@ export class QwenRealtimeVoiceSession {
   private async runNativeTool(responseId:string,event:RealtimeServerEvent):Promise<void>{
     const ledger=this.nativeConversation
     if(!ledger?.hasResponse(responseId)||!event.name||!event.call_id)return
+    // Once a tool can be proposed, retries belong to the durable operation
+    // receipt. Repeating a command can write twice even if no PCM was heard.
+    this.manualAudio?.takeUnanswered(responseId)
     const callId=event.call_id,rawArguments=typeof event.arguments==='string'?event.arguments:'' 
     if(this.seenToolCallIds.has(callId))return
     if(this.seenToolCallIds.size>=1024){this.fail(new Error('本轮工具身份容量已满，正在恢复连接。'));return}
@@ -1157,6 +1184,7 @@ export class QwenRealtimeVoiceSession {
 
   interrupt(): void {
     if (this.closed || this.inputDeliveryFailed) return
+    this.manualAudio?.takeUnanswered()
     this.replyGeneration += 1
     this.cancelActiveInference()
     this.settlePlayback(false)
@@ -1244,6 +1272,10 @@ export class QwenRealtimeVoiceSession {
       || this.pendingToolCalls.length > 0 || this.toolRunning || this.drainingCommittedTurns
       || this.drainingToolCalls || this.recoveringUntooledTurn || this.pendingPlayback !== null || this.drainingPlayback !== null
     return { current: true, ...health, pending: health.pending || unfinished }
+  }
+
+  takeUnansweredNativeInput(): QwenRealtimeInputCapture | undefined {
+    return this.manualAudio?.takeUnanswered()
   }
 
   takePendingInputsForReconnect(): QwenRealtimeQueuedInput[] {

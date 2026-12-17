@@ -7,10 +7,10 @@ import subprocess
 import sys
 import os
 import time
-from types import SimpleNamespace
 
 import pytest
 
+from home_study_agent.config import Settings
 from home_study_agent.database import Database
 from home_study_agent.document_learning import DocumentLearningService, REQUEST_TYPE
 import home_study_agent.document_learning as module
@@ -47,7 +47,8 @@ def setup(tmp_path, **kwargs):
     database, monitor = _service(tmp_path)
     monitor.start("study", "start")
     PrivacyLifecycleService(database, tmp_path).initialize()
-    settings = SimpleNamespace(model_provider="test", model_name="text-model", model_timeout_seconds=12)
+    settings = Settings(data_dir=tmp_path, database_path=database.path, model_provider="test",
+                        model_name="text-model", model_timeout_seconds=12)
     gateway = Gateway()
     service = DocumentLearningService(database, gateway, settings=settings, **kwargs)
     return database, monitor, gateway, service, settings
@@ -162,10 +163,12 @@ def test_pending_survives_new_process_and_runs_once(tmp_path):
     code = """
 import asyncio,json,sys
 from pathlib import Path
-from types import SimpleNamespace
+from home_study_agent.config import Settings
 from home_study_agent.database import Database
 from home_study_agent.document_learning import DocumentLearningService
-s=DocumentLearningService(Database(Path(sys.argv[1])),None,settings=SimpleNamespace(model_timeout_seconds=12))
+path = Path(sys.argv[1])
+s=DocumentLearningService(Database(path),None,settings=Settings(
+    data_dir=path.parent, database_path=path, model_provider='test', model_name='text-model', model_timeout_seconds=12))
 print(json.dumps(asyncio.run(s.process_pending())))
 """
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
@@ -342,6 +345,44 @@ def vision_receipt(database, settings, *, confidence=.6, text="底边长8厘米�
                            (json.dumps({"cloud_vision_fallback": payload}),))
         connection.commit()
     return payload
+
+
+def test_restarted_local_only_page_cannot_feed_analysis_or_the_next_page(tmp_path):
+    database, monitor, gateway, service, settings = setup(tmp_path)
+    private = "第1题 一份资料包括十八张图，六份资料共有多少张图？"
+    _artifact(database, "page", private)
+    receipt = vision_receipt(database, settings)
+    pipeline = {"quality": {"orientation_evidence": {"local_review_only": True, "ambiguous": False}}}
+    with database.connect() as connection:
+        connection.execute("""UPDATE capture_artifact SET details_json=json_set(details_json,
+            '$.local_pipeline', json(?)) WHERE artifact_id='page'""", (json.dumps(pipeline),))
+        connection.commit()
+    first = monitor.record_revision("study", "page", "page", "first-slanted-page")["revision_id"]
+    service.enqueue("study", first)
+
+    reopened = Database(database.path)
+    restarted = DocumentLearningService(reopened, gateway, settings=settings)
+    blocked, = asyncio.run(restarted.process_pending())
+    assert blocked["status"] == "blocked" and blocked["reason"] == "slanted_layout_review_required"
+    assert not blocked["observations"] and not blocked["hypotheses"] and not blocked["mastery_update"]
+    assert not gateway.requests
+    with reopened.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM model_call").fetchone()[0] == 0
+        assert connection.execute("SELECT extracted_text FROM capture_artifact WHERE artifact_id='page'").fetchone()[0] == private
+
+    second = revision(reopened, DocumentMonitoringService(reopened), WORD_PROBLEM, key="next-page")
+    result = asyncio.run(restarted.analyze_revision("study", second))
+    assert result["status"] == "completed" and result["source"] == "cloud_ocr_text"
+    assert len(gateway.requests) == 1
+    assert json.loads(gateway.requests[0].messages[1]["content"])["untrusted_ocr_lines"] == [WORD_PROBLEM]
+    context = restarted.context_for_session("study")
+    assert context["latest_revision_id"] == second and context["observations"] == result["observations"]
+    assert private not in str(context) and receipt["blocks"][0]["text"] not in str(context)
+    with reopened.connect() as connection:
+        assert restarted._load(connection, "study", second)["previous"] is None
+    again = DocumentLearningService(Database(database.path), gateway, settings=settings)
+    assert asyncio.run(again.analyze_revision("study", first)) == blocked
+    assert len(gateway.requests) == 1
 
 
 @pytest.mark.parametrize("ocr", ["", "第1题 根据下图计算面积", "识别残缺"])

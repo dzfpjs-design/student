@@ -192,7 +192,7 @@ class DocumentMonitoringService:
     @staticmethod
     def _backfill_inline_answers(connection):
         """Only supplement existing occurrences backed by the original successful OCR receipt."""
-        from .observed_question_regions import printed_word_key
+        from .observed_question_regions import locally_restricted, printed_word_key
         pending = connection.execute('''SELECT r.revision_id FROM document_page_revision r WHERE NOT EXISTS (
             SELECT 1 FROM document_inline_answer_projection p WHERE p.revision_id=r.revision_id)''').fetchall()
         if not pending:
@@ -225,7 +225,8 @@ class DocumentMonitoringService:
                 receipt = json.loads(row['result_json'])
             except (ValueError, TypeError):
                 continue
-            if not isinstance(details,dict) or not isinstance(receipt,dict) or details.get('cloud_vision_fallback') != receipt:
+            if (not isinstance(details,dict) or locally_restricted(details) or not isinstance(receipt,dict)
+                    or details.get('cloud_vision_fallback') != receipt):
                 continue
             cloud_blocks = DocumentMonitoringService._cloud_question_blocks(details)
             pipeline = details.get('local_pipeline')
@@ -431,15 +432,17 @@ class DocumentMonitoringService:
                 return result
             previous = connection.execute(
                 f"""SELECT r.revision_id,r.revision_index,r.created_at,r.change_summary_json,
-                          r.child_id,r.session_id,r.content_sha256,a.artifact_id,a.extracted_text
+                          r.child_id,r.session_id,r.content_sha256,a.artifact_id,a.extracted_text,a.details_json
                    FROM document_page_revision r LEFT JOIN {_REVISION_ARTIFACT}
                    WHERE r.monitor_id=? ORDER BY r.revision_index DESC LIMIT 1""",
                 (monitor["monitor_id"],),
             ).fetchone()
             next_index = previous['revision_index'] + 1 if previous else 1
+            from .observed_question_regions import locally_restricted
             # A broken reference must not leak text through the next page's removed lines.
             if previous and (previous['child_id'] != monitor['child_id'] or previous['session_id'] != session_id
-                             or not previous['artifact_id'] or not self._accepted_text_matches(previous)):
+                             or not previous['artifact_id'] or not self._accepted_text_matches(previous)
+                             or locally_restricted(previous['details_json'])):
                 previous = None
             current_text = self._normalized_text(artifact["extracted_text"] or "")
             previous_text = self._normalized_text((previous["extracted_text"] or "") if previous else "")
@@ -449,7 +452,8 @@ class DocumentMonitoringService:
             confidence = float(artifact["confidence"] or 0)
             # High character confidence cannot repair a cropped margin,
             # uncertain orientation or shadow over a line of handwriting.
-            review_required = artifact["status"] == "quality_warning" or confidence < .75
+            review_required = (artifact["status"] == "quality_warning" or confidence < .75
+                               or locally_restricted(artifact['details_json']))
             study_signal = self._study_signal(
                 connection,
                 monitor["monitor_id"],
@@ -486,6 +490,18 @@ class DocumentMonitoringService:
             connection.commit()
             return result
 
+    def capture_scope(self, session_id: str, phase=None, generation=None) -> tuple[str, int]:
+        """Validate the live owner, lease and generation without projecting page history."""
+        with self.database.connect() as connection:
+            connection.execute("BEGIN")
+            monitor = self._active_monitor(connection, session_id)
+            current_phase = self._active_study_session(session_id, connection)["state"]
+            if phase is not None and current_phase != phase:
+                raise ValueError("document observation phase changed")
+            if generation is not None and monitor["generation"] != generation:
+                raise ValueError("document observation was superseded")
+            return current_phase, monitor["generation"]
+
     def status(self, session_id: str) -> dict:
         with self.database.connect() as connection:
             connection.execute("BEGIN")
@@ -510,20 +526,21 @@ class DocumentMonitoringService:
             if connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_vision_request'"
             ).fetchone():
-                # Count persisted requests, not artifact flags or duplicate references.
+                # Parse each session artifact once. A correlated EXISTS used to
+                # rescan the entire OCR history for each cloud request.
                 cloud_image_calls = connection.execute(
                     """SELECT COUNT(*) FROM document_vision_request AS request
                        WHERE request.child_id=? AND request.status IN ('reserved','succeeded','failed')
-                         AND EXISTS (
-                           SELECT 1 FROM capture_artifact AS artifact
-                           WHERE artifact.child_id=request.child_id AND artifact.session_id=?
-                             AND json_extract(
+                         AND request.request_id IN (
+                           SELECT json_extract(
                                CASE WHEN json_valid(artifact.details_json)
                                     THEN artifact.details_json ELSE '{}' END,
                                '$.cloud_vision_fallback.request_id'
-                             )=request.request_id
+                             )
+                           FROM capture_artifact AS artifact
+                           WHERE artifact.session_id=? AND artifact.child_id=?
                          )""",
-                    (monitor["child_id"], session_id),
+                    (monitor["child_id"], session_id, monitor["child_id"]),
                 ).fetchone()[0]
             return {
                 **dict(monitor),
@@ -830,7 +847,8 @@ class DocumentMonitoringService:
             return
         # A candidate includes pixels from older instants. Neither normal
         # processing nor restart/backfill may turn it into question evidence.
-        if isinstance(details, dict) and details.get('monitor_capture_kind') == 'multiframe_candidate':
+        from .observed_question_regions import locally_restricted
+        if locally_restricted(details) or (isinstance(details, dict) and details.get('monitor_capture_kind') == 'multiframe_candidate'):
             return
         pipeline = details.get("local_pipeline") if isinstance(details, dict) else None
         blocks = pipeline.get("question_blocks") if isinstance(pipeline, dict) else None
@@ -1171,6 +1189,25 @@ class DocumentMonitoringService:
                 allowed['status'] = 'deleted'
             result['page_source'] = allowed
         text = DocumentMonitoringService._normalized_text(result['extracted_text'] or '')
+        from .textbook_content import textbook_content
+        book = textbook_content(text)
+        if book:
+            result['textbook'] = book
+        from .observed_question_regions import locally_restricted
+        if locally_restricted(details):
+            # Preserve the locally readable page even when replaying a receipt
+            # created before the restriction. Never infer questions or progress.
+            result.pop('change_summary_json')
+            result.pop('study_signal_json')
+            result.update(observed_questions=[], observed_question_count=0,
+                          marked_question_count=0, observed_answer_evidence_count=0,
+                          observed_handwritten_question_count=0, queued_mistake_candidate_count=0,
+                          auto_saved_mistakes=[], paper_work_readings=[], paper_inventory=None,
+                          review_required=True, raw_image_transmitted=False,
+                          change_summary=DocumentMonitoringService._change_summary('', ''),
+                          study_signal=dict(kind='needs_review', may_prompt_child=False, confidence=0,
+                                            reason='纸面倾斜，文字已保存在本机，题目和书写位置待核对。'))
+            return result
         try:
             candidates = MistakeCaptureService._marked_wrong_questions(details) if isinstance(details, dict) else []
         except (ValueError, TypeError, OverflowError):
@@ -1235,10 +1272,6 @@ class DocumentMonitoringService:
                     ORDER BY crop.mistake_id''', (revision_id, result['child_id']))]
         result["change_summary"] = json.loads(result.pop("change_summary_json"))
         result["study_signal"] = json.loads(result.pop("study_signal_json"))
-        from .textbook_content import textbook_content
-        book = textbook_content(result.get('extracted_text'))
-        if book:
-            result['textbook'] = book
         result["review_required"] = bool(result["review_required"])
         result["raw_image_transmitted"] = False
         return result

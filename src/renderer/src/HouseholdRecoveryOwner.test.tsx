@@ -60,3 +60,73 @@ it('safety/processed/readonly consumption does not turn into a new recovery exec
  expect(current.currentOptions.nativeActivation.canRecoverPersisted()).toBe(false);expect(p.onHouseholdEntryConsumed).toHaveBeenCalledTimes(1)
  expect(h.sent).toEqual([]);expect(p.nativeRuntime.propose).not.toHaveBeenCalled()
 })
+
+it('restores only the witnessed household entry when an older pending write is first, at most once across connections', async () => {
+  const p=props()
+  const earlier = {voice_input_id:'older-input',client_action_id:'older-action',created_at:'2026-10-28T00:00:00Z',text:'写入另一份记录'}
+  vi.mocked(p.nativeRuntime.loadContext).mockResolvedValue({...context,pending_inputs:[earlier,...context.pending_inputs!]})
+  render(<QwenRealtimeVoiceInput {...p}/>); await advance(0)
+  await act(async () => h.instances[0].maybeStartHouseholdInput())
+  for (const [index,delay] of [1000,3000].entries()) {
+    await act(async()=>h.instances[index].fail(Error('QWEN_NATIVE_SOCKET_POLICY_UNCONFIRMED')))
+    await advance(delay+1)
+    const next=h.instances[index+1]
+    await act(async()=>{await next.maybeRestorePersistedInput();await next.nativeSendTail})
+  }
+  expect(h.sent.filter(e=>e.type==='conversation.item.create').map(e=>e.item.content[0].text)).toEqual([entry.transcript])
+  expect(p.nativeRuntime.propose).not.toHaveBeenCalled()
+})
+
+it.each(['unanswered','scheduled','screen','workspace','empty reply','topic changed','privacy'] as const)(
+  'keeps a saved PTT question isolated through a socket interruption at 3.3 seconds (%s)', async scenario => {
+    const cue=vi.fn()
+    const p={...props(), householdEntry:undefined, visibleLearningSource:false, onRepeatRequired:cue,
+      onWorkspaceInput:vi.fn(()=>scenario==='workspace'), onAssistantTranscript:vi.fn()}
+    const transcript='这道题为什么要用除法？'
+    vi.mocked(p.nativeRuntime.admit).mockResolvedValue({voice_input_id:'current-input'})
+    const question={voice_input_id:'current-input',client_action_id:'current-action',created_at:new Date().toISOString(),text:transcript}
+    vi.mocked(p.nativeRuntime.loadContext).mockResolvedValue({...context,pending_inputs:[...context.pending_inputs!,question]})
+    const view=render(<QwenRealtimeVoiceInput {...p}/>);await advance(0)
+    const first=h.instances[0]
+    first.nativeDownlink={begin:vi.fn(),append:vi.fn(()=>true),cancel:vi.fn(),dispose:vi.fn()}
+    const receive=(event:unknown)=>first.receive(JSON.stringify(event))
+    await act(async()=>{
+      expect(first.manualAudio.beginExplicitTurn()).toBe(true)
+      for(let i=0;i<8;i++) first.manualAudio.processFrame(new Float32Array(1024).fill(.04),16000,'explicit')
+      expect(first.manualAudio.finishExplicitTurn()).toBe(true)
+      await first.nativeSendTail
+      receive({type:'input_audio_buffer.committed',item_id:'input'})
+      receive({type:'conversation.item.input_audio_transcription.completed',item_id:'input',transcript})
+    })
+    await advance(0)
+    expect(p.nativeRuntime.admit).toHaveBeenCalledOnce()
+    expect(p.onWorkspaceInput).toHaveBeenCalledOnce()
+    if (scenario==='scheduled'||scenario==='screen'||scenario==='empty reply') await act(async()=>{
+      receive({type:'response.created',response:{id:'answer'}})
+      if(scenario==='empty reply')receive({type:'response.done',response:{id:'answer',status:'completed'}})
+      else if(scenario==='screen')receive({type:'response.text.delta',response_id:'answer',delta:'已经开始回答'})
+      else for(let i=0;i<13;i++)receive({type:'response.audio.delta',response_id:'answer',delta:'AAAAAAAA'})
+    })
+    if(scenario==='scheduled')expect(first.nativeDownlink.append).toHaveBeenCalledTimes(13)
+    if(scenario==='screen')expect(p.onAssistantTranscript).toHaveBeenCalledWith('已经开始回答')
+    await advance(3300)
+    await act(async()=>first.fail(Error('QWEN_NATIVE_SOCKET_POLICY_UNCONFIRMED')))
+    if(scenario==='privacy')await act(async()=>window.dispatchEvent(new CustomEvent('hsc-privacy-pause')))
+    if(scenario==='topic changed')view.rerender(<QwenRealtimeVoiceInput {...p} visibleLearningSource/>)
+    if(scenario==='unanswered')expect(p.onStatus).toHaveBeenLastCalledWith(expect.objectContaining({
+      phase:'recovering',detail:expect.stringContaining('刚才的话已保存')}))
+    expect(cue).toHaveBeenCalledTimes(scenario==='empty reply'?1:0)
+    await advance(1001)
+    if (scenario!=='privacy') {
+      const next=h.instances[1]
+      await act(async()=>{await next.maybeRestorePersistedInput();await next.nativeSendTail})
+      expect(next.currentOptions.nativeActivation.canRecoverPersisted()).toBe(false)
+    }
+    await advance(3000)
+    if(scenario==='unanswered'||scenario==='empty reply')expect(cue).toHaveBeenCalledExactlyOnceWith({sessionId:'session',childId:'child',savedNoReply:true})
+    else expect(cue).not.toHaveBeenCalled()
+    expect(h.sent.some(e=>e.type==='conversation.item.create')).toBe(false)
+    expect(p.nativeRuntime.admit).toHaveBeenCalledOnce()
+    expect(p.nativeRuntime.propose).not.toHaveBeenCalled()
+    expect(p.onTurn).not.toHaveBeenCalled()
+  })

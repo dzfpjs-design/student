@@ -223,7 +223,8 @@ it('canonical orphan waits for human activation, exact controlled item ACK binds
   const f=fixture(),original={voice_input_id:'old-voice',client_action_id:'old-input',created_at:'2026-10-28T12:00:00Z',text:'继续复习水循环'}
   vi.mocked(f.runtime.loadContext).mockResolvedValue({...context,pending_inputs:[original]})
   await f.ready();await f.session.maybeRestorePersistedInput();expect(f.sent.some(e=>e.type==='conversation.item.create')).toBe(false)
-  f.witness();await f.session.maybeRestorePersistedInput();await f.session.nativeSendTail
+  f.witness();f.session.options.nativeActivation.takePersistedVoiceId=()=>original.voice_input_id
+  await f.session.maybeRestorePersistedInput();await f.session.nativeSendTail
   const create=f.sent.find(e=>e.type==='conversation.item.create');expect(create.item).toEqual({type:'message',role:'user',content:[{type:'input_text',text:original.text}]})
   f.emit({type:'conversation.item.created',item:{id:'wrong-content-item',type:'message',role:'user',content:[{type:'input_text',text:'另外一句'}]}})
   expect(f.sent.some(e=>e.type==='response.create')).toBe(false)

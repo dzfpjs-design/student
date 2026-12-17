@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from importlib.util import find_spec
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -47,7 +48,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 28
+OCR_PIPELINE_VERSION = 29
 
 
 def _incomplete_reread(reading: dict) -> bool:
@@ -418,6 +419,16 @@ class LocalOcrService:
             quality['issues'].append('possible_double_page_manual_split_required')
             quality['passed'] = False
         orientation_ambiguous = quality['orientation_evidence']['ambiguous']
+        # Direction and ownership are different questions. A slanted paragraph
+        # is readable, but its axis-aligned crop can include a neighbouring row.
+        slant = _slanted_layout(lines)
+        if slant:
+            lines = [lines[i] for i in _slanted_order(lines, slant[0])]
+            quality['orientation_evidence']['local_review_only'] = True
+        local_only = quality['orientation_evidence'].get('local_review_only') is True
+        if local_only:
+            quality['issues'].append('slanted_layout_review_required')
+            quality['passed'] = False
         quality["transforms"]["orientation_degrees"] = orientation_degrees
         quality["transforms"]["mirror_horizontal"] = mirror_horizontal
         quality["transforms"]["orientation_auto_corrected"] = (orientation_degrees != 0 or mirror_horizontal) and not orientation_ambiguous
@@ -429,12 +440,12 @@ class LocalOcrService:
         quality["orientation_trials"] = orientation_trials
         # Containment in the detector polygon does not prove that the recognizer
         # transcribed a thin mark before a number. Retain the whole-page reading.
-        boundary_leads = _boundary_equations(prepared, lines, quality)
+        boundary_leads = [] if local_only else _boundary_equations(prepared, lines, quality)
         sign_review = []
         for index, *_ in boundary_leads:
             lines[index] = dict(lines[index], local_reread_conflict=True)
         local_arithmetic = {'attempted': False, 'lines': []}
-        if not orientation_ambiguous and engine.name == RapidOcrEngine.name:
+        if not local_only and not orientation_ambiguous and engine.name == RapidOcrEngine.name:
             lines = reread_operator_ink(prepared_color, lines)
 
             def read_crop(crop):
@@ -530,13 +541,18 @@ class LocalOcrService:
             raise OcrEngineUnavailable("No local OCR engine is healthy")
         confidence = round(sum(line["confidence"] for line in lines) / len(lines), 3) if lines else 0.0
         questions = _segment_questions(lines, prepared.shape[1], prepared.shape[0])
+        if local_only:
+            for block in questions:
+                if "page_layout_unresolved" not in block["boundary_review_reasons"]:
+                    block["boundary_review_reasons"].append("page_layout_unresolved")
+                block["needs_manual_boundary_check"] = True
         if confidence < .78:
             for block in questions:
                 block["boundary_review_reasons"].append("low_frame_ocr_confidence")
                 block["needs_manual_boundary_check"] = True
-        correction_candidates = _marked_question_candidates(prepared_color, questions, lines=lines)
+        correction_candidates = [] if local_only else _marked_question_candidates(prepared_color, questions, lines=lines)
         written_responses = []
-        if not orientation_ambiguous and text_geometry:
+        if not local_only and not orientation_ambiguous and text_geometry:
             from .written_responses import attach_written_responses
             written_responses = attach_written_responses(prepared_color, questions, [*lines, *local_arithmetic['lines']])
         # Legacy consumers treat this list as suspected errors and use confidence
@@ -1008,6 +1024,68 @@ def _orientation_trial(degrees: int, lines: list[dict], score: float, engine=Non
     }
 
 
+def _oblique_baseline(line):
+    """Measure the long edges of a rotated line, independent of its first corner."""
+    try:
+        box = np.asarray(line.get('box'), dtype=float)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if (box.shape != (4, 2) or not np.isfinite(box).all()
+            or np.any(np.abs(box) > 32768) or not cv2.isContourConvex(box.astype(np.float32))):
+        return None
+    edges = np.roll(box, -1, axis=0) - box
+    lengths = np.linalg.norm(edges, axis=1)
+    start = int(lengths.argmax())
+    long = [start, (start + 2) % 4]
+    short = lengths[[(start + 1) % 4, (start + 3) % 4]]
+    if min(short) < 3 or min(lengths[long]) < 2.5 * max(short):
+        return None
+    # A sideways OCR crop can also score highly. Leave a guard band on
+    # both sides of 45 degrees so perpendicular trials cannot both qualify.
+    slopes = []
+    for dx, dy in edges[long]:
+        if abs(dx) < 1 or abs(dy) >= .87 * abs(dx):
+            return None
+        slopes.append(math.degrees(math.atan(dy / dx)))
+    if abs(slopes[0] - slopes[1]) > 4:
+        return None
+    return sum(slopes) / 2, box.mean(axis=0), float(max(short))
+
+
+def _slanted_layout(lines: list[dict]) -> tuple[float, float, bool] | None:
+    """Return angle, coverage and confidence of independent, parallel baselines."""
+    candidates = []
+    total = 0
+    for line in lines:
+        count = len(str(line.get('text', '')).strip())
+        if count >= 3:
+            total += count
+        if count >= 4 and (baseline := _oblique_baseline(line)):
+            candidates.append((*baseline, count, .78 <= float(line.get('confidence', 0)) <= 1))
+    if len(candidates) < 3:
+        return None
+    angle = float(np.median([row[0] for row in candidates]))
+    if abs(angle) < 20:
+        return None
+    a = math.radians(angle)
+    normal = (-math.sin(a), math.cos(a))
+    positions = sorted((float(np.dot(center, normal)), height, count, strong)
+                       for slope, center, height, count, strong in candidates if abs(slope - angle) <= 4)
+    edge = -math.inf
+    distinct = characters = strong_rows = strong_chars = 0
+    for position, height, count, strong in positions:
+        if position - .4 * height >= edge:
+            distinct += 1
+            characters += count
+            if strong:
+                strong_rows += 1
+                strong_chars += count
+            edge = position + .4 * height
+    if distinct < 3 or characters < 24 or characters < .7 * total:
+        return None
+    return angle, characters / total, strong_rows >= 3 and strong_chars >= max(24, .7 * total)
+
+
 def _horizontal_text_fraction(lines: list[dict]) -> float:
     total = horizontal = 0
     for line in lines:
@@ -1018,6 +1096,12 @@ def _horizontal_text_fraction(lines: list[dict]) -> float:
         total += count
         if box[2] >= box[3] * 1.5:
             horizontal += count
+    if total >= 24 and horizontal < .7 * total:
+        supported = _slanted_layout(lines)
+        if supported:
+            # Keep a geometrically plausible competitor in the direction vote,
+            # even when its text confidence falls just below the acceptance bar.
+            return supported[1]
     return horizontal / total if total else 0.0
 
 
@@ -1053,6 +1137,9 @@ def _page_orientation_evidence(recognized, best) -> dict:
     supports_global = callable(getattr(best[2], 'recognize_page_orientation', None))
     same_engine = all(item[2] is best[2] for item in recognized)
     reasons = []
+    slant = _slanted_layout(best[4])
+    if slant and not slant[2]:
+        reasons.append('slanted_text_unverified')
     if not supports_global or not same_engine:
         reasons.append('orientation_engine_unverified')
     selected_mirror = _candidate_mirror(best)
@@ -1084,6 +1171,7 @@ def _page_orientation_evidence(recognized, best) -> dict:
         'method': 'whole_page_trials_without_crop_classifier' if supports_global and same_engine else 'unverified_engine_trials',
         'selected_engine': best[2].name, 'selected_supports_global_contract': supports_global,
         'same_engine_trials': same_engine, 'minimum_score_margin': .05,
+        **({'baseline_degrees': round(slant[0], 2), 'local_review_only': True} if slant else {}),
         'selected_quality_score': round(_orientation_quality_score(best[4]), 4),
         'completed_directions': sorted(completed_directions),
         'completed_mirror_states': sorted(mirror_states),
@@ -1416,6 +1504,31 @@ def _block(lines: list[dict], page_width: int | None = None, page_height: int | 
             "auto_accept_allowed": False}
 
 
+def _slanted_order(lines: list[dict], angle: float) -> list[int]:
+    """Order the original polygons in page coordinates, without moving their pixels."""
+    a = math.radians(angle)
+    basis = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+    rows, heights = [], []
+    for index, line in enumerate(lines):
+        if _line_bbox(line) is None:
+            rows.append((math.inf, math.inf, index))
+            continue
+        points = np.asarray(line['box'], dtype=float).reshape(-1, 2) @ basis
+        x, y = points.min(axis=0)
+        heights.append(points[:, 1].max() - y)
+        rows.append((y, x, index))
+    tolerance = max(3., .4 * float(np.median(heights))) if heights else 3.
+    order, band = [], []
+    for y, x, index in sorted(rows):
+        if band and y > top + tolerance:
+            order.extend(i for _, i in sorted(band))
+            band = []
+        if not band:
+            top = y
+        band.append((x, index))
+    return order + [i for _, i in sorted(band)]
+
+
 def _reading_order(lines: list[dict], page_width: int | None, page_height: int | None = None) -> list[dict]:
     enriched: list[dict] = []
     for original in lines:
@@ -1423,6 +1536,16 @@ def _reading_order(lines: list[dict], page_width: int | None, page_height: int |
         bbox = _line_bbox(line)
         line["_bbox"] = bbox
         enriched.append(line)
+    slant = _slanted_layout(lines)
+    if slant:
+        angle = math.radians(slant[0])
+        normal = (-math.sin(angle), math.cos(angle))
+        for line in enriched:
+            points = np.asarray(line['box'], dtype=float).reshape(-1, 2) if line['_bbox'] else None
+            line.update(_column=0, _page_layout_unresolved=True, _page_boundary=None,
+                        _page_x_range=[0, page_width],
+                        _reading_y=float((points @ normal).min()) if points is not None else 10**9)
+        return [enriched[i] for i in _slanted_order(lines, slant[0])]
     # A tilted book has a diagonal gutter: x + slope*y is constant along it.
     # Project polygons before looking for whitespace. Axis-aligned envelopes
     # can overlap across pages even though the polygons are well separated.

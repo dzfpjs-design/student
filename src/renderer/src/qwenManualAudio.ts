@@ -53,6 +53,9 @@ export class QwenManualAudio {
   private queued: Segment[] = []
   private committed: Segment | null = null
   private expectedResponse: Request | null = null
+  // Guidance only. Never keep a transcript or create an operation from this
+  // marker. It belongs to one admitted, unclaimed microphone question.
+  private unanswered: { itemId: string; capture: QwenRealtimeInputCapture } | null = null
   private continuation: Request | null = null
   private activeResponse: string | null = null
   private responseInputs = new Map<string, string>()
@@ -139,6 +142,7 @@ export class QwenManualAudio {
     this.recording = { capture: structuredClone(capture), packets: [], samples: 0, sending: false,
       itemId: null, duration: 0, quietMs: 0, inputEndAt: performance.now(), admitted: false, superseded: false,
       interruptedAtOnset: false, explicit: true, voiced: false }
+    this.unanswered = null
     this.options.speechStarted()
     this.options.status('listening', true, this.pendingCount())
     return true
@@ -189,6 +193,7 @@ export class QwenManualAudio {
       if (capture.reference.local_recovery_only === true) {
         this.clearPreRoll(); this.fail('这段采集来源仅限本机处理，没有交给云语音。请重新开始一段新的发言。'); return
       }
+      this.unanswered = null
       this.options.speechStarted()
       // Before reply audio, a microphone onset is provisional. Preserve the
       // preceding turn if this candidate yields only noise or empty ASR.
@@ -304,6 +309,9 @@ export class QwenManualAudio {
       return true
     }
     const diagnosticCapture = segment.capture.reference.question_reference?.kind === 'diagnostic' ? segment.capture : undefined
+    if (!segment.superseded && !this.recording && !this.queued.length) {
+      this.unanswered = { itemId, capture: structuredClone(segment.capture) }
+    }
     this.continuation = { itemId, inputEndAt:segment.inputEndAt, superseded: segment.superseded, diagnosticCapture }
     this.pump()
     return true
@@ -342,6 +350,12 @@ export class QwenManualAudio {
     }
   }
   hasSeenResponse(responseId: string): boolean { return this.seenResponses.has(responseId) }
+  takeUnanswered(responseId?: string): QwenRealtimeInputCapture | undefined {
+    const pending = this.unanswered
+    if (!pending || (responseId !== undefined && this.responseInputs.get(responseId) !== pending.itemId)) return
+    this.unanswered = null
+    return pending.capture
+  }
   responseCreated(responseId: string): boolean {
     if (this.disposed || !identity(responseId) || this.seenResponses.has(responseId) || this.seenResponses.size >= 512) return false
     this.seenResponses.add(responseId)
@@ -369,6 +383,7 @@ export class QwenManualAudio {
     if(!current()||!this.allowed()||segment.overflow||!segment.frames.length||this.pendingCount()||this.expectedResponse||this.continuation||this.activeResponse&&this.options.ledger()?.ownsResponse(this.activeResponse)
       ||segment.capture.source!=='accepted_onset'||segment.capture.reference.local_recovery_only===true)return false
     if(this.rate&&this.rate!==segment.rate)return false
+    this.unanswered = null
     this.activeResponse=null;this.clearPreRoll();this.options.speechStarted()
     this.recording={capture:structuredClone(segment.capture),packets:[],samples:0,sending:false,itemId:null,duration:0,quietMs:0,inputEndAt:performance.now(),admitted:false,superseded:false,interruptedAtOnset:false}
     for(const frame of segment.frames){if(!current()||!this.allowed()){this.gateChanged();return false}this.processFrame(frame,segment.rate);frame.fill(0)}

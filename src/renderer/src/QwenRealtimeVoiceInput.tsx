@@ -213,8 +213,8 @@ export function QwenRealtimeVoiceInput({
   onPermanentFailure?: (message: string, outcome?: 'input_saved') => void
   /** Only true confirms durable ownership of every original; never authorizes execution. */
   onPendingInputHandoff?: (inputs: QwenRealtimeQueuedInput[], signal: AbortSignal, retry?: boolean) => Promise<boolean>
-  /** Fixed local guidance for an unrecognized segment; never an input/replay. */
-  onRepeatRequired?: (scope: { sessionId: string; childId: string }) => void
+  /** Fixed local guidance only. Saved input must never enter the ASR retry queue. */
+  onRepeatRequired?: (scope: { sessionId: string; childId: string; savedNoReply?: true }) => void
 }) {
   const [manualRecoveryKind, setManualRecoveryKind] = useState<ManualRecovery['kind'] | null>(null)
   const inputMode = useVoiceInputMode(childId)
@@ -360,6 +360,18 @@ export function QwenRealtimeVoiceInput({
       return scope.value === now.value && scope.documentOwner === now.documentOwner
         && scope.learningVisible === now.learningVisible && scope.mistake === now.mistake
     }
+    let unansweredScope: ReturnType<typeof readLearningScope> | null = null
+    const forgetUnanswered = () => {
+      if (unansweredScope) repeatRequired = false
+      unansweredScope = null
+    }
+    const noteUnanswered = (capture?: QwenRealtimeInputCapture) => {
+      if (capture?.source !== 'accepted_onset' || !conversationState.active || stopped || explicitSource
+        || getVoiceCaptureOwner() !== owner.current || !handlers.current.audioAllowed || privacyStopPending(sessionId)
+        || !sameRealtimeInputCapture(capture, {...capture, ...readInputContext()})) return
+      unansweredScope = readLearningScope()
+      repeatRequired = true
+    }
     const updateExplicitCapture = (state: ExplicitCaptureState, detail?: string): void => {
       if (state === 'idle') { explicitSource = null; explicitScope = null; explicitFinishing = false }
       setExplicitCapture({ scope: conversationKey, state, source: explicitSource ?? undefined, detail })
@@ -411,11 +423,20 @@ export function QwenRealtimeVoiceInput({
 
     function announceRepeatIfReady(): void {
       if (!repeatRequired || stopped || retryExhausted) return
-      if (!conversationState.active) { repeatRequired = false; return }
+      if (!conversationState.active || unansweredScope && (!sameScope(unansweredScope)
+          || !handlers.current.audioAllowed || privacyStopPending(sessionId)
+          || handlers.current.sessionId !== sessionId || handlers.current.childId !== childId
+          || getVoiceCaptureOwner() !== owner.current)) {
+        forgetUnanswered()
+        repeatRequired = false
+        return
+      }
       if (lastStatus.phase !== 'listening' || lastStatus.speechActive || lastStatus.pendingUtterances
         || handlers.current.interactionBusy || companionSpeaking || companionPreparing) return
+      const savedNoReply = !!unansweredScope
+      forgetUnanswered()
       repeatRequired = false
-      try { handlers.current.onRepeatRequired?.({ sessionId, childId }) }
+      try { handlers.current.onRepeatRequired?.(savedNoReply ? {sessionId, childId, savedNoReply:true} : {sessionId, childId}) }
       catch { /* A guidance consumer cannot break or revive transport ownership. */ }
     }
 
@@ -463,7 +484,9 @@ export function QwenRealtimeVoiceInput({
       refreshTimer = window.setTimeout(() => { void refreshWhenIdle() }, realtimeSessionRefreshMs(scheduledSession?.getConnectedModel?.()))
     }
 
-    let nativeRecoveryWitness=false
+    // Only the original unprocessed household entry can grant one automatic
+    // restore. A wake or a new PTT turn carries no authority over older inputs.
+    let householdRecovery: { id: string; scope: ReturnType<typeof readLearningScope> } | undefined
     // A background transport probe must never restore prior speech or side effects.
     let backgroundRecoveryNoReplay = false
     let slowRetryStep = 0
@@ -489,7 +512,7 @@ export function QwenRealtimeVoiceInput({
         } catch { /* Diagnostics never own recovery. */ }
         retryExhausted = false
         backgroundRecoveryNoReplay = true
-        nativeRecoveryWitness = false
+        householdRecovery = undefined
         conversationState.active = false
         conversationState.lastActivityAt = 0
         handlers.current.onConversationActiveChange?.(false)
@@ -499,7 +522,6 @@ export function QwenRealtimeVoiceInput({
       }, delay)
     }
     const activateConversation = (announce: boolean,notify=false): void => {
-      if(announce)nativeRecoveryWitness=true
       conversationState.active = true
       conversationState.lastActivityAt = Date.now()
       handlers.current.onConversationActiveChange?.(true)
@@ -554,8 +576,12 @@ export function QwenRealtimeVoiceInput({
       terminalGuidance = recovery?.guidance ?? null
       if (providerGuidance) attempt = retryDelays.length
       const retryGeneration = connectionGeneration
+      noteUnanswered(session?.takeUnansweredNativeInput?.())
       if (conversationState.active && ['QWEN_REALTIME_INPUT_ACTIVITY_UNCONFIRMED',
-        'QWEN_REALTIME_INPUT_TRANSCRIPTION_FAILED'].includes(reason)) repeatRequired = true
+        'QWEN_REALTIME_INPUT_TRANSCRIPTION_FAILED'].includes(reason)) {
+        forgetUnanswered()
+        repeatRequired = true
+      }
       retainWaitingInput()
       if (recovery) permanentRecovery.set(recoveryKey, { ...recovery, pending: pendingReconnectInputs })
       invalidateReplies()
@@ -610,7 +636,9 @@ export function QwenRealtimeVoiceInput({
       } catch { /* Diagnostics cannot prevent the already scheduled recovery. */ }
       publish({
         runtime: 'qwen_omni_realtime', phase: 'recovering', speechActive: false,
-        pendingUtterances: 0, recoverable: true, detail: `${message} ${Math.ceil(delay / 1000)}秒后重连。`,
+        pendingUtterances: 0, recoverable: true, detail: unansweredScope
+          ? '刚才的话已保存，还没收到答复。正在重新连接。'
+          : `${message} ${Math.ceil(delay / 1000)}秒后重连。`,
       })
     }
 
@@ -652,7 +680,7 @@ export function QwenRealtimeVoiceInput({
       terminalGuidance = null
       attempt = 0
       backgroundRecoveryNoReplay = true
-      nativeRecoveryWitness = false
+      householdRecovery = undefined
       conversationState.active = false
       conversationState.lastActivityAt = 0
       handlers.current.onConversationActiveChange?.(false)
@@ -850,14 +878,22 @@ export function QwenRealtimeVoiceInput({
         explicitReplyBusy: () => handlers.current.interactionBusy || handlers.current.localTutorPlayback
           || handlers.current.explicitReplyBusy?.() === true,
         householdEntry:householdConsumed.current?undefined:householdEntryRef.current,
-        onHouseholdEntryConsumed:recoveryEligible=>{
+        onHouseholdEntryConsumed:(recoveryEligible, voiceInputId)=>{
           if(!ownsConnection()||getVoiceCaptureOwner()!==owner.current||handlers.current.audioAllowed!==true)return
           householdConsumed.current=true
-          if(recoveryEligible)nativeRecoveryWitness=true
+          householdRecovery = recoveryEligible && voiceInputId ? { id:voiceInputId, scope:readLearningScope() } : undefined
           onHouseholdEntryConsumed?.()
         },
         nativeAudioAllowed:nativeRuntimeCurrent,
-        nativeActivation:handlers.current.nativeRuntime?{canRecoverPersisted:()=>!backgroundRecoveryNoReplay&&nativeRecoveryWitness,isActive:()=>conversationState.active,word:()=>wakeWord,
+        nativeActivation:handlers.current.nativeRuntime?{
+          canRecoverPersisted:()=>!backgroundRecoveryNoReplay && !!householdRecovery && nativeRuntimeCurrent() && sameScope(householdRecovery.scope),
+          takePersistedVoiceId:()=>{
+            if (backgroundRecoveryNoReplay || !nativeRuntimeCurrent() || !householdRecovery || !sameScope(householdRecovery.scope)) return
+            const { id } = householdRecovery
+            householdRecovery = undefined
+            return id
+          },
+          isActive:()=>conversationState.active,word:()=>wakeWord,
           onExplicit:()=>{ if (nativeRuntimeCurrent()) activateConversation(false) },
           onWake:(announce=true)=>{ if (nativeRuntimeCurrent()) activateConversation(announce,true) },
           onPrivacyStop:()=>{privacyPause();handlers.current.onPrivacyStop?.()},onRecoveryWake:()=>{
@@ -907,6 +943,7 @@ export function QwenRealtimeVoiceInput({
             return accepted
           },
           captureInputContext: readInputContext,
+          onNativeUnanswered: capture => { if (nativeRuntimeCurrent()) noteUnanswered(capture) },
           onInputCompleted: (utterance, capture) => {
             const owned = ownsConnection()
             try {
@@ -920,7 +957,9 @@ export function QwenRealtimeVoiceInput({
               // Canonical storage already completed in nativeRuntime.admit.
               // Do not open the legacy dispatch/recovery journal a second time.
               if(conversationState.active)conversationState.lastActivityAt=Date.now()
-              if(capture?.source==='accepted_onset'&&capture.sessionId===sessionId&&capture.reference.child_id===childId){nativeRecoveryWitness=true;attempt=0;slowRetryStep=0;repeatRequired=false}
+              if(capture?.source==='accepted_onset'&&capture.sessionId===sessionId&&capture.reference.child_id===childId){
+                householdRecovery=undefined;forgetUnanswered();attempt=0;slowRetryStep=0;repeatRequired=false
+              }
               return
             }
             const original = utterance.trim()
@@ -945,6 +984,7 @@ export function QwenRealtimeVoiceInput({
           },
           onStatus: (status) => {
             if (!ownsConnection()) return
+            if (status.speechActive) { forgetUnanswered(); householdRecovery = undefined }
             if (conversationState.active && (status.speechActive || ['tool_running', 'speaking'].includes(status.phase))) {
               conversationState.lastActivityAt = Date.now()
             }
@@ -1095,6 +1135,8 @@ export function QwenRealtimeVoiceInput({
     const controls = {
       begin(source: ExplicitControlSource): boolean {
         if (explicitSource || source === 'screen' && !controlsVisible.current || !stillAuthorized()) return false
+        forgetUnanswered()
+        householdRecovery = undefined
         const interruptWhileConnecting = (detail: string): boolean => {
           const interrupted = interruptExplicitPlayback()
           updateExplicitCapture('idle', detail)
@@ -1136,6 +1178,8 @@ export function QwenRealtimeVoiceInput({
       finish: () => controls.finish('keyboard'),
       cancel: () => { if (explicitSource === 'keyboard') controls.cancel() } })
     const verifyExplicitScope = (): void => {
+      if (unansweredScope && !sameScope(unansweredScope)) forgetUnanswered()
+      if (householdRecovery && !sameScope(householdRecovery.scope)) householdRecovery = undefined
       if (curriculum && !sameScope(curriculum.scope)) retireCurriculum()
       if (!explicitSource || sameScope(explicitScope)) return
       if (explicitSource === 'keyboard') spaceBinding.cancel()

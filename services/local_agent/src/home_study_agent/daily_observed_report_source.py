@@ -53,7 +53,7 @@ def build_daily_observed_source(connection, child_id: str, day: str) -> dict:
         raise ValueError('OBSERVED_DAILY_SOURCES_UNAVAILABLE')
     params = (child_id, begin.isoformat(), end.isoformat(), begin.isoformat(), end.isoformat(), begin.isoformat(), end.isoformat())
     page_rows = connection.execute('''SELECT r.revision_id,r.monitor_id,r.session_id,r.artifact_id,r.created_at,
-        r.content_sha256,r.ocr_confidence,r.review_required,a.extracted_text,a.status AS artifact_status
+        r.content_sha256,r.ocr_confidence,r.review_required,a.extracted_text,a.status AS artifact_status,a.details_json
         FROM document_page_revision r JOIN daily_session s ON s.session_id=r.session_id AND s.child_id=r.child_id
         JOIN document_monitor_session m ON m.monitor_id=r.monitor_id AND m.child_id=r.child_id AND m.session_id=r.session_id
         JOIN capture_artifact a ON a.artifact_id=r.artifact_id AND a.child_id=r.child_id AND a.session_id=r.session_id
@@ -67,7 +67,10 @@ def build_daily_observed_source(connection, child_id: str, day: str) -> dict:
             AND julianday(o.observed_at)>=julianday(?) AND julianday(o.observed_at)<julianday(?)))
         ORDER BY r.revision_id''', params).fetchall()
     pages, ignored = {}, 0
+    from .observed_question_regions import locally_restricted
     for r in page_rows:
+        if locally_restricted(r['details_json']):
+            continue
         body, confidence, observed = _normalize(r['extracted_text']), _confidence(r['ocr_confidence']), _time(r['created_at'])
         if not body or not observed or confidence is None or sha256(body.encode()).hexdigest() != r['content_sha256']:
             ignored += 1; continue

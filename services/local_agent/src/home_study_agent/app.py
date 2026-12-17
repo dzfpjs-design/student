@@ -129,6 +129,7 @@ from .device_registry import (
     UnknownSensorLeaseError,
 )
 from .document_monitoring import DocumentMonitoringService
+from .observed_question_regions import locally_restricted
 from .answer_attempt_ledger import AnswerAttemptLedger
 from .document_operation_receipts import DocumentFrameAlreadySubmitted, DocumentOperationReceipts
 from .document_learning import DocumentLearningService
@@ -6607,29 +6608,15 @@ def _create_app_without_money_owner(
         # Repeated monitoring frames stay ephemeral. VisualCaptureProducer may
         # retain exactly one encrypted source only if this artifact is later
         # accepted as a document page revision.
-        capture_phase = None
         homework_capture = None
-        def require_live_monitor() -> None:
-            session = document_monitoring._active_study_session(session_id)
-            if capture_phase is not None and session['state'] != capture_phase:
-                raise ValueError('document observation phase changed')
-            if document_monitoring.status(session_id)["status"] != "active":
-                raise ValueError("document monitor is not active")
-            if session['state'] != 'study':
-                with database.connect() as c:
-                    authorized = c.execute('''SELECT 1 FROM daily_session s JOIN sensor_lease l ON l.session_id=s.session_id
-                        WHERE s.session_id=? AND s.child_id=? AND s.observation_status='enabled'
-                        AND l.device_type='document_camera' AND l.status='active' AND julianday(l.expires_at)>julianday('now') LIMIT 1''',
-                        (session_id, session['child_id'])).fetchone()
-                if not authorized:
-                    raise ValueError('document camera authorization or lease unavailable')
 
         try:
-            require_live_monitor()
-            capture_phase = document_monitoring._active_study_session(session_id)['state']
+            capture_phase, monitor_generation = await run_local(document_monitoring.capture_scope, session_id)
+            def require_live_monitor() -> None:
+                document_monitoring.capture_scope(session_id, capture_phase, monitor_generation)
+
             if capture_phase != 'study' and payload.trial_frame_id:
                 raise ValueError('document trial frame not authorized for this phase')
-            monitor_generation = document_monitoring.status(session_id).get("generation", 0)
             paper_window = None
             if payload.paper_context and (capture_phase != 'homework_capture' or payload.trial_frame_id):
                 raise ValueError('DOCUMENT_HOMEWORK_CAPTURE_SOURCE_CHANGED')
@@ -6674,9 +6661,7 @@ def _create_app_without_money_owner(
                 return replayed
             # CPU OCR must not occupy the event loop serving speech and stop.
             async with formal_reader(session_id, homework_capture):
-                require_live_monitor()
-                if document_monitoring.status(session_id).get('generation', 0) != monitor_generation:
-                    raise ValueError('document observation was superseded')
+                await run_local(require_live_monitor)
                 if homework_capture:
                     with database.connect() as connection:
                         if homework_capture != HomeworkVisionCapture.current(
@@ -6690,16 +6675,14 @@ def _create_app_without_money_owner(
                         monitor_generation=monitor_generation, capture_kind=payload.capture_kind,
                     )
                 except OcrWorkflowFailedError:
-                    require_live_monitor()
+                    await run_local(require_live_monitor)
                     artifact = await run_local(media_ai.ocr, session_id, image_bytes,
                         payload.client_action_id, False, {
                             "engine": "local_ocr_failed", "lines": [],
                             "quality": {"passed": False, "issues": ["local_ocr_failed"],
                                         "messages": ["本地识别未成功，等待安全的页内解析补充。"]},
                         }, monitor_generation=monitor_generation, capture_kind=payload.capture_kind)
-                require_live_monitor()
-                if document_monitoring.status(session_id).get("generation", 0) != monitor_generation:
-                    raise ValueError("document observation was superseded")
+                await run_local(require_live_monitor)
                 from copy import deepcopy
                 baseline = deepcopy(artifact.get("details") or {})
                 details = deepcopy(baseline)
@@ -6712,13 +6695,11 @@ def _create_app_without_money_owner(
                     monitor_changes['monitor_paper_window'] = paper_window
                 details.update(monitor_changes)
                 visual_prepared = None
-                if capture_phase == 'study' and payload.capture_kind == 'single_frame':
+                if capture_phase == 'study' and payload.capture_kind == 'single_frame' and not locally_restricted(details):
                     visual_prepared = await run_local(visual_capture.prepare,
                         session_id, artifact['artifact_id'], image_bytes, monitor_generation)
-                require_live_monitor()
-                if document_monitoring.status(session_id).get('generation', 0) != monitor_generation:
-                    raise ValueError('document observation was superseded')
-            review_source = document_vision.artifact_review_source(artifact)
+                await run_local(require_live_monitor)
+            review_source = await run_local(document_vision.artifact_review_source, artifact)
             from .document_vision_regions import select_rows as select_vision_rows
             from .worksheet_photo import has_geometry_candidate
             from .worksheet_photo_consent import photo_consent_signature
@@ -6738,8 +6719,7 @@ def _create_app_without_money_owner(
                 if privacy_lifecycle.preferences()["cloud_model_text_allowed"]:
                     def vision_still_allowed() -> bool:
                         require_live_monitor()
-                        return (document_monitoring.status(session_id).get("generation", 0) == monitor_generation
-                                and privacy_lifecycle.preferences()["cloud_model_text_allowed"])
+                        return privacy_lifecycle.preferences()["cloud_model_text_allowed"]
 
                     try:
                         # Preparation frames stay in the local OCR path unless
@@ -6783,9 +6763,7 @@ def _create_app_without_money_owner(
                                   }}
                 else:
                     vision = {"status": "blocked", "error_code": "DOCUMENT_VISION_CLOUD_DISABLED"}
-                require_live_monitor()
-                if document_monitoring.status(session_id).get("generation", 0) != monitor_generation:
-                    raise ValueError("document observation was superseded")
+                await run_local(require_live_monitor)
                 # Keep the original local OCR unchanged. Cloud readings are
                 # separate, unconfirmed evidence, never automatic corrections.
                 vision["request_id"] = vision_request_id
@@ -6815,7 +6793,7 @@ def _create_app_without_money_owner(
                 'details': {'original_action_id': error.original_action_id}}) from error
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
-        if capture_phase == 'study' and payload.capture_kind == 'single_frame':
+        if capture_phase == 'study' and payload.capture_kind == 'single_frame' and not locally_restricted(details):
             behavior_integration.ocr_completed(session_id, artifact, payload.client_action_id)
         if capture_phase == 'study':
             document_operation_receipts.record(session_id, payload.client_action_id, 'ocr', artifact['artifact_id'])
@@ -6883,9 +6861,9 @@ def _create_app_without_money_owner(
 
     @application.get("/v1/sessions/{session_id}/document-monitor")
     async def document_monitor_status(session_id: str) -> dict:
-        return {**document_monitoring.status(session_id),
+        return {**(await run_local(document_monitoring.status, session_id)),
                 "trial_capture_policy": document_trial_capture.policy(),
-                "learning_context": document_learning.context_for_session(session_id)}
+                "learning_context": await run_local(document_learning.context_for_session, session_id)}
 
     @application.get("/v1/sessions/{session_id}/document-monitor/learning-context")
     async def document_learning_context(session_id: str) -> dict:
@@ -6897,7 +6875,7 @@ def _create_app_without_money_owner(
     @application.post("/v1/sessions/{session_id}/document-monitor/start")
     async def start_document_monitor(session_id: str, payload: ActionRequest) -> dict:
         try:
-            result = document_monitoring.start(session_id, payload.client_action_id)
+            result = await run_local(document_monitoring.start, session_id, payload.client_action_id)
             visual_capture.clear(session_id=session_id)
             return {**result, 'trial_capture_policy': document_trial_capture.policy()}
         except ValueError as error:
@@ -6906,8 +6884,8 @@ def _create_app_without_money_owner(
     @application.post("/v1/sessions/{session_id}/document-monitor/pause")
     async def pause_document_monitor(session_id: str, payload: DocumentPauseRequest) -> dict:
         try:
-            result = document_monitoring.pause(session_id, payload.client_action_id,
-                                               from_control=payload.pause_origin == 'document_control')
+            result = await run_local(document_monitoring.pause, session_id, payload.client_action_id,
+                                     from_control=payload.pause_origin == 'document_control')
             visual_capture.clear(session_id=session_id)
             return result
         except ValueError as error:
@@ -6916,7 +6894,7 @@ def _create_app_without_money_owner(
     @application.post("/v1/sessions/{session_id}/document-monitor/resume")
     async def resume_document_monitor(session_id: str, payload: ActionRequest) -> dict:
         try:
-            result = document_monitoring.resume(session_id, payload.client_action_id)
+            result = await run_local(document_monitoring.resume, session_id, payload.client_action_id)
             visual_capture.clear(session_id=session_id)
             return result
         except ValueError as error:
@@ -6925,7 +6903,7 @@ def _create_app_without_money_owner(
     @application.post("/v1/sessions/{session_id}/document-monitor/stop")
     async def stop_document_monitor(session_id: str, payload: ActionRequest) -> dict:
         try:
-            result = document_monitoring.stop(session_id, payload.client_action_id)
+            result = await run_local(document_monitoring.stop, session_id, payload.client_action_id)
             visual_capture.clear(session_id=session_id)
             return result
         except ValueError as error:
@@ -6934,7 +6912,7 @@ def _create_app_without_money_owner(
     @application.post("/v1/sessions/{session_id}/document-monitor/events")
     async def record_document_monitor_event(session_id: str, payload: DocumentMonitorEventRequest) -> dict:
         try:
-            return document_monitoring.record_event(
+            return await run_local(document_monitoring.record_event,
                 session_id, payload.event_type, payload.confidence, payload.metrics,
                 payload.client_action_id, payload.observed_at,
             )
@@ -6955,7 +6933,7 @@ def _create_app_without_money_owner(
                 document_operation_receipts.require_current_delivery(
                     session_id, payload.client_action_id, 'revision', claim=True, connection=connection)
 
-            if phase in {'homework_capture', 'plan_review'}:
+            if phase in {'homework_capture', 'plan_review'} or locally_restricted(details):
                 if document_monitoring._active_study_session(session_id)['state'] != phase:
                     raise ValueError('document observation phase changed')
                 def saved_page(connection, revision):

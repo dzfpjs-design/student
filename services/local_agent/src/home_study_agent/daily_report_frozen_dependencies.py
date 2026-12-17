@@ -14,12 +14,12 @@ from .daily_visual_evidence import cloud_page_dependency
 # Only evidence fields and parent identity, not mutable session/monitor status.
 _PAGE = '''SELECT r.revision_id,r.child_id,r.session_id,r.monitor_id,r.artifact_id,
  r.content_sha256,r.ocr_confidence,r.review_required,r.created_at,
- a.artifact_type,a.status,a.extracted_text
+ a.artifact_type,a.status,a.extracted_text,a.details_json
  FROM document_page_revision r
  JOIN capture_artifact a ON a.artifact_id=r.artifact_id AND a.child_id=r.child_id AND a.session_id=r.session_id
  JOIN daily_session s ON s.session_id=r.session_id AND s.child_id=r.child_id
  WHERE r.child_id=? AND r.revision_id=?'''
-_CLOUD_PAGE = _PAGE.replace('a.artifact_type,a.status,a.extracted_text', 'a.artifact_type,a.status,a.extracted_text,a.details_json')
+_CLOUD_PAGE = _PAGE
 _QUESTION = '''SELECT o.occurrence_id,o.child_id,o.revision_id,o.artifact_id,o.question_id,o.observed_at,o.confidence,
  q.canonical_text,q.question_fingerprint,r.session_id,r.content_sha256,a.extracted_text,a.artifact_type,a.status
  FROM observed_question_occurrence o
@@ -29,14 +29,14 @@ _QUESTION = '''SELECT o.occurrence_id,o.child_id,o.revision_id,o.artifact_id,o.q
  JOIN daily_session s ON s.session_id=r.session_id AND s.child_id=r.child_id
  WHERE o.child_id=? AND o.occurrence_id=?'''
 _SEGMENT = '''SELECT x.segment_id,x.child_id,x.revision_id,x.monitor_id,x.session_id,x.started_at,x.ended_at,x.visible_ms,
- r.artifact_id,r.content_sha256,a.extracted_text,a.artifact_type,a.status
+ r.artifact_id,r.content_sha256,a.extracted_text,a.artifact_type,a.status,a.details_json
  FROM document_observation_segment x
  JOIN document_page_revision r ON r.revision_id=x.revision_id AND r.child_id=x.child_id AND r.session_id=x.session_id AND r.monitor_id=x.monitor_id
  JOIN capture_artifact a ON a.artifact_id=r.artifact_id AND a.child_id=x.child_id AND a.session_id=x.session_id
  JOIN document_monitor_session m ON m.monitor_id=x.monitor_id AND m.child_id=x.child_id AND m.session_id=x.session_id
  JOIN daily_session s ON s.session_id=x.session_id AND s.child_id=x.child_id
  WHERE x.child_id=? AND x.segment_id=?'''
-_CLOUD_SEGMENT = _SEGMENT.replace('a.extracted_text,a.artifact_type,a.status', 'a.extracted_text,a.artifact_type,a.status,a.details_json')
+_CLOUD_SEGMENT = _SEGMENT
 _READING = '''SELECT p.session_id,p.lease_id,p.created_at,p.page_token,p.frame_sha256,
  p.monitor_generation,p.client_action_id,p.text
  FROM document_ocr_preview p
@@ -88,6 +88,13 @@ def _hash(c, child_id, kind, identifier, region_cache=None):
         sources = task_source_state(c, child_id, identifier)
         if sources:
             values.append(sources)
+    if kind in ('page', 'segment', 'cloud_page', 'cloud_segment'):
+        from .observed_question_regions import locally_restricted
+        if locally_restricted(values[-1]):
+            raise ValueError('FROZEN_SOURCE_WITHDRAWN')
+        if kind in ('page', 'segment'):
+            # Keep legacy hashes stable for all other local observations.
+            values.pop()
     if kind in ('cloud_page', 'cloud_segment'):
         # Older snapshots hashed raw details_json; they intentionally fail
         # validation and must be frozen again under the new dependency format.

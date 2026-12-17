@@ -53,7 +53,10 @@ def daily_page_observation(database, child_id: str, day: str) -> dict:
             ORDER BY julianday(x.started_at),x.segment_id''', (child_id,begin.isoformat(),end.isoformat())).fetchall()
         pages, last_by_monitor = {}, {}
         invalid = 0
+        from .observed_question_regions import locally_restricted
         for row in rows:
+            if locally_restricted(row['details_json']):
+                continue
             start, finish = _instant(row['started_at']), _instant(row['ended_at'])
             duration = row['visible_ms']
             text = row['extracted_text']
