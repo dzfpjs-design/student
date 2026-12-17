@@ -1,3 +1,4 @@
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 
@@ -26,7 +27,9 @@ def test_paper_revision_upgrade_backs_up_and_restores_failed_v77_database(
         connection.commit()
 
     def fail_after_partial_revision_ddl() -> None:
-        with sqlite3.connect(path) as connection:
+        # SQLite's context manager ends the transaction but retains the handle.
+        # Release it even when the injected exception keeps this frame alive.
+        with closing(sqlite3.connect(path)) as connection:
             connection.execute("CREATE TABLE revision_upgrade_partial(value TEXT)")
             connection.execute("DELETE FROM family_upgrade_sentinel")
             connection.commit()
@@ -35,7 +38,7 @@ def test_paper_revision_upgrade_backs_up_and_restores_failed_v77_database(
     monkeypatch.setattr(database, "_initialize_schema", fail_after_partial_revision_ddl)
     with pytest.raises(RuntimeError, match="synthetic revision upgrade failure"):
         database.initialize()
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("SELECT value FROM family_upgrade_sentinel").fetchone()[0] == "preserve me"
         assert connection.execute("SELECT MAX(version) FROM schema_migration").fetchone()[0] == 77
         assert connection.execute(
@@ -50,6 +53,7 @@ def test_paper_revision_upgrade_backs_up_and_restores_failed_v77_database(
     monkeypatch.undo()
     database.initialize()
     with database.connect() as connection:
+        assert connection.execute("SELECT value FROM family_upgrade_sentinel").fetchone()[0] == "preserve me"
         assert connection.execute("SELECT MAX(version) FROM schema_migration").fetchone()[0] == LATEST_SCHEMA_VERSION
         assert connection.execute(
             "SELECT 1 FROM sqlite_master WHERE name='paper_scoring_decision_revision'"
