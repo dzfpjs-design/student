@@ -2,7 +2,7 @@
 No runtime source parsing or arbitrary field-name passthrough.
 """
 
-LOGGER_SOURCE_SHA256 = '49f6e53f81e292a35f24ac31e10b21ae2691ff72d64bf48da02c7cbf4e36f37d'
+LOGGER_SOURCE_SHA256 = '5cd432927a5f7ba217ca04d08e62bb30ff748b8e40272b95b0d0168fb59eb075'
 ROUTES_SOURCE_SHA256 = 'f8205342306a4fbf62f1a9d54651ef8380e023c1a76f7d61159816747313ab14'
 EVENTS = frozenset(('app_process_started',
  'app_quit_codec_disposed',
@@ -403,9 +403,14 @@ ENUMS['preview_boundary_reason'] = frozenset((
     'page_changed_signal', 'broad_spatial_change', 'explicit_invalidation',
 ))
 PREVIEW_BOUNDARY_NUMERIC_LIMITS = {
+    'paper_questions': 999, 'paper_work_rows': 999, 'paper_handwriting_questions': 999, 'paper_uncertain_symbols': 999,
+    'paper_fragments': 999, 'paper_pending_work': 999,
     'paper_low': 255, 'paper_luma': 255, 'paper_high': 255, 'paper_clipping': 100, 'paper_sharpness': 100,
     'strong_cells': 48, 'quadrants': 4, 'mean_residual': 255,
     'exposure_offset_abs': 255, 'missing_elapsed_ms': 300_000, 'scene_elapsed_ms': 300_000,
 }
-PREVIEW_BOUNDARY_COUNT_KEYS = frozenset(('strong_cells', 'quadrants'))
+PREVIEW_BOUNDARY_COUNT_KEYS = frozenset(('strong_cells', 'quadrants', 'paper_questions', 'paper_work_rows',
+                                         'paper_handwriting_questions', 'paper_uncertain_symbols',
+                                         'paper_fragments', 'paper_pending_work'))
+ENUMS['paper_cloud_result'] = frozenset(('blocked', 'unchanged', 'not_needed', 'review', 'unknown'))
 NUMBERS = NUMBERS.union(PREVIEW_BOUNDARY_NUMERIC_LIMITS)

@@ -661,6 +661,9 @@ function AppContent(): React.JSX.Element {
   }
 
   if (workspace && screen.kind === 'ready') {
+    if (workspace.session.full_privacy_paused) return <CenteredStatus title="设备读取已暂停" detail="学习记录已保存。需要继续时，请家长解锁家长中心，解除本次隐私暂停。">
+      <button className="secondary-button" onClick={() => openParent()}><LockKeyhole size={17} />家长中心</button>
+    </CenteredStatus>
     if (workspaceRecoveryHeld) return <CenteredStatus title="原学习记录已保留" detail={runtimeRecoveryMessage ?? '正在核对原会话，监听暂未恢复。'}>
       <button className="secondary-button" onClick={() => openParent()}><LockKeyhole size={17} />家长中心</button>
     </CenteredStatus>
@@ -670,12 +673,18 @@ function AppContent(): React.JSX.Element {
   }
 
   if (parentOpen && screen.kind === 'ready') {
+    const active = screen.data.active_session
+    const target = parentReturn.current ?? (active && { childId: active.child_id, sessionId: active.session_id })
     return <>
       {deliverySetupPending && <p role="status">日报邮件尚未完成验证，请在家长中心核对收件人、发件设置和邮件测试状态。</p>}
       {runtimeRecoveryMessage && <p role="status">{runtimeRecoveryMessage}</p>}
       {returningFromParent && <p role="status">正在核对原学习记录</p>}
       {parentReturnError && <div role="alert">{parentReturnError}<button onClick={() => void closeParent()}>重试返回原学习</button></div>}
-      <ParentCenter initialSection={parentSetupSection} draftHost={parentDraftHost} children={screen.data.children} model={screen.data.model} onClose={() => void closeParent()} />
+      <ParentCenter privacyTarget={target ?? undefined} onPrivacyReleased={() => {
+        privacyHeld.current = false
+        setWorkspaceRecoveryHeld(false)
+        setRuntimeRecoveryMessage(null)
+      }} initialSection={parentSetupSection} draftHost={parentDraftHost} children={screen.data.children} model={screen.data.model} onClose={() => void closeParent()} />
     </>
   }
 

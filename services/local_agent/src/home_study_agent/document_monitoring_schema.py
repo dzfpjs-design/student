@@ -11,7 +11,8 @@ MONITOR_PARENT_STATEMENTS = (
         updated_at TEXT NOT NULL,
         ended_at TEXT,
         generation INTEGER NOT NULL DEFAULT 0,
-        generation_started_at TEXT
+        generation_started_at TEXT,
+        pause_origin TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS document_page_revision (
         revision_id TEXT PRIMARY KEY,
@@ -34,7 +35,14 @@ MONITOR_PARENT_STATEMENTS = (
 )
 
 
+def needs_pause_origin(connection):
+    return not any(column[1] == 'pause_origin' for column in connection.execute(
+        'PRAGMA table_info(document_monitor_session)'))
+
+
 def ensure_document_monitor_parents(connection):
     """Create parent tables through the caller's current transaction."""
     for statement in MONITOR_PARENT_STATEMENTS:
         connection.execute(statement)
+    if needs_pause_origin(connection):
+        connection.execute('ALTER TABLE document_monitor_session ADD COLUMN pause_origin TEXT')

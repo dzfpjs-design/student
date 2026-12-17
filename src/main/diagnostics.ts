@@ -200,6 +200,7 @@ ENUMS.exposure_status = new Set(['unsupported', 'adjusted', 'ignored', 'failed',
 ENUMS.exposure_axis = new Set(['exposureCompensation', 'brightness'])
 ENUMS.exposure_reason = new Set(['timeout', 'apply', 'readback', 'softened', 'overshoot'])
 ENUMS.paper_light = new Set(['dim', 'balanced', 'clipped', 'uneven'])
+ENUMS.paper_cloud_result = new Set(['blocked', 'unchanged', 'not_needed', 'review', 'unknown'])
 ENUMS.preview_scene_reason = new Set(['broad_spatial_change', 'page_changed_signal', 'blackout_or_page_missing', 'reference_returned', 'registered'])
 ENUMS.preview_boundary_reason = new Set(['initial', 'source_changed', 'counter_reset', 'blackout_or_page_missing', 'page_changed_signal', 'broad_spatial_change', 'explicit_invalidation'])
 for (const code of ['DOCUMENT_PREVIEW_RESULT_UNCONFIRMED', 'DOCUMENT_PREVIEW_SOURCE_CHANGED', 'DOCUMENT_PREVIEW_ACTION_CONFLICT',
@@ -221,6 +222,8 @@ for(const value of ['deadline','read_failed'])ENUMS.reason.add(value)
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const PREVIEW_BOUNDARY_NUMBERS: Record<string, number> = { strong_cells: 48, quadrants: 4, mean_residual: 255,
+  paper_questions: 999, paper_work_rows: 999, paper_handwriting_questions: 999, paper_uncertain_symbols: 999,
+  paper_fragments: 999, paper_pending_work: 999,
   paper_luma: 255, paper_low: 255, paper_high: 255, paper_clipping: 100, paper_sharpness: 100,
   exposure_offset_abs: 255, missing_elapsed_ms: 300_000, scene_elapsed_ms: 300_000 }
 
@@ -250,7 +253,8 @@ export function sanitizeDiagnosticValue(value: unknown, depth = 0, budget = { re
       if (TOKEN_COUNTS.has(key) && typeof item === 'number' && Number.isSafeInteger(item) && item >= 0) safe[key] = item
       else if (Object.prototype.hasOwnProperty.call(PREVIEW_BOUNDARY_NUMBERS, key) && typeof item === 'number'
           && Number.isFinite(item) && item >= 0 && item <= PREVIEW_BOUNDARY_NUMBERS[key]
-          && (!['strong_cells', 'quadrants'].includes(key) || Number.isInteger(item))) safe[key] = item
+          && (!['strong_cells', 'quadrants', 'paper_questions', 'paper_work_rows', 'paper_handwriting_questions',
+            'paper_uncertain_symbols', 'paper_fragments', 'paper_pending_work'].includes(key) || Number.isInteger(item))) safe[key] = item
       else if (key === 'connection_generation' && typeof item === 'number' && Number.isSafeInteger(item) && item >= 1) safe[key] = item
       else if (key === 'retry_delay_ms' && typeof item === 'number' && [1000, 3000, 8000].includes(item)) safe[key] = item
       else if (key === 'socket_application_idle_ms' && typeof item === 'number' && Number.isSafeInteger(item) && item >= 0 && item <= 86_400_000) safe[key] = item

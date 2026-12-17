@@ -468,7 +468,15 @@ class ActionRequest(BaseModel):
     client_action_id: str = Field(min_length=8, max_length=128)
 
 
-class ObservationResumeRequest(ActionRequest):
+class DocumentPauseRequest(ActionRequest):
+    pause_origin: Optional[Literal['document_control']] = None
+
+
+class ObservationPauseRequest(ActionRequest):
+    scope: Literal["camera", "all"] = "camera"
+
+
+class ObservationResumeRequest(ObservationPauseRequest):
     expected_revision: Optional[int] = Field(default=None, strict=True, ge=0, le=9007199254740990)
     expected_generation: Optional[str] = Field(default=None, strict=True, pattern=r"^[0-9a-f]{64}$")
 
@@ -6875,9 +6883,10 @@ def _create_app_without_money_owner(
             raise HTTPException(status_code=409, detail=str(error)) from error
 
     @application.post("/v1/sessions/{session_id}/document-monitor/pause")
-    async def pause_document_monitor(session_id: str, payload: ActionRequest) -> dict:
+    async def pause_document_monitor(session_id: str, payload: DocumentPauseRequest) -> dict:
         try:
-            result = document_monitoring.pause(session_id, payload.client_action_id)
+            result = document_monitoring.pause(session_id, payload.client_action_id,
+                                               from_control=payload.pause_origin == 'document_control')
             visual_capture.clear(session_id=session_id)
             return result
         except ValueError as error:
@@ -7826,19 +7835,25 @@ def _create_app_without_money_owner(
             }, headers={"Cache-Control": "no-store"})
 
     @application.post("/v1/sessions/{session_id}/observation/pause")
-    async def pause_observation(session_id: str, payload: ActionRequest) -> dict:
-        session = repository.set_observation_status(session_id, "paused", client_action_id=payload.client_action_id)
+    async def pause_observation(session_id: str, payload: ObservationPauseRequest) -> dict:
+        session = repository.set_observation_status(session_id, "paused", scope=payload.scope, client_action_id=payload.client_action_id)
         if session["observation_control"]["effect"] == "applied":
             agent_orchestrator.agent_runtime.continuations.invalidate(session_id)
-            device_registry.release_session(session_id, "privacy_pause", device_type="camera")
+            if session.get("full_privacy_paused"):
+                # All leases were revoked in the pause transaction itself.
+                visual_capture.clear(session_id=session_id)
+            else:
+                device_registry.release_session(session_id, "privacy_pause", device_type="camera")
             observation_engine.release(session_id)
             observation_engine.pause_qualification(session_id)
             session = repository.complete_observation_status(session_id, payload.client_action_id)
         return session
 
     @application.post("/v1/sessions/{session_id}/observation/resume")
-    async def resume_observation(session_id: str, payload: ObservationResumeRequest) -> dict:
-        session = repository.set_observation_status(session_id, "enabled", client_action_id=payload.client_action_id,
+    async def resume_observation(session_id: str, payload: ObservationResumeRequest, request: Request) -> dict:
+        if payload.scope == "all":
+            parent_auth.require(request.headers.get("X-HSC-Parent"))
+        session = repository.set_observation_status(session_id, "enabled", scope=payload.scope, client_action_id=payload.client_action_id,
                                                     expected_revision=payload.expected_revision, expected_generation=payload.expected_generation)
         if session["observation_control"]["effect"] == "applied":
             # Only this accepted new intent may reset the in-memory baseline.

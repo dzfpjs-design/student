@@ -519,6 +519,12 @@ def _work_row(source, candidate, rows, size, focus_geometry=None):
         work['notation_reread'] = alternative
     if operator:
         work['operator_reread'] = operator
+    if row.get('ink_reading') and not conflict and not alternative and not operator:
+        from .local_ocr.arithmetic_ink import valid_operator_reading
+        if valid_operator_reading(text, row['ink_reading']):
+            # Keep the transcript and the ink observation side by side. No
+            # corrected expression is promoted to scoring or to a new prompt.
+            work['same_frame_reread'] = dict(text=row['ink_reading'],region=work['region'],basis='operator_ink')
     if focus_geometry:
         from .document_answer_regions import registered_review_focus
         component = None

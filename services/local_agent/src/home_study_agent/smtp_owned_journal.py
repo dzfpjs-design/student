@@ -291,6 +291,44 @@ def finish(database,dispatch_id,result,*,job):
         c.execute('BEGIN IMMEDIATE'); finish_in_transaction(database,c,dispatch_id,result,job=job); c.commit()
 
 
+def _pre_mail_session_schema(c):
+    """Recognize only the original three-table store, before mail existed.
+
+    Missing migration metadata alone can also mean a damaged modern store.
+    Require all original definitions and no other user objects, including
+    triggers, views or explicit indexes, before admitting a v0 upgrade.
+    """
+    definitions = (
+        """CREATE TABLE daily_session (
+            session_id TEXT PRIMARY KEY, child_id TEXT NOT NULL, status TEXT NOT NULL,
+            state TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT,
+            last_checkpoint_at TEXT NOT NULL, client_action_id TEXT NOT NULL UNIQUE
+        )""",
+        """CREATE TABLE session_transition (
+            transition_id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES daily_session(session_id),
+            from_state TEXT, to_state TEXT NOT NULL, reason TEXT NOT NULL, occurred_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE model_call (
+            call_id TEXT PRIMARY KEY, session_id TEXT, child_id TEXT, purpose TEXT NOT NULL,
+            provider TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL,
+            latency_ms INTEGER, input_chars INTEGER NOT NULL, output_chars INTEGER,
+            prompt_version TEXT NOT NULL, context_manifest_json TEXT NOT NULL,
+            prompt_tokens INTEGER, completion_tokens INTEGER, error_code TEXT,
+            created_at TEXT NOT NULL, completed_at TEXT
+        )""",
+    )
+
+    def normalize(sql):
+        return re.sub(r"\s*([(),])\s*", r"\1", " ".join(sql.split()))
+
+    objects = c.execute(
+        "SELECT type,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 4"
+    ).fetchall()
+    return len(objects) == len(definitions) and {
+        normalize(sql) for kind, sql in objects if kind == "table" and sql
+    } == {normalize(sql) for sql in definitions}
+
+
 def check_and_reconcile(path):
     """Called only after acquiring the OS effect lock, including before restore."""
     if not path.exists() or path.stat().st_size == 0: return
@@ -301,7 +339,8 @@ def check_and_reconcile(path):
             migrations=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migration'").fetchone()
             journal=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='smtp_owned_worker_journal'").fetchone()
             if not migrations:
-                if journal or c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
+                nonempty = c.execute("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone()
+                if journal or (nonempty and not _pre_mail_session_schema(c)):
                     raise ValueError('SMTP_WORKER_RECOVERY_UNAVAILABLE')
                 return
             row=c.execute('SELECT max(version) FROM schema_migration').fetchone()

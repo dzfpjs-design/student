@@ -6,6 +6,7 @@ import { recoverDocumentOperations } from './documentOperationRecovery'
 import { DocumentFrameMonitor, PAGE_MOVEMENT_THRESHOLD, contentChanged, documentFrameDiagnosticBands, extractDocumentFrameFeatures, fingerprintSignature, type DocumentFrameDecision, type DocumentFrameFeatures } from './documentFrameMonitor'
 import { configureDocumentCameraAutofocus, mediaDeviceFailure, mediaDeviceRegistration, openDocumentCameraStream, resolveBoundVideoDevice } from './mediaDevices'
 import type { DocumentMonitorState, DocumentMonitorStatus, DocumentOcrPreviewPhase, DocumentPageRevision } from './types'
+import { paperReceipt, PaperReadReceipt } from './PaperReadReceipt'
 import { CAMERA_DEVICE_COMMAND, CAMERA_DEVICE_STATUS, CameraFrameClock, type CameraDeviceCommand, type CameraStatusRequest, type DocumentInspectionOutput, requestCameraDevice, waitForCameraFrame } from './cameraDeviceRuntime'
 import { documentCameraReservedForCapture, registerDocumentMonitorHandoff } from './documentCameraHandoff'
 import { PaperShadowFilter } from './PaperShadowFilter'
@@ -207,6 +208,8 @@ export function ContinuousDocumentMonitor({
   const [blackVideo, setBlackVideo] = useState(false)
   const [message, setMessage] = useState('进入作业或学习阶段后，高拍仪会自动进行本地页面识别。')
   const [revision, setRevision] = useState<DocumentPageRevision | null>(null)
+  const [lastRead, setLastRead] = useState<ReturnType<typeof paperReceipt>>(null)
+  const [pauseSaveFailed, setPauseSaveFailed] = useState<string | null>(null)
   const [processing, setProcessing] = useState(false)
   const [analysisBlocked, setAnalysisBlocked] = useState(false)
   const [cloudFeedback, setCloudFeedback] = useState<CloudPageFeedback | null>(null)
@@ -626,17 +629,36 @@ export function ContinuousDocumentMonitor({
         setMessage('画面更新暂未确认，画面稳定后会重新识别。')
         return
       }
-      const feedback = cloudPageFeedback((artifact.details as { cloud_vision_fallback?: unknown } | undefined)?.cloud_vision_fallback)
+      const cloudResult = artifact.details?.cloud_vision_fallback
+      const feedback = cloudPageFeedback(cloudResult)
       const textCandidate = selectOcrTextCandidate(artifact)
       revisionStarted = true
       const saved = await localApi.recordDocumentMonitorRevision(
         sessionId, artifact.artifact_id, submittedSignature
       )
       revisionCompleted = true
-      monitorDiagnostic('revision_saved', { latency_ms: Math.max(0, Math.min(300_000, Date.now() - ocrStartedAt)) })
+      const receipt = paperReceipt(saved, sessionId, childId)
+      const cloudState = cloudResult?.status ?? cloudResult?.state
+      monitorDiagnostic('revision_saved', {
+        latency_ms: Math.max(0, Math.min(300_000, Date.now() - ocrStartedAt)),
+        paper_cloud_result: cloudState === 'blocked' || cloudState === 'unchanged' || cloudState === 'not_needed'
+          ? cloudState : feedback ? 'review' : 'unknown',
+        ...(receipt?.verified ? { paper_questions: receipt.count, paper_work_rows: receipt.rowCount,
+          paper_fragments: receipt.fragments, paper_pending_work: receipt.pendingWork,
+          paper_handwriting_questions: receipt.ink, paper_uncertain_symbols: receipt.uncertain } : {}),
+      })
+      if (ownsSnapshot()) setLastRead(receipt)
       if (!currentOrRetry()) return
+      if (saved.observation_counts_verified === false || (saved.session_id && saved.session_id !== sessionId)
+          || (saved.child_id && childId && saved.child_id !== childId)) {
+        setRevision(null)
+        setCloudFeedback(null)
+        setMessage('保存的记录与本次纸面暂时对不上，稍后会重新识别。')
+        return
+      }
       setCloudFeedback(feedback)
-      setAnalysisBlocked(feedback?.blocked ?? false)
+      // A cloud refusal affects this supplementary reading only. The local
+      // monitor still checks subsequent frames and reports framing problems.
       monitorRef.current.markCaptured(snapshotFeatures.fingerprint, Date.now(), snapshotFeatures.contentFingerprint)
       setRevision(saved)
       savedRevisionRef.current?.(saved)
@@ -828,6 +850,9 @@ export function ContinuousDocumentMonitor({
         if (monitorStartPendingRef.current === starting) monitorStartPendingRef.current = null
       })
       if (!current()) return
+      if (monitor.session_id === sessionId && monitor.status === 'active') {
+        setLastRead(paperReceipt(monitor.latest_revision, sessionId, reviewScopeRef.current.childId))
+      }
       trialPolicyRef.current = monitor.trial_capture_policy
       monitorGenerationRef.current = monitor.generation
       let retryDelay = 5_000
@@ -1041,6 +1066,7 @@ export function ContinuousDocumentMonitor({
   useLayoutEffect(() => {
     runningRef.current = shouldRun
     setRevision(null)
+    setLastRead(null)
     setRecoveryNotice(null)
     receiptsReadable.current = false
     setAnalysisBlocked(false)
@@ -1326,7 +1352,9 @@ export function ContinuousDocumentMonitor({
       persistEvent(decision, features)
       const lowLightMessage = decision.state === 'no_page' && features.brightness < 70
         ? '桌面光线偏弱，暂时看不清笔迹。可以把灯移到纸面侧上方，画面清晰后会自动继续识别。' : undefined
-      if (statusChanged && !partial && decision.state === 'no_page') {
+      // An automatic start may precede the child sitting down. Show the
+      // framing hint on screen, but only interrupt for a requested capture.
+      if (statusChanged && !partial && decision.state === 'no_page' && pendingInspectRef.current) {
         const now = Date.now()
         const previous = lastFramingGuidanceRef.current
         if (now - previous.at >= 20_000) {
@@ -1387,13 +1415,14 @@ export function ContinuousDocumentMonitor({
       runningRef.current = false
       release('voice_privacy_pause')
       setPausedSession(sessionId)
-      void saveMonitorChoice('pause').catch(() => undefined)
+      // The workspace owns the global privacy decision. Do not reclassify
+      // it as a document-only pause that expires on the next clean launch.
     }
     window.addEventListener('hsc-privacy-pause', pause)
     return () => {
       window.removeEventListener('hsc-privacy-pause', pause)
     }
-  }, [release, saveMonitorChoice, sessionId])
+  }, [release, sessionId])
 
   useEffect(() => {
     const control = (event: Event): void => {
@@ -1459,6 +1488,15 @@ export function ContinuousDocumentMonitor({
     return () => window.removeEventListener('hsc-document-monitor-voice-action', control)
   }, [active, cloudFeedback, localOcrPreviewPhase, onReviewRevision, readLiveFeatures, release, revision, sessionId, status])
 
+  const persistPause = (): void => {
+    setPauseSaveFailed(null)
+    void saveMonitorChoice('pause').then(saved => {
+      if (saved.session_id !== sessionId || saved.status !== 'paused') throw new Error('DOCUMENT_PAUSE_NOT_CONFIRMED')
+    }).catch(() => {
+      if (reviewScopeRef.current.sessionId === sessionId) setPauseSaveFailed(sessionId)
+    })
+  }
+
   const togglePause = (): void => {
     if (manualPaused) {
       const generation = generationRef.current
@@ -1474,7 +1512,7 @@ export function ContinuousDocumentMonitor({
       runningRef.current = false
       release('child_paused_document_monitor')
       setPausedSession(sessionId)
-      void saveMonitorChoice('pause').catch(() => undefined)
+      persistPause()
     }
   }
 
@@ -1490,6 +1528,8 @@ export function ContinuousDocumentMonitor({
       <FileScan size={21} aria-hidden="true" />
       <div><strong>纸面识别</strong><span>{showBlackVideo ? BLACK_VIDEO_MESSAGE : readingHint ?? message}</span></div>
       {(active || status === 'unavailable') && <div className="document-camera-connection-actions">
+        {active && manualPaused && pauseSaveFailed === sessionId &&
+          <button className="secondary-button" onClick={persistPause}>重新保存暂停</button>}
         {active && <button className="secondary-button" title={manualPaused ? '继续书写监控' : '暂停书写监控'} onClick={togglePause}>
           {manualPaused ? <Play size={17} aria-hidden="true" /> : <Pause size={17} aria-hidden="true" />}
           {manualPaused ? '继续高拍仪' : '暂停高拍仪'}
@@ -1525,14 +1565,20 @@ export function ContinuousDocumentMonitor({
             <span>{paperReading ? paperExposureHint(paperReading) : '等待纸面稳定后自动测光'}</span>}
           <span>重连：{reconnectAttempt > 0 ? `第 ${reconnectAttempt} 次` : '无需重连'}</span>
         </div>
-        {manualPaused && active && <small>高拍仪单独暂停后，下次正常启动学习伙伴时会自动尝试恢复。隐私暂停需由家长解除。</small>}
+        {manualPaused && active && (pauseSaveFailed === sessionId
+          ? <small role="alert">本机已停拍，暂停设置还没保存。切换页面前请重新保存。</small>
+          : <small>高拍仪单独暂停后，下次正常启动学习伙伴时会自动尝试恢复。隐私暂停需由家长解除。</small>)}
         {recoveryNotice && <p>{recoveryNotice}</p>}
+        {analysisActive && status === 'active' && lastRead && lastRead.session === sessionId && lastRead.child === childId &&
+          <PaperReadReceipt value={lastRead}/>}
         <small>{showBlackVideo ? '高拍仪仍在检查新画面。' : analysisActive && status === 'active' && !analysisBlocked
           ? '每半秒检查画面；稳定后识别，通常间隔至少15秒；被中断时会尽快重试，不变时约5分钟复查。'
           : !analysisActive ? '进入作业或学习阶段后才会自动识别页面。'
             : analysisBlocked ? '页面识别暂受阻，原因见上方提示。' : '设备连接并恢复页面识别后才会自动检查。'}</small>
         <small>同页文字可跨多次采样累计为待核对草稿；无法确认同页时分开保留。原图不拼接，未读出的内容不会自动补写。</small>
-        <small>{allowDiagnosticFrameCapture ? '原视频不上传；合格页内图按配置解析，识别内容仍需核对。' : '当前仅在本机识别页面，不保留原始画面或上传云端；识别内容仍需核对。'}</small>
+        <small>{allowDiagnosticFrameCapture ? '原视频不上传；合格页内图按配置解析，识别内容仍需核对。'
+          : localOcrPreviewPhase === 'homework_capture' ? '原视频不上传。先在本机识别，家长开启云端补读后，仅发送通过检查的题目区域。'
+          : '当前只在本机识别页面，识别内容仍需核对。'}</small>
         {revision?.extracted_text && <p>{revision.extracted_text.slice(0, 180)}</p>}
         {revision && <small>第{revision.revision_index}版 · 识别置信度 {Math.round(revision.ocr_confidence * 100)}%</small>}
         {localPreviewVisible && (localPreviewHistory.items.length > 0 || localPreviewStatus !== 'idle' || localPreviewHistory.unavailable) &&

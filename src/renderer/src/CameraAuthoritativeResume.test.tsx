@@ -2,7 +2,8 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { localApi } from './api'
-import { SessionWorkspace } from './SessionWorkspace'
+import { useState } from 'react'
+import { LocalObservation } from './SessionWorkspace'
 import type { SessionWorkspaceState } from './types'
 import { requestCameraDevice, queryCameraDevices } from './cameraDeviceRuntime'
 import * as media from './mediaDevices'
@@ -10,6 +11,20 @@ import * as LocalInputs from './LocalInputs'
 import { reconcileObservationRegistration } from './observationCameraStartup'
 import { reconcileObservationCoverage } from './observationCoverageStartup'
 vi.mock('./QwenRealtimeVoiceInput', () => ({ QwenRealtimeVoiceInput: () => null }))
+// The child workspace intentionally has no person-facing camera. Host the
+// isolated device component with its explicit owner/reload contract only.
+function CameraOwner({ initial }: { initial: SessionWorkspaceState }) {
+ const [session, setSession] = useState(initial.session)
+ return <LocalObservation sessionId={session.session_id} active={session.status === 'active'}
+   enabled={session.observation_status === 'enabled'} snoozeUntil={session.snooze_until}
+   onAuthorityRefresh={async current => {
+     const { session: fresh } = await localApi.sessionWorkspace(session.session_id)
+     if (!current() || fresh.session_id !== session.session_id || fresh.child_id !== session.child_id
+         || fresh.status !== 'active' || fresh.observation_status !== 'enabled') throw Error('OBSERVATION_SCOPE_CHANGED')
+     setSession(fresh)
+   }} />
+}
+
 const initialWorkspace: SessionWorkspaceState = {
   session: {
     session_id: 'session-draft-1',
@@ -120,7 +135,7 @@ describe('authoritative observation resume recovery', () => {
   if(originalQuality)Object.defineProperty(HTMLVideoElement.prototype,'getVideoPlaybackQuality',originalQuality)
   else delete (HTMLVideoElement.prototype as unknown as {getVideoPlaybackQuality?:unknown}).getVideoPlaybackQuality
  })
- const mount = () => render(<SessionWorkspace initial={initialWorkspace} childName="小辰" childGrade="初三" onBack={vi.fn()} />)
+ const mount = () => render(<CameraOwner initial={initialWorkspace} />)
  it('releases and reconnects a stalled observation stream when the system clock moves backwards',async()=>{
   mount();await act(async()=>{await vi.advanceTimersByTimeAsync(100)})
   const opening=requestCameraDevice(initialWorkspace.session.session_id,'camera','resume')
@@ -163,7 +178,7 @@ describe('authoritative observation resume recovery', () => {
    await expect(pausing).resolves.toMatchObject({device_status:'paused'})
   }else if(boundary==='privacy')await act(async()=>{window.dispatchEvent(new CustomEvent('hsc-privacy-pause'));await vi.advanceTimersByTimeAsync(100)})
   else if(boundary==='cancel')await act(async()=>{controller.abort();await vi.advanceTimersByTimeAsync(100)})
-  else {view.unmount();await act(async()=>{await vi.advanceTimersByTimeAsync(100)});render(<SessionWorkspace initial={{...initialWorkspace,session:{...initialWorkspace.session,session_id:'new-camera-owner',child_id:'child-primary-4'}}} childName="新同学" childGrade="小学" onBack={vi.fn()}/>)}
+  else {view.unmount();await act(async()=>{await vi.advanceTimersByTimeAsync(100)});render(<CameraOwner initial={{...initialWorkspace,session:{...initialWorkspace.session,session_id:'new-camera-owner',child_id:'child-primary-4'}}}/>)}
   await act(async()=>{finish({...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}});await vi.advanceTimersByTimeAsync(100)})
   if(boundary==='cancel')expect(await result).toHaveProperty('name','AbortError')
   else expect(await result).toBeInstanceOf(Error)
@@ -217,7 +232,7 @@ describe('authoritative observation resume recovery', () => {
   const acquire=vi.mocked(navigator.mediaDevices.getUserMedia).getMockImplementation()!
   let finish!:()=>void
   vi.mocked(navigator.mediaDevices.getUserMedia).mockImplementationOnce(constraints=>new Promise<void>(resolve=>{finish=resolve}).then(()=>acquire(constraints)))
-  render(<SessionWorkspace initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}} childName="小辰" childGrade="初三" onBack={vi.fn()}/> )
+  render(<CameraOwner initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}}/> )
   await act(async()=>{await vi.advanceTimersByTimeAsync(100)})
   expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(1)
   const result=requestCameraDevice(initialWorkspace.session.session_id,'camera','resume').catch(error=>error)
@@ -236,7 +251,7 @@ describe('authoritative observation resume recovery', () => {
  it('joins the enabled opening through deferred registration before the original frame wait',async()=>{
   let finish!:(lease:Awaited<ReturnType<typeof localApi.registerDevice>>)=>void
   vi.mocked(localApi.registerDevice).mockReturnValueOnce(new Promise(resolve=>{finish=resolve}))
-  render(<SessionWorkspace initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}} childName="小辰" childGrade="初三" onBack={vi.fn()}/> )
+  render(<CameraOwner initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}}/> )
   await act(async()=>{await vi.advanceTimersByTimeAsync(100)})
   expect(localApi.registerDevice).toHaveBeenCalledTimes(1)
   const result=requestCameraDevice(initialWorkspace.session.session_id,'camera','resume').catch(error=>error)
@@ -250,7 +265,7 @@ describe('authoritative observation resume recovery', () => {
  it('does not acknowledge resume before the joined automatic qualification completes',async()=>{
   let finish!:(qualification:Awaited<ReturnType<typeof localApi.startObservationQualification>>)=>void
   vi.mocked(localApi.startObservationQualification).mockReturnValueOnce(new Promise(resolve=>{finish=resolve}))
-  render(<SessionWorkspace initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}} childName="小辰" childGrade="初三" onBack={vi.fn()}/> )
+  render(<CameraOwner initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}}/> )
   await act(async()=>{await vi.advanceTimersByTimeAsync(100)})
   expect(localApi.startObservationQualification).toHaveBeenCalledTimes(1)
   let settled=false
@@ -267,7 +282,7 @@ describe('authoritative observation resume recovery', () => {
   const acquire=vi.mocked(navigator.mediaDevices.getUserMedia).getMockImplementation()!
   let finish!:()=>void
   vi.mocked(navigator.mediaDevices.getUserMedia).mockImplementationOnce(constraints=>new Promise<void>(resolve=>{finish=resolve}).then(()=>acquire(constraints)))
-  const view=render(<SessionWorkspace initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}} childName="小辰" childGrade="初三" onBack={vi.fn()}/> )
+  const view=render(<CameraOwner initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}}/> )
   await act(async()=>{await vi.advanceTimersByTimeAsync(100)})
   const controller=new AbortController()
   const result=requestCameraDevice(initialWorkspace.session.session_id,'camera','resume',controller.signal).catch(error=>error)
@@ -280,7 +295,7 @@ describe('authoritative observation resume recovery', () => {
   else if(boundary==='cancel')await act(async()=>{controller.abort();await vi.advanceTimersByTimeAsync(100)})
   else {
    view.unmount()
-   if(boundary==='owner')render(<SessionWorkspace initial={{...initialWorkspace,session:{...initialWorkspace.session,session_id:'new-opening-owner',child_id:'child-primary-4'}}} childName="新同学" childGrade="小学" onBack={vi.fn()}/> )
+   if(boundary==='owner')render(<CameraOwner initial={{...initialWorkspace,session:{...initialWorkspace.session,session_id:'new-opening-owner',child_id:'child-primary-4'}}}/> )
    await act(async()=>{await vi.advanceTimersByTimeAsync(100)})
   }
   await act(async()=>{finish();await vi.advanceTimersByTimeAsync(100)})
@@ -296,7 +311,7 @@ describe('authoritative observation resume recovery', () => {
  it.each(['pause','unmount'] as const)('retires the joined registration at %s and releases its original late ACK',async boundary=>{
   let finish!:(lease:Awaited<ReturnType<typeof localApi.registerDevice>>)=>void
   vi.mocked(localApi.registerDevice).mockReturnValueOnce(new Promise(resolve=>{finish=resolve}))
-  const view=render(<SessionWorkspace initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}} childName="小辰" childGrade="初三" onBack={vi.fn()}/> )
+  const view=render(<CameraOwner initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}}/> )
   await act(async()=>{await vi.advanceTimersByTimeAsync(100)})
   const result=requestCameraDevice(initialWorkspace.session.session_id,'camera','resume').catch(error=>error)
   await act(async()=>{await vi.advanceTimersByTimeAsync(100)})
@@ -316,7 +331,7 @@ describe('authoritative observation resume recovery', () => {
   expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(1)
  })
  it('keeps the already enabled automatic path and successful resume from opening a duplicate stream',async()=>{
-  render(<SessionWorkspace initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}} childName="小辰" childGrade="初三" onBack={vi.fn()}/> )
+  render(<CameraOwner initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}}/> )
   await act(async()=>{await vi.advanceTimersByTimeAsync(100)})
   const result=requestCameraDevice(initialWorkspace.session.session_id,'camera','resume')
   await act(async()=>{await vi.advanceTimersByTimeAsync(100)});await expect(result).resolves.toMatchObject({device_status:'active'})
@@ -402,7 +417,7 @@ describe('authoritative observation resume recovery', () => {
  })
 
  it.each(['muted','enabled'] as const)('retires a live %s track despite new counters, waits for lease and coverage ACKs, then reconnects',async flag=>{
-  render(<SessionWorkspace initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}} childName="小辰" childGrade="初三" onBack={vi.fn()}/> )
+  render(<CameraOwner initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}}/> )
   await act(async()=>{await vi.advanceTimersByTimeAsync(100)})
   expect(queryCameraDevices(initialWorkspace.session.session_id,'camera').devices[0].frame_confirmed).toBe(true)
   let releaseLease!:(v:Awaited<ReturnType<typeof localApi.releaseDeviceLease>>)=>void
@@ -422,7 +437,7 @@ describe('authoritative observation resume recovery', () => {
   expect(queryCameraDevices(initialWorkspace.session.session_id,'camera').devices[0]).toMatchObject({track_live:true,frame_confirmed:true})
  })
  it('allows a short mute to recover on the same stream without reconnect',async()=>{
-  render(<SessionWorkspace initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}} childName="小辰" childGrade="初三" onBack={vi.fn()}/> )
+  render(<CameraOwner initial={{...initialWorkspace,session:{...initialWorkspace.session,observation_status:'enabled'}}}/> )
   await act(async()=>{await vi.advanceTimersByTimeAsync(100)})
   tracks[0].muted=true
   await act(async()=>{await vi.advanceTimersByTimeAsync(2000)})

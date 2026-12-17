@@ -49,6 +49,63 @@ def split_page():
     return result
 
 
+@pytest.mark.parametrize('alternative', ['150×6=800', '150÷6=800', '150×6=900', None])
+def test_preserve_work_beside_verified_question_without_scoring_or_guessing_digits(tmp_path, alternative):
+    from test_document_written_responses import sample
+    from home_study_agent.local_ocr.written_responses import attach_written_responses
+    text='1. 工人每天铺路150米，6天一共铺路多少米？'
+    image, blocks, lines=sample([text,'1506=800'], colored=(1,))
+    blocks[0].update(confidence=.94,line_count=2,boundary_review_reasons=[])
+    if alternative:
+        lines[1]['ink_reading']=alternative
+    candidates=attach_written_responses(image, blocks, lines)
+    result=dict(lines=lines,question_blocks=blocks, written_response_candidates=candidates,
+                quality={'transforms':{'prepared_size':list(image.shape[:2][::-1])}})
+    db,service=_service(tmp_path)
+    service.start('study','begin')
+    seed_page(db,result)
+    saved=service.record_revision('study','paper','print','accept')
+    assert saved['observation_counts_verified'] and saved['observed_question_count']==1
+    assert saved['observed_answer_evidence_count']==saved['observed_handwritten_question_count']==0
+    expected=dict(number=1,text='1506=800',review_required=True)
+    if alternative in ('150×6=800','150÷6=800'):
+        expected['ink_reading']=alternative
+    assert saved['paper_work_readings']==[expected]
+    assert saved['paper_inventory']==dict(located_questions=1,located_handwriting=0,
+                                          pending_work=0,partial_fragments=0)
+    again=DocumentMonitoringService(db).status('study')['latest_revision']
+    assert again['paper_work_readings']==[expected]
+    assert again['extracted_text']==text+'\n1506=800'
+    assert not again['auto_saved_mistakes']
+    with db.connect() as c:
+        c.execute("UPDATE ocr_job SET result_json='{}' WHERE artifact_id='paper'")
+        c.commit()
+    damaged=service.status('study')['latest_revision']
+    assert not damaged['paper_work_readings'] and damaged['paper_inventory'] is None
+
+
+def test_unlocated_worksheet_keeps_pending_work_without_assigning_a_question_or_author(tmp_path):
+    from test_document_written_responses import sample
+    from home_study_agent.local_ocr.written_responses import attach_written_responses
+    img,blocks,lines=sample(['三盒彩球每盒16个，再添15个共有多少个？','16×3=48','48+15=63',
+        '四次分别收集11、15、19、23个，平均每次几个？','11+15+19+23=68','68÷4=17','答：平均17个。'],
+        dim=True,kind='fragment')
+    candidates=attach_written_responses(img,blocks,lines)
+    result=dict(lines=lines,question_blocks=blocks,written_response_candidates=candidates,
+                quality={'transforms':{'prepared_size':list(img.shape[:2][::-1])}})
+    db,service=_service(tmp_path)
+    service.start('study','begin')
+    seed_page(db,result)
+    saved=service.record_revision('study','paper','print','accept')
+    restored=DocumentMonitoringService(db).status('study')['latest_revision']
+    assert restored['paper_inventory']==saved['paper_inventory']
+    assert restored['paper_inventory']['pending_work']==5
+    assert restored['paper_inventory']['partial_fragments']>0
+    assert restored['paper_inventory']['located_questions']==restored['paper_inventory']['located_handwriting']==0
+    assert not restored['paper_work_readings'] and not restored['observed_questions']
+    assert not restored['auto_saved_mistakes'] and not restored['observed_answer_evidence_count']
+
+
 def test_stable_frame_observation_report_and_frozen_question_preserve_same_source_after_restart(tmp_path):
     db,service=_service(tmp_path)
     service.start('study','begin')

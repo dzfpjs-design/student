@@ -8,6 +8,7 @@ from historical_database_fixture import seed_empty_historical_v84
 from home_study_agent.database import (
     LATEST_SCHEMA_VERSION,
     Database,
+    ExternalEffectBusyError,
     UnsupportedDatabaseVersionError,
 )
 
@@ -79,8 +80,7 @@ def test_initialize_installs_knowledge_graph_inside_main_upgrade_contract(tmp_pa
         connection.close()
 
 
-def test_initialize_upgrades_existing_transition_table(tmp_path: Path) -> None:
-    path = tmp_path / "legacy.db"
+def _seed_unversioned_session_store(path: Path) -> None:
     connection = sqlite3.connect(path)
     connection.executescript(
         """
@@ -130,6 +130,29 @@ def test_initialize_upgrades_existing_transition_table(tmp_path: Path) -> None:
     )
     connection.close()
 
+
+@pytest.mark.parametrize("change", [
+    "CREATE TABLE smtp_owned_worker_journal(dispatch_id TEXT)",
+    "CREATE TABLE smtp_owned_worker_binding(dispatch_id TEXT)",
+    "CREATE VIEW extra AS SELECT call_id FROM model_call",
+    "ALTER TABLE daily_session ADD COLUMN surprise TEXT",
+    "DROP TABLE session_transition",
+])
+def test_unversioned_store_must_match_pre_mail_schema(tmp_path: Path, change: str) -> None:
+    path = tmp_path / "unknown.db"
+    _seed_unversioned_session_store(path)
+    connection = sqlite3.connect(path)
+    connection.execute(change)
+    connection.close()
+    original = path.read_bytes()
+    with pytest.raises(ExternalEffectBusyError, match="SMTP_WORKER_RECOVERY_UNAVAILABLE"):
+        Database(path).initialize()
+    assert path.read_bytes() == original
+
+
+def test_initialize_upgrades_existing_transition_table(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.db"
+    _seed_unversioned_session_store(path)
     database = Database(path)
     database.initialize()
 

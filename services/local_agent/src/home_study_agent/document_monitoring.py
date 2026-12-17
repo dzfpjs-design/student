@@ -10,11 +10,20 @@ from uuid import uuid4
 
 from .database import Database
 from .document_frame_state import DOCUMENT_FRAME_STATES, normalize_document_frame_state
-from .repository import utc_now
+from .repository import observation_pause_scope, utc_now
 
 
 PREVIEW_SESSION_STATES = {"check_in", "classroom_recall", "homework_capture", "plan_review", "study"}
 DOCUMENT_ANALYSIS_STATES = {"homework_capture", "plan_review", "study"}
+
+# These FKs are individually valid even when an imported row points to the
+# wrong child's artifact. Use the same ownership chain for reads and recovery.
+_REVISION_SCOPE = """JOIN document_monitor_session m ON m.monitor_id=r.monitor_id
+                        AND m.child_id=r.child_id AND m.session_id=r.session_id
+                    JOIN daily_session s ON s.session_id=r.session_id AND s.child_id=r.child_id"""
+_REVISION_ARTIFACT = """capture_artifact a ON a.artifact_id=r.artifact_id
+                        AND a.child_id=r.child_id AND a.session_id=r.session_id
+                        AND a.artifact_type='document_ocr' AND a.status IN ('completed','quality_warning')"""
 
 
 class DocumentMonitorGenerationConflictError(ValueError):
@@ -152,11 +161,10 @@ class DocumentMonitoringService:
         ).fetchone():
             return
         rows = connection.execute(
-            """SELECT r.revision_id,r.created_at,
+            f"""SELECT r.revision_id,r.created_at,r.content_sha256,
                       a.artifact_id,a.child_id,a.session_id,a.extracted_text,
                       a.confidence,a.details_json,a.status
-               FROM document_page_revision AS r
-               JOIN capture_artifact AS a ON a.artifact_id=r.artifact_id
+               FROM document_page_revision AS r {_REVISION_SCOPE} JOIN {_REVISION_ARTIFACT}
                WHERE NOT EXISTS (
                        SELECT 1 FROM observed_question_occurrence AS occurrence
                        WHERE occurrence.revision_id=r.revision_id
@@ -174,6 +182,8 @@ class DocumentMonitoringService:
                ORDER BY r.created_at,r.revision_index"""
         ).fetchall()
         for row in rows:
+            if not DocumentMonitoringService._accepted_text_matches(row):
+                continue
             DocumentMonitoringService._record_question_observations(
                 connection, row, row["revision_id"], row["created_at"], legacy=True
             )
@@ -193,17 +203,15 @@ class DocumentMonitoringService:
             if not connection.execute('INSERT OR IGNORE INTO document_inline_answer_projection VALUES(?)',
                                       (revision_id,)).rowcount or 'document_vision_request' not in tables:
                 continue
-            row = connection.execute('''SELECT a.*,r.content_sha256,r.created_at AS accepted_at,v.result_json
-                FROM document_page_revision r JOIN capture_artifact a ON a.artifact_id=r.artifact_id
-                    AND a.child_id=r.child_id AND a.session_id=r.session_id AND a.artifact_type='document_ocr'
+            row = connection.execute(f'''SELECT a.*,r.content_sha256,r.created_at AS accepted_at,v.result_json
+                FROM document_page_revision r {_REVISION_SCOPE} JOIN {_REVISION_ARTIFACT}
                 JOIN document_vision_request v ON v.child_id=a.child_id AND v.request_id='artifact:'||a.artifact_id
                     AND v.status='succeeded'
-                WHERE r.revision_id=? AND a.status IN ('completed','quality_warning')
+                WHERE r.revision_id=?
                     AND NOT EXISTS (SELECT 1 FROM deletion_job d WHERE d.child_id=r.child_id
                         AND d.target_id=r.artifact_id AND d.target_type IN ('capture_artifact','capture_artifact_raw_media'))''',
                 (revision_id,)).fetchone()
-            if not row or (hashlib.sha256(DocumentMonitoringService._normalized_text(
-                    row['extracted_text'] or '').encode()).hexdigest() != row['content_sha256']):
+            if not row or not DocumentMonitoringService._accepted_text_matches(row):
                 continue
             if 'ocr_review_item' in tables and connection.execute('''SELECT 1 FROM ocr_review_item
                     WHERE artifact_id=? AND child_id=? AND status IN ('confirmed','skipped') LIMIT 1''',
@@ -245,13 +253,17 @@ class DocumentMonitoringService:
             # during check-in cannot create learning conclusions prematurely.
             session = self._active_session(session_id, connection)
             existing = connection.execute(
-                "SELECT monitor_id,child_id FROM document_monitor_session WHERE session_id=?", (session_id,)
+                "SELECT monitor_id,child_id,status,pause_origin FROM document_monitor_session WHERE session_id=?", (session_id,)
             ).fetchone()
             if existing:
                 if existing["child_id"] != session["child_id"]:
                     raise ValueError("document monitor session ownership mismatch")
+                # A delayed /start must never undo a newer manual pause. Only
+                # /resume or a verified new desktop launch can lift this pause.
+                if existing["status"] == "paused" and existing["pause_origin"] in {"document_control", "privacy"}:
+                    raise ValueError("DOCUMENT_MONITOR_PAUSED")
                 connection.execute(
-                    """UPDATE document_monitor_session SET status='active',ended_at=NULL,
+                    """UPDATE document_monitor_session SET status='active',ended_at=NULL,pause_origin=NULL,
                        updated_at=?,generation_started_at=?,generation=generation+1 WHERE monitor_id=?""",
                     (now, now, existing["monitor_id"]),
                 )
@@ -267,8 +279,8 @@ class DocumentMonitoringService:
             connection.commit()
         return self.status(session_id)
 
-    def pause(self, session_id: str, client_action_id: str) -> dict:
-        return self._set_status(session_id, "paused", False)
+    def pause(self, session_id: str, client_action_id: str, *, from_control: bool = False) -> dict:
+        return self._set_status(session_id, "paused", False, from_control=from_control)
 
     def resume(self, session_id: str, client_action_id: str) -> dict:
         return self._set_status(session_id, "active", False)
@@ -372,6 +384,9 @@ class DocumentMonitoringService:
             recorded_id = self._replayed_request(connection, monitor, client_action_id, "revision", request_hash)
             if recorded_id:
                 result = self._revision(connection, recorded_id)
+                if (result['monitor_id'] != monitor['monitor_id'] or result['artifact_id'] != artifact_id
+                        or result['content_signature'] != content_signature):
+                    raise ValueError("document monitor action payload conflict")
                 if _on_recorded is not None:
                     _on_recorded(connection, result)
                 connection.commit()
@@ -415,14 +430,19 @@ class DocumentMonitoringService:
                 connection.commit()
                 return result
             previous = connection.execute(
-                """SELECT r.revision_id,r.revision_index,r.created_at,r.change_summary_json,
-                          a.extracted_text
-                   FROM document_page_revision r JOIN capture_artifact a ON a.artifact_id=r.artifact_id
+                f"""SELECT r.revision_id,r.revision_index,r.created_at,r.change_summary_json,
+                          r.child_id,r.session_id,r.content_sha256,a.artifact_id,a.extracted_text
+                   FROM document_page_revision r LEFT JOIN {_REVISION_ARTIFACT}
                    WHERE r.monitor_id=? ORDER BY r.revision_index DESC LIMIT 1""",
                 (monitor["monitor_id"],),
             ).fetchone()
+            next_index = previous['revision_index'] + 1 if previous else 1
+            # A broken reference must not leak text through the next page's removed lines.
+            if previous and (previous['child_id'] != monitor['child_id'] or previous['session_id'] != session_id
+                             or not previous['artifact_id'] or not self._accepted_text_matches(previous)):
+                previous = None
             current_text = self._normalized_text(artifact["extracted_text"] or "")
-            previous_text = self._normalized_text(previous["extracted_text"] if previous else "")
+            previous_text = self._normalized_text((previous["extracted_text"] or "") if previous else "")
             change_summary = self._change_summary(previous_text, current_text)
             revision_id = str(uuid4())
             now = utc_now()
@@ -444,7 +464,7 @@ class DocumentMonitoringService:
                      ocr_confidence,review_required,study_signal_json,created_at,client_action_id
                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (revision_id, monitor["monitor_id"], monitor["child_id"], session_id, artifact_id,
-                 (previous["revision_index"] + 1 if previous else 1), content_signature,
+                 next_index, content_signature,
                  hashlib.sha256(current_text.encode("utf-8")).hexdigest(),
                  previous["revision_id"] if previous else None,
                  json.dumps(change_summary, ensure_ascii=False), confidence, int(review_required),
@@ -466,8 +486,10 @@ class DocumentMonitoringService:
 
     def status(self, session_id: str) -> dict:
         with self.database.connect() as connection:
+            connection.execute("BEGIN")
             monitor = connection.execute(
-                "SELECT * FROM document_monitor_session WHERE session_id=?", (session_id,)
+                """SELECT m.* FROM document_monitor_session m JOIN daily_session s
+                   ON s.session_id=m.session_id AND s.child_id=m.child_id WHERE m.session_id=?""", (session_id,)
             ).fetchone()
             if not monitor:
                 return {"status": "not_started", "session_id": session_id, "generation": 0, "latest_event": None, "latest_revision": None}
@@ -476,9 +498,12 @@ class DocumentMonitoringService:
                 (monitor["monitor_id"],),
             ).fetchone()
             latest_revision = connection.execute(
-                "SELECT revision_id FROM document_page_revision WHERE monitor_id=? ORDER BY revision_index DESC LIMIT 1",
+                "SELECT revision_id,child_id,session_id FROM document_page_revision WHERE monitor_id=? ORDER BY revision_index DESC LIMIT 1",
                 (monitor["monitor_id"],),
             ).fetchone()
+            if latest_revision and (latest_revision['child_id'] != monitor['child_id']
+                                    or latest_revision['session_id'] != session_id):
+                latest_revision = None
             cloud_image_calls = 0
             if connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_vision_request'"
@@ -507,20 +532,32 @@ class DocumentMonitoringService:
                 "cloud_image_calls": cloud_image_calls,
             }
 
-    def _set_status(self, session_id: str, status: str, ended: bool) -> dict:
+    def _set_status(self, session_id: str, status: str, ended: bool, *, from_control: bool = False) -> dict:
         now = utc_now()
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if from_control and status == 'paused':
+                # A child can pause while the initial status request is still
+                # pending. Persist that choice without ever opening a device.
+                session = self._active_session(session_id, connection)
+                connection.execute("""INSERT INTO document_monitor_session
+                    (monitor_id,child_id,session_id,status,started_at,updated_at,generation_started_at,pause_origin)
+                    VALUES(?,?,?,'paused',?,?,?,'document_control')
+                    ON CONFLICT(session_id) DO NOTHING""",
+                    (str(uuid4()), session['child_id'], session_id, now, now, now))
             monitor = self._monitor(connection, session_id)
+            if from_control and session["child_id"] != monitor["child_id"]:
+                raise ValueError("document monitor session ownership mismatch")
             if status == "active":
                 session = self._active_session(session_id, connection)
                 if monitor["child_id"] != session["child_id"]:
                     raise ValueError("document monitor session ownership mismatch")
             if monitor["status"] != status:
                 connection.execute(
-                    """UPDATE document_monitor_session SET status=?,updated_at=?,ended_at=?,generation_started_at=?,
+                    """UPDATE document_monitor_session SET status=?,updated_at=?,ended_at=?,generation_started_at=?,pause_origin=?,
                        generation=generation+1 WHERE monitor_id=?""",
-                    (status, now, now if ended else None, now, monitor["monitor_id"]),
+                    (status, now, now if ended else None, now, "document_control" if from_control else None,
+                     monitor["monitor_id"]),
                 )
             connection.commit()
         return self.status(session_id)
@@ -530,11 +567,13 @@ class DocumentMonitoringService:
             with self.database.connect() as opened:
                 return self._active_session(session_id, opened)
         session = connection.execute(
-            "SELECT session_id,child_id,status,state,ended_at FROM daily_session WHERE session_id=?", (session_id,)
+            "SELECT session_id,child_id,status,state,ended_at,observation_status FROM daily_session WHERE session_id=?", (session_id,)
         ).fetchone()
         if (not session or session["status"] != "active" or session["state"] not in PREVIEW_SESSION_STATES
                 or session["ended_at"] is not None):
             raise ValueError("document preview requires an active study session workflow")
+        if session['observation_status'] != 'enabled' and observation_pause_scope(connection, session_id) != 'camera':
+            raise ValueError('全局隐私暂停中，请家长解除后再读取作业。')
         return session
 
     def _active_study_session(self, session_id: str, connection: Any = None) -> Any:
@@ -542,10 +581,12 @@ class DocumentMonitoringService:
             with self.database.connect() as opened:
                 return self._active_study_session(session_id, opened)
         session = connection.execute(
-            "SELECT session_id,child_id,status,state,ended_at FROM daily_session WHERE session_id=?", (session_id,)
+            "SELECT session_id,child_id,status,state,ended_at,observation_status FROM daily_session WHERE session_id=?", (session_id,)
         ).fetchone()
         if not session or session["status"] != "active" or session["state"] not in DOCUMENT_ANALYSIS_STATES or session["ended_at"] is not None:
             raise ValueError("document monitoring requires an active study session")
+        if session['observation_status'] != 'enabled' and observation_pause_scope(connection, session_id) != 'camera':
+            raise ValueError('全局隐私暂停中，请家长解除后再读取作业。')
         return session
 
     def _active_monitor(self, connection: Any, session_id: str) -> Any:
@@ -619,6 +660,14 @@ class DocumentMonitoringService:
     @staticmethod
     def _normalized_text(text: str) -> str:
         return "\n".join(line.strip() for line in text.splitlines() if line.strip())[:12000]
+
+    @staticmethod
+    def _accepted_text_matches(row: Any) -> bool:
+        text = row["extracted_text"]
+        if text is not None and not isinstance(text, str):
+            return False
+        normalized = DocumentMonitoringService._normalized_text(text or "")
+        return hashlib.sha256(normalized.encode()).hexdigest() == row["content_sha256"]
 
     @staticmethod
     def _question_fingerprint(text: str) -> str:
@@ -1076,19 +1125,33 @@ class DocumentMonitoringService:
     @staticmethod
     def _revision(connection: Any, revision_id: str) -> dict:
         row = connection.execute(
-            """SELECT r.*,a.extracted_text,a.details_json AS artifact_details,
-                      a.local_path AS artifact_local_path,
-                      a.child_id AS artifact_child,a.session_id AS artifact_session
-               FROM document_page_revision r
-               JOIN capture_artifact a ON a.artifact_id=r.artifact_id WHERE r.revision_id=?""",
+            f"""SELECT r.*,a.extracted_text,a.details_json AS artifact_details,
+                      a.local_path AS artifact_local_path,a.artifact_id AS linked_artifact
+               FROM document_page_revision r {_REVISION_SCOPE}
+               LEFT JOIN {_REVISION_ARTIFACT} WHERE r.revision_id=?""",
             (revision_id,),
         ).fetchone()
+        if not row:
+            raise ValueError("document revision ownership mismatch")
         result = dict(row)
         from .mistake_capture import MistakeCaptureService
         details = result.pop('artifact_details')
         artifact_local_path = result.pop('artifact_local_path')
-        artifact_child, artifact_session = result.pop('artifact_child'), result.pop('artifact_session')
-        owned = artifact_child == result['child_id'] and artifact_session == result['session_id']
+        result['observation_counts_verified'] = bool(result.pop('linked_artifact')) and (
+            DocumentMonitoringService._accepted_text_matches(result))
+        if not result['observation_counts_verified']:
+            # Keep the revision receipt recoverable without displaying the
+            # wrong text, even indirectly through old diffs or image links.
+            result.pop('change_summary_json')
+            result.pop('study_signal_json')
+            result.update(extracted_text='', observed_questions=[], observed_question_count=0,
+                          marked_question_count=0, observed_answer_evidence_count=0,
+                          observed_handwritten_question_count=0, queued_mistake_candidate_count=0,
+                          auto_saved_mistakes=[], review_required=True, raw_image_transmitted=False,
+                          change_summary=DocumentMonitoringService._change_summary('', ''),
+                          study_signal=dict(kind='needs_review', may_prompt_child=False, confidence=0,
+                                            reason='原页与保存记录不一致，请重新核对。'))
+            return result
         # A marker only routes a local confirmation; it never proves an error.
         try:
             details = json.loads(details or '{}')
@@ -1106,31 +1169,56 @@ class DocumentMonitoringService:
                 allowed['status'] = 'deleted'
             result['page_source'] = allowed
         text = DocumentMonitoringService._normalized_text(result['extracted_text'] or '')
-        unchanged = hashlib.sha256(text.encode()).hexdigest() == result['content_sha256']
         try:
-            candidates = MistakeCaptureService._marked_wrong_questions(details) if isinstance(details, dict) and owned and unchanged else []
+            candidates = MistakeCaptureService._marked_wrong_questions(details) if isinstance(details, dict) else []
         except (ValueError, TypeError, OverflowError):
             candidates = []
         result['marked_question_count'] = sum(
             DocumentMonitoringService._normalized_text(item['question_text']) in text for item in candidates)
-        observed = connection.execute(
-            """SELECT COUNT(*) AS observed_count,
-                      SUM(CASE WHEN occurrence.marked_for_review=1 THEN 1 ELSE 0 END) AS marked_count,
-                      SUM(CASE WHEN candidate.status='pending' THEN 1 ELSE 0 END) AS queued_count
-               FROM observed_question_occurrence AS occurrence
-               JOIN observed_question AS question ON question.question_id=occurrence.question_id
-               LEFT JOIN mistake_capture_candidate AS candidate ON candidate.candidate_id=question.mistake_candidate_id
-                    AND candidate.child_id=occurrence.child_id
-               WHERE occurrence.revision_id=? AND occurrence.child_id=?""",
-            (revision_id, result['child_id']),
-        ).fetchone()
-        from .observed_question_regions import verified_occurrences
-        _, visible = verified_occurrences(connection,revision_id,result['artifact_id'],result['child_id'])
+        from .observed_question_regions import verified_sheet
+        bound, visible, readings, review = verified_sheet(
+            connection, revision_id, result['artifact_id'], result['child_id'])
+        result['paper_work_readings'] = readings
+        # One occurrence per (question, revision) and at most one immutable
+        # evidence row per occurrence. Two lines of writing still mean one
+        # question. A grading mark by itself never counts as handwriting.
+        rows = connection.execute(
+            """SELECT o.occurrence_id,o.marked_for_review,q.question_fingerprint,q.canonical_text,
+                      candidate.status,e.evidence_kind,e.answer_text
+               FROM observed_question_occurrence o
+               JOIN observed_question q ON q.question_id=o.question_id AND q.child_id=o.child_id
+               LEFT JOIN mistake_capture_candidate candidate ON candidate.candidate_id=q.mistake_candidate_id
+                    AND candidate.child_id=o.child_id
+               LEFT JOIN observed_answer_evidence e ON e.occurrence_id=o.occurrence_id
+                    AND e.question_id=o.question_id AND e.revision_id=o.revision_id
+                    AND e.child_id=o.child_id AND e.artifact_id=o.artifact_id AND e.session_id=?
+               WHERE o.revision_id=? AND o.child_id=? AND o.artifact_id=?""",
+            (result['session_id'], revision_id, result['child_id'], result['artifact_id']),
+        )
+        observed = [r for r in rows
+                    if (r['occurrence_id'] not in bound or r['occurrence_id'] in visible)
+                    and isinstance(r['canonical_text'], str)
+                    and DocumentMonitoringService._question_fingerprint(r['canonical_text']) == r['question_fingerprint']]
         result['observed_questions'] = sorted(visible.values(), key=lambda item: (
             item['number'] is None, item['number'] or 0, item['region']['xyxy'][1]))
-        result['observed_question_count'] = int(observed['observed_count'] or 0)
-        result['marked_question_count'] = max(result['marked_question_count'], int(observed['marked_count'] or 0))
-        result['queued_mistake_candidate_count'] = int(observed['queued_count'] or 0)
+        result['observed_question_count'] = len(observed)
+        result['marked_question_count'] = max(result['marked_question_count'], sum(r['marked_for_review'] == 1 for r in observed))
+        result['queued_mistake_candidate_count'] = sum(r['status'] == 'pending' for r in observed)
+        result['observed_answer_evidence_count'] = sum(r['evidence_kind'] is not None for r in observed)
+        handwriting = [
+            r for r in observed if
+            r['evidence_kind'] in ('handwritten', 'mixed') and isinstance(r['answer_text'], str)
+            and bool(r['answer_text'].strip())]
+        result['observed_handwritten_question_count'] = len(handwriting)
+        # Historical occurrences include generic OCR blocks. Only a matching
+        # printed region is suitable for the child's "how many questions" UI.
+        if review is not None:
+            result['paper_inventory'] = dict(**review, located_questions=len(visible),
+                located_handwriting=sum(r['occurrence_id'] in visible for r in handwriting))
+        elif bound or (isinstance(details, dict) and isinstance(details.get('local_pipeline'), dict)
+                       and details['local_pipeline'].get('text_geometry')):
+            # Never revert to counting raw text blocks after source loss.
+            result['paper_inventory'] = None
         result['auto_saved_mistakes'] = []
         if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mistake_question_crop'").fetchone():
             result['auto_saved_mistakes'] = [dict(mistake_id=row['mistake_id'], crop_available=True)
@@ -1138,10 +1226,6 @@ class DocumentMonitoringService:
                     JOIN mistake_case AS mistake USING(mistake_id,child_id)
                     WHERE crop.revision_id=? AND crop.child_id=? AND mistake.status<>'excluded'
                     ORDER BY crop.mistake_id''', (revision_id, result['child_id']))]
-        result['observed_answer_evidence_count'] = connection.execute(
-            "SELECT COUNT(*) FROM observed_answer_evidence WHERE revision_id=? AND child_id=?",
-            (revision_id, result['child_id']),
-        ).fetchone()[0]
         result["change_summary"] = json.loads(result.pop("change_summary_json"))
         result["study_signal"] = json.loads(result.pop("study_signal_json"))
         result["review_required"] = bool(result["review_required"])

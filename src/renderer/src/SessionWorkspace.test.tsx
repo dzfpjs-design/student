@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, localApi } from './api'
 import { documentRevisionArtifact, hasMarkedWrongQuestion, isCaptureReadinessAcknowledgement, LocalObservation, SessionWorkspace } from './SessionWorkspace'
 import { mediaDeviceInfoHash } from './mediaDevices'
+import { requestCameraDevice } from './cameraDeviceRuntime'
 import type { AgentTurn, DiagnosticAttempt, DiagnosticPromptResult, SessionWorkspaceState, TutorTurn, TutorPlaybackCheckpoint, TutorBlackboardPresentation } from './types'
 import { decideWakeWordSetup, normalizeSpokenWakeWordCandidate } from './wakeWordRuntime'
 import { emitCaptureReceipt, privacyStopKey } from './deviceCommandReceipt'
@@ -998,6 +999,8 @@ describe('child interaction surface', () => {
     expect(companion && deviceView && Boolean(companion.compareDocumentPosition(deviceView) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
     expect(screen.queryByLabelText('观察摄像头实时画面')).not.toBeInTheDocument()
     expect(screen.getByLabelText('高拍仪实时画面')).toBeInTheDocument()
+    await expect(requestCameraDevice(oldProfile.session.session_id, 'camera', 'resume'))
+      .rejects.toThrow('DEVICE_RECEIVER_UNAVAILABLE')
   })
 
   it('docks the companion without remounting its voice controls and restores keyboard focus', async () => {
@@ -1274,7 +1277,9 @@ describe('continuous document evidence bridge', () => {
     localStorage.setItem(privacyStopKey(workspace.session.session_id), 'stopped')
     const getUserMedia = vi.fn()
     vi.stubGlobal('navigator', { mediaDevices: { getUserMedia, enumerateDevices: vi.fn().mockResolvedValue([]) } })
-    const pause = vi.spyOn(localApi, 'pauseObservation').mockRejectedValueOnce(new Error('offline')).mockResolvedValue(workspace.session)
+    const pause = vi.spyOn(localApi, 'pauseObservation').mockRejectedValueOnce(new Error('offline')).mockResolvedValue({
+      ...workspace.session, observation_status: 'paused', full_privacy_paused: true
+    })
     const enabled = { ...studyWorkspace, session: { ...studyWorkspace.session, observation_status: 'enabled' as const } }
     const first = render(<SessionWorkspace initial={enabled} childName="小辰" childGrade="初三" onBack={vi.fn()} />)
     await waitFor(() => expect(screen.getByText(/隐私选择尚未保存到服务/)).toBeInTheDocument())
@@ -1282,6 +1287,7 @@ describe('continuous document evidence bridge', () => {
     render(<SessionWorkspace initial={enabled} childName="小辰" childGrade="初三" onBack={vi.fn()} />)
     await waitFor(() => expect(screen.getByText(/隐私选择已保存/)).toBeInTheDocument())
     expect(pause).toHaveBeenCalledTimes(2)
+    expect(pause).toHaveBeenCalledWith(workspace.session.session_id, 'all')
     expect(getUserMedia).not.toHaveBeenCalled()
   })
 

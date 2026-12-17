@@ -62,12 +62,14 @@ def _local_source(c, revision_id, artifact_id, child_id):
     return dict(result=result,source_id=artifact_id,frame_sha256=frame)
 
 
-def _question_receipts(source):
+def _question_receipts(source, inventory=None):
+    if inventory is None:
+        inventory=inventory_page_questions([source])
     result=source['result']
     lines=result['lines']
     geometry=result['text_geometry']
     found={}
-    for question in inventory_page_questions([source])['questions']:
+    for question in inventory['questions']:
         region=question.get('region')
         if not region:
             continue
@@ -93,14 +95,22 @@ def _question_receipts(source):
     return found
 
 
-def projected_questions(c, revision_id, artifact_id, child_id):
+def _project(c, revision_id, artifact_id, child_id):
     try:
         source=_local_source(c,revision_id,artifact_id,child_id)
-        return _question_receipts(source) if source else {}
+        if not source:
+            return {}, [], None
+        inventory = inventory_page_questions([source])
+        return (_question_receipts(source, inventory), inventory['written_response_candidates'],
+                len(inventory['partial_questions']))
     except (TypeError,ValueError,KeyError,IndexError,OverflowError):
         # Malformed/legacy receipts cannot grant a new projection. Existing
         # independently observed blocks retain their original read rules.
-        return {}
+        return {}, [], None
+
+
+def projected_questions(c, revision_id, artifact_id, child_id):
+    return _project(c, revision_id, artifact_id, child_id)[0]
 
 
 def printed_word_key(text):
@@ -112,14 +122,23 @@ def printed_word_key(text):
 
 def verified_occurrences(c, revision_id, artifact_id, child_id):
     """Return bound IDs and independently valid same-revision observations."""
+    return verified_sheet(c, revision_id, artifact_id, child_id, include_pending=False)[:2]
+
+
+def verified_sheet(c, revision_id, artifact_id, child_id, *, include_pending=True):
+    """Keep inconclusive work visible only as counts, never as an answer attempt."""
     if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observed_question_source_region'").fetchone():
-        return set(),{}
+        return set(),{},[],None
     rows=c.execute('''SELECT o.occurrence_id,q.canonical_text,q.question_fingerprint,s.receipt_json
         FROM observed_question_occurrence o JOIN observed_question q ON q.question_id=o.question_id AND q.child_id=o.child_id
         JOIN observed_question_source_region s ON s.occurrence_id=o.occurrence_id
         WHERE o.revision_id=? AND o.artifact_id=? AND o.child_id=?''',(revision_id,artifact_id,child_id)).fetchall()
-    expected=projected_questions(c,revision_id,artifact_id,child_id) if rows else {}
+    # An obscured heading can leave no occurrence rows at all. A completed
+    # same-frame OCR job still has useful, recoverable review candidates.
+    expected,work,fragments=(_project(c,revision_id,artifact_id,child_id)
+                             if rows or include_pending else ({},[],None))
     valid={}
+    verified_keys=set()
     for row in rows:
         text=row['canonical_text']
         # Different observations of the same wording can wrap the printed
@@ -135,9 +154,35 @@ def verified_occurrences(c, revision_id, artifact_id, child_id):
         except (TypeError,ValueError):
             continue
         if (proof and proof==recorded and sha256(re.sub(r'\s+','',text).casefold().encode()).hexdigest()==row['question_fingerprint']):
+            verified_keys.add((proof['section'],proof['number']))
             valid[row['occurrence_id']]=dict(number=proof['number'],question_text=raw,
                 occurrence_id=row['occurrence_id'],region=proof['region'])
-    return {row['occurrence_id'] for row in rows},valid
+    # Never join by position alone. A duplicated number (including another
+    # section) or an unverified source cannot identify a unique printed stem.
+    from collections import Counter
+    counts = Counter(p['number'] for p in expected.values())
+    readings=[]
+    pending = 0
+    for item in work:
+        if (item.get('review_required') is not True or item.get('region_source_id') != artifact_id
+                or item.get('source_ids') != [artifact_id] or not item.get('region')):
+            continue
+        number=item.get('number')
+        if (type(number) is not int or counts[number] != 1
+                or (item.get('section'),number) not in verified_keys
+                or item.get('binding')!='question'
+                or item.get('reading_conflict') or item.get('notation_uncertain')
+                or item.get('basis')!='separate_ink' or item.get('region_scope')!='ocr_line'
+                or not isinstance(item.get('text'),str) or not 0<len(item['text'])<=160):
+            pending += 1
+            continue
+        reading=dict(number=number,text=item['text'],review_required=True)
+        extra=item.get('same_frame_reread')
+        if extra and extra.get('basis')=='operator_ink':
+            reading['ink_reading']=extra['text']
+        readings.append(reading)
+    review = None if fragments is None else dict(partial_fragments=fragments, pending_work=pending)
+    return {row['occurrence_id'] for row in rows},valid,readings,review
 
 
 def occurrence_supported(c, cache, child_id, revision_id, artifact_id, occurrence_id, question, page_text):

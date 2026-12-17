@@ -8,7 +8,14 @@ import secrets
 from uuid import uuid4
 
 from .database import Database
-from .repository import UnknownSessionError, utc_now
+from .repository import UnknownSessionError, utc_now, observation_pause_scope
+from .observation_engine import ObservationPausedError
+
+
+def _paused(connection, row, device_type: str) -> bool:
+    return row["observation_status"] != "enabled" and (
+        device_type == "camera" or observation_pause_scope(connection, row["session_id"]) != "camera"
+    )
 
 
 class DeviceRegistry:
@@ -29,13 +36,18 @@ class DeviceRegistry:
             raise InvalidDeviceTypeError(device_type)
         now = datetime.now(timezone.utc)
         with self.database.connect() as connection:
+            # Serialize admission with revocation, including requests that were
+            # waiting on the SQLite writer while the family stopped capture.
+            connection.execute("BEGIN IMMEDIATE")
             session = connection.execute(
-                "SELECT child_id, status FROM daily_session WHERE session_id = ?", (session_id,)
+                "SELECT session_id, child_id, status, observation_status FROM daily_session WHERE session_id = ?", (session_id,)
             ).fetchone()
             if not session:
                 raise UnknownSessionError(session_id)
             if session["status"] != "active":
                 raise DeviceSessionEndedError()
+            if _paused(connection, session, device_type):
+                raise ObservationPausedError("设备读取已暂停，请先核对隐私设置。")
             binding = connection.execute(
                 "SELECT system_id_hash, label FROM device_binding WHERE device_type = ?",
                 (device_type,),
@@ -658,12 +670,13 @@ class DeviceRegistry:
         now = datetime.now(timezone.utc).isoformat()
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute("""SELECT l.*, s.child_id, s.status AS session_status,
+            row = connection.execute("""SELECT l.*, s.child_id, s.status AS session_status, s.observation_status,
                     p.system_id_hash FROM sensor_lease l
                 JOIN daily_session s ON s.session_id=l.session_id
                 JOIN device_profile p ON p.device_id=l.device_id WHERE l.lease_id=?""", (lease_id,)).fetchone()
             if (not row or row['device_type'] not in {'camera', 'document_camera'}
                     or row['status'] != 'active' or row['session_status'] != 'active'
+                    or _paused(connection, row, row['device_type'])
                     or datetime.fromisoformat(row['expires_at']) <= datetime.now(timezone.utc)):
                 raise UnknownSensorLeaseError(lease_id)
             latest = connection.execute("""SELECT lease_id FROM sensor_lease
@@ -693,12 +706,14 @@ class DeviceRegistry:
         return {'lease_id': lease_id, 'status': 'frame_confirmed', 'resolved_incidents': count}
 
     def renew(self, lease_id: str) -> dict:
-        now = datetime.now(timezone.utc)
         with self.database.connect() as connection:
-            row = connection.execute(
-                "SELECT status FROM sensor_lease WHERE lease_id = ?", (lease_id,)
-            ).fetchone()
-            if not row or row["status"] != "active":
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("""SELECT l.status,l.device_type,l.session_id,l.expires_at,
+                s.status AS session_status,s.observation_status FROM sensor_lease l
+                JOIN daily_session s ON s.session_id=l.session_id WHERE l.lease_id=?""", (lease_id,)).fetchone()
+            now = datetime.now(timezone.utc)
+            if (not row or row["status"] != "active" or row["session_status"] != "active"
+                    or _paused(connection, row, row["device_type"]) or datetime.fromisoformat(row["expires_at"]) <= now):
                 raise UnknownSensorLeaseError(lease_id)
             expires = now + timedelta(seconds=self.LEASE_SECONDS)
             connection.execute(

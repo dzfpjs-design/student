@@ -29,6 +29,14 @@ it('keeps only closed page-state and pending-OCR metadata in the daily log ZIP',
     await recorder.record({ source: 'main', event: 'protected_startup_failed', details: { protected_startup_reason: 'media_key_recovery', path: 'PRIVATE_PATH' } })
     await recorder.record({ source: 'main', event: 'protected_startup_failed', details: { protected_startup_reason: 'PRIVATE_REASON' } })
     await recorder.record({ source: 'renderer', event: 'document.capture.frame_state', details: { frame_state: 'writing' } })
+    await recorder.record({ source: 'renderer', event: 'document.monitor.revision_saved', details: {
+      paper_questions: 5, paper_work_rows: 6, paper_handwriting_questions: 0, paper_uncertain_symbols: 2,
+      paper_fragments: 3, paper_pending_work: 1,
+      paper_cloud_result: 'blocked', paper_work_readings: [{ text: 'PRIVATE_WORK' }] } })
+    await recorder.record({ source: 'renderer', event: 'document.monitor.revision_saved', details: {
+      paper_questions: -1, paper_work_rows: 1000, paper_handwriting_questions: 'PRIVATE_PAGE',
+      paper_fragments: true, paper_pending_work: 1.5,
+      paper_uncertain_symbols: 0.5, paper_cloud_result: 'PRIVATE_DATA' } })
     expect(await readFile(recorder.logPath, 'utf8')).not.toContain('PRIVATE_')
     const script = ['from datetime import datetime,timedelta,timezone', 'from io import BytesIO', 'import sys,zipfile',
       'from home_study_agent.daily_diagnostic_bundle import build_daily_diagnostic_bundle', 'now=datetime.now(timezone.utc)',
@@ -51,5 +59,9 @@ it('keeps only closed page-state and pending-OCR metadata in the daily log ZIP',
     expect(rows[23].details).toEqual({ protected_startup_reason: 'media_key_recovery' })
     expect(rows[24].details).toEqual({})
     expect(rows[25].details).toEqual({ frame_state: 'scene_motion' })
+    expect(rows[26].details).toEqual({ paper_questions: 5, paper_work_rows: 6, paper_handwriting_questions: 0,
+      paper_fragments: 3, paper_pending_work: 1,
+      paper_uncertain_symbols: 2, paper_cloud_result: 'blocked' })
+    expect(rows[27].details).toEqual({})
   } finally { await rm(root, { recursive: true, force: true }) }
 })

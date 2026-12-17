@@ -3388,6 +3388,7 @@ class Database:
                 f"数据库版本 {source_version} 高于当前应用支持的 {LATEST_SCHEMA_VERSION}，已拒绝降级打开。"
             )
         if source_version == LATEST_SCHEMA_VERSION:
+            from .document_monitoring_schema import needs_pause_origin
             from .voice_capture_schema import needs_upgrade as capture_needs_upgrade
             from .managed_local_schema import needs_upgrade as local_needs_upgrade
             from .daily_report_observation import schema_valid as daily_observation_schema_valid
@@ -3401,6 +3402,7 @@ class Database:
             from .smtp_owned_journal import schema_valid_v99
             with self.connect() as connection:
                 if (not capture_needs_upgrade(connection) and not local_needs_upgrade(connection)
+                        and not needs_pause_origin(connection)
                         and _observation_v93_schema_valid(connection)
                         and daily_observation_schema_valid(connection)
                         and frozen_observation_schema_valid(connection)

@@ -8,6 +8,7 @@ export type ChildProfile = {
 
 export type DailySession = {
   paper_entry?: boolean
+  full_privacy_paused?: boolean
   session_id: string
   child_id: string
   status: string
@@ -1396,6 +1397,15 @@ export type DocumentMonitorEvent = {
 export type DocumentPageRevision = {
   child_id?: string
   session_id?: string
+  observation_counts_verified?: boolean
+  observed_handwritten_question_count?: number
+  paper_inventory?: {
+    located_questions: number
+    located_handwriting: number
+    partial_fragments: number
+    pending_work: number
+  } | null
+  paper_work_readings?: Array<{ number: number; text: string; ink_reading?: string; review_required: true }>
   content_sha256?: string
   revision_id: string
   artifact_id: string
@@ -1505,7 +1515,7 @@ export type DocumentMonitorStatus = {
   latest_event: DocumentMonitorEvent | null
   latest_revision: DocumentPageRevision | null
   raw_frames_stored?: false
-  cloud_image_calls?: 0
+  cloud_image_calls?: number
 }
 
 export type MistakeCaptureQueue = OcrArtifact & {

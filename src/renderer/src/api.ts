@@ -285,7 +285,7 @@ export async function request<T>(path: string, init?: RequestInit, retryVoiceCon
       throw new ApiError('本地学习服务已切换，请核对原操作。', undefined, 'LOCAL_SERVICE_CHANGED')
     }
     if (!response.ok) {
-      if(response.status===401&&path.startsWith('/v1/parent/')&&parentToken
+      if(response.status===401&&(path.startsWith('/v1/parent/')||path.endsWith('/observation/resume'))&&parentToken
         &&new Headers(options.headers).get('X-HSC-Parent')===parentToken
         &&parentAuthority===parentDraftAuthorityVersion()){
         parentToken='';changeParentDraftAuthority('expired')
@@ -1786,7 +1786,7 @@ export const localApi = {
     }),
   pauseDocumentMonitor: (sessionId: string): Promise<DocumentMonitorStatus> =>
     request(`/v1/sessions/${sessionId}/document-monitor/pause`, {
-      method: 'POST', body: JSON.stringify({ client_action_id: crypto.randomUUID() })
+      method: 'POST', body: JSON.stringify({ client_action_id: crypto.randomUUID(), pause_origin: 'document_control' })
     }),
   resumeDocumentMonitor: (sessionId: string): Promise<DocumentMonitorStatus> =>
     request(`/v1/sessions/${sessionId}/document-monitor/resume`, {
@@ -2078,7 +2078,9 @@ export const localApi = {
       headers: { 'X-HSC-Parent': parentToken },
       body: JSON.stringify({ ...values, notes: values.notes.trim() || null, client_action_id: crypto.randomUUID() })
     }),
-  pauseObservation: (sessionId: string): Promise<DailySession> => observationIntents.pause<DailySession>(sessionId),
+  pauseObservation: (sessionId: string, scope?: 'camera' | 'all'): Promise<DailySession> => observationIntents.pause<DailySession>(sessionId, scope),
+  resumeParentPrivacy: (observed: DailySession): Promise<DailySession> =>
+    observationIntents.resume<DailySession>(observed.session_id, { token: parentToken, observed }),
   resumeObservation: (sessionId: string): Promise<DailySession> => observationIntents.resume<DailySession>(sessionId),
   correctObservation: (sessionId: string, correctionText: string): Promise<{ correction_id: string; previous_state: string | null; effect: string }> =>
     request(`/v1/sessions/${sessionId}/observation/correct`, {

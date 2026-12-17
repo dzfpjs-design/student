@@ -69,30 +69,37 @@ export class ObservationIntentFence {
     return value
   }
 
-  async pause<T extends Session>(sessionId: string): Promise<T> {
+  async pause<T extends Session>(sessionId: string, scope: 'camera' | 'all' = 'camera'): Promise<T> {
     this.cancel(sessionId) // Synchronous cancellation precedes any URL resolution or fetch.
     const ticket = ++this.ticket, epoch = this.scopeEpoch(), anchor = this.known.get(sessionId)?.generation ?? null
     const value = await this.request<T>(`/v1/sessions/${sessionId}/observation/pause`, {
-      method: 'POST', body: JSON.stringify({ client_action_id: this.actionId() }) })
+      method: 'POST', body: JSON.stringify({ client_action_id: this.actionId(), ...(scope === 'all' ? { scope } : {}) }) })
     this.observe(value, sessionId, ticket, epoch, anchor)
     return value
   }
 
-  async resume<T extends Session>(sessionId: string): Promise<T> {
+  async resume<T extends Session>(sessionId: string, parent?: { token: string; observed: Session }): Promise<T> {
     if (this.restoreDepth) throw new ObservationIntentError('OBSERVATION_CONTROL_RESTORE_IN_PROGRESS', '正在恢复本地数据，请等恢复回执核对后重新读取当前学习状态。')
     const known = this.known.get(sessionId)
     if (!known || known.epoch !== this.scopeEpoch() || known.activity !== 'active') throw new ObservationIntentError('OBSERVATION_CONTROL_STATE_UNCONFIRMED', '尚未核对观察状态版本，请重新读取当前学习状态后再说明恢复观察。')
+    if (parent && (!parent.token || parent.observed.session_id !== sessionId
+      || parent.observed.observation_revision !== known.revision || parent.observed.observation_generation !== known.generation
+      || parent.observed.observation_status !== known.status))
+      throw new ObservationIntentError('OBSERVATION_CONTROL_STATE_UNCONFIRMED')
     // Capture the original intent synchronously. No GET, await, refresh or retry
     // may substitute a later version for this action.
     this.cancel(sessionId)
     const intent: Intent = { sessionId, generation: known.generation, revision: known.revision,
       ticket: ++this.ticket, sequence: this.sequence.get(sessionId)!, epoch: this.scopeEpoch(), actionId: this.actionId() }
     const value = await this.request<T & Receipt>(`/v1/sessions/${sessionId}/observation/resume`, {
-      method: 'POST', body: JSON.stringify({ client_action_id: intent.actionId,
+      method: 'POST', ...(parent ? { headers: { 'X-HSC-Parent': parent.token } } : {}),
+      body: JSON.stringify({ client_action_id: intent.actionId, ...(parent ? { scope: 'all' } : {}),
         expected_revision: intent.revision, expected_generation: intent.generation }) })
     if (intent.epoch !== this.scopeEpoch() || intent.sequence !== this.sequence.get(sessionId))
       throw new ObservationIntentError('OBSERVATION_CONTROL_INTENT_CANCELLED')
     const session = this.session(value, sessionId), control = value.observation_control
+    if (parent && (control as { requested_scope?: string } | undefined)?.requested_scope !== 'all')
+      throw new ObservationIntentError('OBSERVATION_CONTROL_ACK_SCOPE_CHANGED')
     if (!control || control.client_action_id !== intent.actionId || control.operation !== 'enabled'
       || control.expected_revision !== intent.revision || control.expected_generation !== intent.generation
       || control.result_revision !== intent.revision + 2 || session.observation_revision !== control.result_revision

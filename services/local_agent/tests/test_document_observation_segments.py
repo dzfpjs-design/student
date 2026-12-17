@@ -151,7 +151,7 @@ def test_real_privacy_export_and_scope_deletion(tmp_path, scope):
 
 
 def test_v92_upgrade_creates_preupgrade_backup_and_preserves_data(tmp_path):
-    from home_study_agent.database import Database
+    from home_study_agent.database import Database, LATEST_SCHEMA_VERSION
     db = Database(tmp_path / 'migration.db'); db.initialize()
     with db.connect() as c:
         c.execute('DROP TABLE document_observation_segment')
@@ -166,12 +166,46 @@ def test_v92_upgrade_creates_preupgrade_backup_and_preserves_data(tmp_path):
         c.commit()
     Database(db.path).initialize()
     with db.connect() as c:
-        assert c.execute('SELECT max(version) FROM schema_migration').fetchone()[0] == 95
+        assert c.execute('SELECT max(version) FROM schema_migration').fetchone()[0] == LATEST_SCHEMA_VERSION
+        assert c.execute('SELECT count(*) FROM schema_migration WHERE version BETWEEN 93 AND 95').fetchone()[0] == 3
         assert c.execute("SELECT 1 FROM child_profile WHERE child_id='migration-child'").fetchone()
         assert c.execute("SELECT 1 FROM sqlite_master WHERE name='document_observation_segment'").fetchone()
     status = db.latest_upgrade_status()
-    assert status['status'] == 'completed' and status['source_schema_version'] == 92 and status['target_schema_version'] == 95
+    assert status['status'] == 'completed' and status['source_schema_version'] == 92 and status['target_schema_version'] == LATEST_SCHEMA_VERSION
     assert status['snapshot_available'] is True
+
+
+@pytest.mark.parametrize('interrupt', [False,True])
+def test_pause_upgrade_snapshots_prior_build_and_preserves_its_pending_privacy_decision(tmp_path, monkeypatch, interrupt):
+    from test_document_monitoring import _service
+    from home_study_agent.database import Database
+
+    db, monitor = _service(tmp_path)
+    monitor.start('study','session-start')
+    monitor.pause('study','prior-pause')
+    with db.connect() as c:
+        c.execute('ALTER TABLE document_monitor_session DROP COLUMN pause_origin')
+        before = tuple(c.execute('SELECT child_id,session_id,status,generation FROM document_monitor_session').fetchone())
+        c.commit()
+    original = Database._initialize_schema
+    if interrupt:
+        def fail_after_alter(self):
+            original(self)
+            raise RuntimeError('PAUSE_UPGRADE_INTERRUPTED')
+        monkeypatch.setattr(Database, '_initialize_schema', fail_after_alter)
+        with pytest.raises(RuntimeError,match='PAUSE_UPGRADE_INTERRUPTED'):
+            Database(db.path).initialize()
+    else:
+        Database(db.path).initialize()
+        assert db.latest_upgrade_status()['snapshot_available']
+        backups = set((db.path.parent/'upgrade-backups').glob('*.db'))
+        Database(db.path).initialize()
+        assert backups and backups == set((db.path.parent/'upgrade-backups').glob('*.db'))
+    with db.connect() as c:
+        assert ('pause_origin' in {r[1] for r in c.execute('PRAGMA table_info(document_monitor_session)')}) == (not interrupt)
+        assert tuple(c.execute('SELECT child_id,session_id,status,generation FROM document_monitor_session').fetchone()) == before
+        if not interrupt:
+            assert c.execute('SELECT pause_origin FROM document_monitor_session').fetchone()[0] is None
 
 
 def test_failed_v92_upgrade_restores_preupgrade_database(tmp_path, monkeypatch):

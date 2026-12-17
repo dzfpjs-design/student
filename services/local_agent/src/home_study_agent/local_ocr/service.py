@@ -23,7 +23,7 @@ from ..document_lighting import (compensate_lighting, dark_surround_evidence, es
 
 from .resource_budget import CpuResourceQueue
 from .formula_recognition import FormulaRecognitionProvider
-from .arithmetic_ink import reread_division_ink
+from .arithmetic_ink import reread_operator_ink
 from .arithmetic_region import reread_arithmetic_region
 from .faint_ink import complementary_lines, contrast_view, covered, faint_ink_centers
 from .formula_worker import run_formula_provider_isolated
@@ -47,7 +47,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 26
+OCR_PIPELINE_VERSION = 27
 
 
 def _incomplete_reread(reading: dict) -> bool:
@@ -435,7 +435,7 @@ class LocalOcrService:
             lines[index] = dict(lines[index], local_reread_conflict=True)
         local_arithmetic = {'attempted': False, 'lines': []}
         if not orientation_ambiguous and engine.name == RapidOcrEngine.name:
-            lines = reread_division_ink(prepared_color, lines)
+            lines = reread_operator_ink(prepared_color, lines)
 
             def read_crop(crop):
                 selected, _, rows, _ = self._recognize_with_fallback(crop, route, cancelled=cancelled)

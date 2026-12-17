@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, localApi } from './api'
 import { ContinuousDocumentMonitor } from './ContinuousDocumentMonitor'
+import { PaperReadReceipt, paperReceipt } from './PaperReadReceipt'
 import { DocumentCameraCapture } from './DocumentCameraCapture'
 import * as frameMonitor from './documentFrameMonitor'
 import { configureDocumentCameraAutofocus } from './mediaDevices'
@@ -191,6 +192,7 @@ describe('continuous document monitor device lifecycle', () => {
     await waitFor(() => expect(localApi.registerDevice).toHaveBeenCalled())
     window.dispatchEvent(new Event('hsc-privacy-pause'))
     await waitFor(() => expect(view.getByTitle('继续书写监控')).toBeTruthy())
+    expect(localApi.pauseDocumentMonitor).not.toHaveBeenCalled()
     expect(stop).toHaveBeenCalled()
     const handled = vi.fn()
     vi.spyOn(HTMLMediaElement.prototype, 'readyState', 'get').mockReturnValue(4)
@@ -202,6 +204,20 @@ describe('continuous document monitor device lifecycle', () => {
     expect(handled).not.toHaveBeenCalled()
     await waitFor(() => expect(handled).toHaveBeenCalledWith(true))
     await waitFor(() => expect(localApi.startDocumentMonitor).toHaveBeenCalledTimes(2))
+  })
+
+  it('keeps the device off while a failed pause save is retried', async () => {
+    mockUsableVideoFrame()
+    vi.mocked(localApi.pauseDocumentMonitor).mockRejectedValueOnce(new Error('offline'))
+    const view = render(<ContinuousDocumentMonitor sessionId="session" active />)
+    await view.findByText('实时画面')
+    fireEvent.click(view.getByTitle('暂停书写监控'))
+    await view.findByText(/本机已停拍/)
+    fireEvent.click(view.getByText('重新保存暂停'))
+    await waitFor(() => expect(localApi.pauseDocumentMonitor).toHaveBeenCalledTimes(2))
+    expect(view.queryByText(/本机已停拍/)).toBeNull()
+    expect(view.getByTitle('继续书写监控')).toBeTruthy()
+    expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledOnce()
   })
 
   it('automatically reconnects when the bound document camera returns', async () => {
@@ -296,6 +312,113 @@ describe('continuous document monitor device lifecycle', () => {
     })
 
     const advance = async (ms: number): Promise<void> => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
+
+    it('waits quietly for paper at startup, then separates local question and handwriting counts from cloud availability', async () => {
+      features = { ...features, paperRatio: 0.01 }
+      vi.mocked(localApi.runDocumentMonitorOcr).mockResolvedValue({
+        ...artifact, details: { lines: [], engine: 'local', cloud_vision_fallback: { status: 'blocked', error_code: 'DOCUMENT_VISION_CLOUD_DISABLED' } }
+      } as typeof artifact)
+      vi.mocked(localApi.recordDocumentMonitorRevision).mockResolvedValue({
+        ...saved, child_id:'child', session_id:'session', observation_counts_verified:true,
+        observed_question_count:5, observed_handwritten_question_count:0, created_at:'2026-12-16T08:00:02Z'
+      })
+      const view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active
+        localOcrPreviewPhase="homework_capture" allowDiagnosticFrameCapture={false} />)
+      await advance(25_000)
+      expect(intervention.mock.calls.some(([event]) => event.detail.sourceType === 'document_monitor_framing')).toBe(false)
+      expect(view.queryByText(/当前仅在本机识别/)).toBeNull()
+      expect(view.getByText(/家长开启云端补读后/)).toBeTruthy()
+      features = { ...features, paperRatio:.72 }
+      await advance(3_000)
+      const receipt = view.getByLabelText('上次保存的纸面').textContent
+      expect(receipt).toContain('分出 5 道题')
+      expect(receipt).toContain('手写作答对应到 0 道题')
+      expect(view.getByText(/云端页面解析已关闭/)).toBeTruthy()
+      expect(view.queryByText(/页面识别暂受阻/)).toBeNull()
+    })
+
+    it('separates written candidates and symbol review from confirmed authorship', async () => {
+      const latest = { ...saved, child_id:'child', session_id:'session', observation_counts_verified:true,
+        observed_question_count:2, observed_handwritten_question_count:0, paper_work_readings:[
+          { number:1, text:'1506=800', ink_reading:'150×6=800', review_required:true as const },
+          { number:2, text:'84÷12=7', review_required:true as const }] }
+      vi.mocked(localApi.startDocumentMonitor).mockResolvedValue({session_id:'session', status:'active', latest_event:null, latest_revision:latest})
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active />) })
+      const receipt=view.getByLabelText('上次保存的纸面').textContent
+      expect(receipt).toContain('题下读到 2 行笔迹')
+      expect(receipt).toContain('1 行的运算符需要核对')
+      expect(receipt).not.toMatch(/手写作答对应到|1506|800/)
+    })
+
+    const inventoryPage = {
+      ...saved, child_id: 'child', session_id: 'session', observation_counts_verified: true,
+      observed_question_count: 39, observed_handwritten_question_count: 18,
+      paper_inventory: { located_questions: 3, located_handwriting: 1, partial_fragments: 4, pending_work: 2 },
+      paper_work_readings: [{ number: 2, text: '484÷4=121', review_required: true as const }],
+    }
+
+    it('restores located questions, attached lines and pending fragments separately from ordinary OCR blocks', async () => {
+      vi.mocked(localApi.startDocumentMonitor).mockResolvedValue({
+        session_id: 'session', status: 'active', latest_event: null, latest_revision: inventoryPage
+      })
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active />) })
+      const receipt = view.getByLabelText('上次保存的纸面').textContent
+      expect(receipt).toContain('分出 3 道题')
+      expect(receipt).toContain('手写作答对应到 1 道题')
+      expect(receipt).toContain('题下读到 1 行笔迹')
+      expect(receipt).toContain('题干片段 4 处待核对')
+      expect(receipt).toContain('疑似作答 2 处待核对')
+      expect(receipt).not.toMatch(/39 道题|18 道题|484|旧会话页面内容/)
+      expect(paperReceipt(inventoryPage, 'session', 'child')).toMatchObject({
+        verified: true, count: 3, ink: 1, rowCount: 1, fragments: 4, pendingWork: 2,
+      })
+      expect(paperReceipt({ ...inventoryPage, paper_inventory: undefined }, 'session', 'child')).toMatchObject({
+        verified: true, count: 39, ink: 18, fragments: 0, pendingWork: 0,
+      })
+    })
+
+    it.each([[2, 0], [0, 3], [2, 3]])('asks for visible question numbers without assigning fragments (%i) or possible work (%i)', (fragments, pendingWork) => {
+      const page = { ...inventoryPage, paper_inventory: {
+        located_questions: 0, located_handwriting: 0, partial_fragments: fragments, pending_work: pendingWork,
+      } }
+      const value = paperReceipt(page, 'session', 'child')!
+      expect(value).toMatchObject({ verified: true, count: 0, ink: 0, rowCount: 0, fragments, pendingWork })
+      const text = render(<PaperReadReceipt value={value}/>).container.textContent
+      expect(text).toContain('题号')
+      expect(text?.includes('题干片段')).toBe(fragments > 0)
+      expect(text?.includes('疑似作答')).toBe(pendingWork > 0)
+      expect(text).not.toMatch(/手写|笔迹|错|分出|484|旧会话页面内容/)
+    })
+
+    it.each([null, { located_questions: 2.5 }, { located_handwriting: 4 }, { pending_work: -1 },
+      { partial_fragments: Number.NaN }])('does not fall back to old counts on a damaged inventory (%j)', damage => {
+      const page = { ...inventoryPage, paper_inventory: damage === null ? null : { ...inventoryPage.paper_inventory, ...damage } }
+      const value = paperReceipt(page, 'session', 'child')!
+      expect(value).toMatchObject({ verified: false, count: 0, ink: 0, rowCount: 0, fragments: 0, pendingWork: 0 })
+      const text = render(<PaperReadReceipt value={value}/>).container.textContent
+      expect(text).toContain('对不上')
+      expect(text).not.toMatch(/分出|片段|作答|笔迹|484|旧会话页面内容/)
+    })
+
+    it.each(['same','other','wrong-session','damaged'] as const)('restores only matching counts, never old text or a live source (%s)', async kind => {
+      const page = { ...saved, child_id:kind==='other'?'other':'child', session_id:kind==='wrong-session'?'other':'session',
+        observation_counts_verified:kind!=='damaged', observed_question_count:5, observed_handwritten_question_count:3 }
+      vi.mocked(localApi.startDocumentMonitor).mockResolvedValue({session_id:'session', status:'active', latest_event:null, latest_revision:page})
+      const onSave = vi.fn()
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active onSavedRevision={onSave} />) })
+      const report = view.queryByLabelText('上次保存的纸面')
+      if (kind==='same') expect(report?.textContent).toContain('手写作答对应到 3 道题')
+      else if (kind==='damaged') {
+        expect(report?.textContent).toContain('对不上')
+        expect(report?.textContent).not.toContain('分出')
+      } else expect(report).toBeNull()
+      expect(view.queryByText(artifact.extracted_text)).toBeNull()
+      expect(voiceCaptureReference('session','child').question_reference).toBeNull()
+      expect(onSave).not.toHaveBeenCalled()
+    })
 
     it('reports a moved object on an empty desk as a camera change', async () => {
       vi.mocked(frameMonitor.extractDocumentFrameFeatures).mockRestore()

@@ -353,6 +353,8 @@ def test_continuous_questions_are_deduplicated_and_marked_items_queue_once_acros
         "study", "physics-page-2", "same-page-b", "revision-physics-b")
 
     assert first["observed_question_count"] == second["observed_question_count"] == 2
+    assert first["observed_answer_evidence_count"] == 1  # The teacher's cross alone is not an answer.
+    assert first["observed_handwritten_question_count"] == second["observed_handwritten_question_count"] == 0
     assert first["marked_question_count"] == second["marked_question_count"] == 1
     assert first["queued_mistake_candidate_count"] == second["queued_mistake_candidate_count"] == 1
     with database.connect() as connection:
@@ -421,6 +423,111 @@ def test_restart_backfills_preexisting_ocr_revisions_without_waiting_for_page_ch
     exported = json.loads(Path(privacy.export_child("child")["path"]).read_text(encoding="utf-8"))
     assert len(exported["observed_questions"]) == 2
     assert len(exported["observed_question_occurrences"]) == 2
+
+
+def _record_paper_with_marks(database, monitor):
+    monitor.start('study', 'paper-start')
+    blocks = []
+    pen = dict(source='handwritten', text='6', confidence=.9)
+    mark = dict(source='grading_mark', text='cross_like', confidence=.92)
+    for i, evidence in enumerate(([pen, pen], [pen, mark], [mark], []), 1):
+        blocks.append(dict(text=f'{i}. 2 × {i} =', block_kind='question', confidence=.91,
+                           needs_manual_boundary_check=False, answer_evidence=evidence))
+    _artifact(database, 'paper', '\n'.join(b['text'] for b in blocks))
+    with database.connect() as c:
+        c.execute("UPDATE capture_artifact SET details_json=? WHERE artifact_id='paper'",
+                  (json.dumps(dict(local_pipeline=dict(question_blocks=blocks))),))
+        c.commit()
+    return monitor.record_revision('study', 'paper', 'paper-sig', 'paper-save')
+
+
+def test_question_receipt_counts_written_questions_once_after_restart(tmp_path):
+    db, monitor = _service(tmp_path)
+    first = _record_paper_with_marks(db, monitor)
+    reopened = DocumentMonitoringService(Database(db.path))
+    for result in (first, reopened.status('study')['latest_revision'],
+                   reopened.record_revision('study', 'paper', 'paper-sig', 'paper-save')):
+        assert result['observation_counts_verified'] is True
+        assert result['observed_question_count'] == 4
+        assert result['observed_answer_evidence_count'] == 3
+        assert result['observed_handwritten_question_count'] == 2
+
+
+@pytest.mark.parametrize('damage', ['session', 'artifact', 'question', 'empty', 'occurrence_artifact'])
+def test_question_receipt_only_counts_same_source_nonblank_handwriting(tmp_path, damage):
+    db, monitor = _service(tmp_path)
+    _record_paper_with_marks(db, monitor)
+    _artifact(db, 'other', 'Unrelated page')
+    with db.connect() as c:
+        c.execute("""INSERT INTO daily_session(session_id,child_id,status,state,started_at,last_checkpoint_at,client_action_id)
+            SELECT 'old',child_id,'completed',state,started_at,last_checkpoint_at,'old-start' FROM daily_session WHERE session_id='study'""")
+        if damage == 'occurrence_artifact':
+            c.execute("""UPDATE observed_question_occurrence SET artifact_id='other' WHERE occurrence_id=(
+                SELECT occurrence_id FROM observed_answer_evidence WHERE evidence_kind='mixed')""")
+        else:
+            # Imported legacy rows can violate composite ownership even when all single-column FKs hold.
+            row = dict(c.execute("SELECT * FROM observed_answer_evidence WHERE evidence_kind='mixed'").fetchone())
+            c.execute("DELETE FROM observed_answer_evidence WHERE evidence_kind='mixed'")
+            if damage == 'session':
+                row['session_id'] = 'old'
+            elif damage == 'artifact':
+                row['artifact_id'] = 'other'
+            elif damage == 'question':
+                row['question_id'] = c.execute("SELECT question_id FROM observed_answer_evidence WHERE evidence_kind='handwritten'").fetchone()[0]
+            else:
+                row['answer_text'] = ' \t\n　'
+            c.execute(f"INSERT INTO observed_answer_evidence ({','.join(row)}) VALUES ({','.join('?' for _ in row)})", tuple(row.values()))
+        c.commit()
+    latest = DocumentMonitoringService(Database(db.path)).status('study')['latest_revision']
+    assert latest['observed_question_count'] == (3 if damage == 'occurrence_artifact' else 4)
+    assert latest['observed_handwritten_question_count'] == 1
+
+
+@pytest.mark.parametrize('damage', ['ownership', 'text', 'digest'])
+def test_mismatched_page_is_not_exposed_reimported_or_used_for_next_diff(tmp_path, damage):
+    db, monitor = _service(tmp_path)
+    _record_paper_with_marks(db, monitor)
+    with db.connect() as c:
+        if damage == 'ownership':
+            c.execute("""INSERT INTO child_profile(child_id,nickname,grade,curriculum_region,status,created_at,updated_at)
+                SELECT 'other','Another child',grade,curriculum_region,status,created_at,updated_at FROM child_profile LIMIT 1""")
+            c.execute("UPDATE capture_artifact SET child_id='other'")
+        elif damage == 'text':
+            c.execute("UPDATE capture_artifact SET extracted_text='Another page'")
+        else:
+            c.execute("UPDATE document_page_revision SET content_sha256='damaged'")
+        c.commit()
+    latest = monitor.status('study')['latest_revision']
+    assert latest['observation_counts_verified'] is False
+    assert not latest['extracted_text'] and not latest['change_summary']['added_lines']
+    assert latest['observed_question_count'] == latest['observed_handwritten_question_count'] == 0
+    assert not latest['observed_answer_evidence_count'] and not latest['observed_questions']
+    with db.connect() as c:
+        c.execute('DELETE FROM observed_question')
+        c.commit()
+    restarted = DocumentMonitoringService(Database(db.path))
+    with db.connect() as c:
+        assert c.execute('SELECT count(*) FROM observed_question').fetchone()[0] == 0
+    _artifact(db, 'new', 'New page')
+    fresh = restarted.record_revision('study', 'new', 'new-sig', 'new-save')
+    assert fresh['revision_index'] == 2 and fresh['study_signal']['kind'] == 'baseline'
+    assert not fresh['change_summary']['removed_lines']
+
+
+def test_wrong_revision_receipt_cannot_return_another_page_on_retry(tmp_path):
+    db, monitor = _service(tmp_path)
+    original = _record_paper_with_marks(db, monitor)
+    _artifact(db, 'next', 'Another page')
+    second = monitor.record_revision('study', 'next', 'next-sig', 'second-save')
+    with db.connect() as c:
+        c.execute("UPDATE document_monitor_request SET revision_id=? WHERE client_action_id='paper-save'",
+                  (second['revision_id'],))
+        c.commit()
+    with pytest.raises(ValueError, match='payload conflict'):
+        monitor.record_revision('study', 'paper', 'paper-sig', 'paper-save')
+    checked = monitor.record_revision('study', 'paper', 'paper-sig', 'another-id')
+    assert checked['revision_id'] == original['revision_id']
+    assert checked['observed_handwritten_question_count'] == 2
 
 
 def test_privacy_gated_cloud_blocks_are_grouped_by_question_number_not_as_fragments(tmp_path: Path) -> None:

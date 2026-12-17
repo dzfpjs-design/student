@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from .local_ocr.text_geometry import validate as validate_geometry
-from .local_ocr.arithmetic_ink import valid_division_reading
+from .local_ocr.arithmetic_ink import valid_operator_reading
 from .document_text_overlap import compare as compare_text_overlap, text_key as overlap_text
 
 MAX_SOURCE_FRAMES = 32
@@ -43,7 +43,7 @@ def verified_frame(result, frame_sha256):
             # Store normalized locations from the original decoded frame.
             points = (np.asarray(span['frame_polygon']) / size).clip(0, 1)
             entry = {'text': line['text'], 'confidence': confidence, 'original_polygon': points.tolist()}
-            if valid_division_reading(line['text'], line.get('ink_reading')):
+            if valid_operator_reading(line['text'], line.get('ink_reading')):
                 entry['ink_reading'] = line['ink_reading']
             entries.append(entry)
     except (ValueError, TypeError, KeyError, IndexError, OverflowError):

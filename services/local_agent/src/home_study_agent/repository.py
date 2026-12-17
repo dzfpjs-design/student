@@ -120,6 +120,21 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def observation_pause_scope(connection, session_id: str) -> str:
+    """Only called for a paused row in the same snapshot. Old stops may include all sensors."""
+    row = connection.execute("""SELECT result_json FROM observation_control_action
+        WHERE session_id=? AND operation='paused' ORDER BY rowid DESC LIMIT 1""", (session_id,)).fetchone()
+    if not row:
+        # A restore can force a pause without a command. Admission stays closed
+        # until the existing generation-bound explicit restore intent.
+        return 'restored'
+    try:
+        control = json.loads(row['result_json'])['observation_control']
+        return 'camera' if control.get('scope') == 'camera' else 'all'
+    except (TypeError, KeyError, AttributeError, ValueError):
+        return 'all'
+
+
 def windows_release_runtime_evidence() -> tuple[str, str] | None:
     if sys.platform != "win32":
         return None
@@ -565,11 +580,14 @@ class StudyRepository:
                 # Only a prior run's document-only pause. A newer pause always wins,
                 # even if the initial response is delayed or repeated after navigation.
                 resumed = connection.execute("""UPDATE document_monitor_session
-                    SET status='active',generation=generation+1,updated_at=?,generation_started_at=?
+                    SET status='active',generation=generation+1,updated_at=?,generation_started_at=?,pause_origin=NULL
                     WHERE child_id=? AND session_id=? AND status='paused' AND ended_at IS NULL
                     AND julianday(updated_at)<julianday(?)
-                    AND (SELECT release_reason FROM sensor_lease WHERE session_id=?
-                         AND device_type='document_camera' ORDER BY rowid DESC LIMIT 1)='child_paused_document_monitor'""",
+                    AND (pause_origin='document_control' OR (pause_origin IS NULL AND
+                         (SELECT release_reason='child_paused_document_monitor'
+                           AND abs(julianday(released_at)-julianday(document_monitor_session.updated_at))*86400 <= 30
+                          FROM sensor_lease WHERE session_id=? AND device_type='document_camera'
+                          ORDER BY rowid DESC LIMIT 1)))""",
                     (now,now,child_id,session_id,launch_cutoff,session_id)).rowcount
                 if resumed:
                     connection.execute("""INSERT INTO audit_event
@@ -760,9 +778,13 @@ class StudyRepository:
                 """,
                 (session_id,),
             ).fetchone()
+            held = bool(row and row["observation_status"] == "paused"
+                        and observation_pause_scope(connection, session_id) == "all")
         if not row:
             raise UnknownSessionError(session_id)
         result = dict(row)
+        if held:
+            result["full_privacy_paused"] = True
         if result.pop("paper_entry"):
             result["paper_entry"] = True
         storage = result.pop("observation_storage_generation")
@@ -772,9 +794,9 @@ class StudyRepository:
         return result
 
     def set_observation_status(self, session_id: str, status: str, *, client_action_id: str,
-                               expected_revision: int | None = None, expected_generation: str | None = None) -> dict:
+                               scope: str = "camera", expected_revision: int | None = None, expected_generation: str | None = None) -> dict:
         """Apply only the original explicit intent; never refresh its expected revision."""
-        if status not in {"enabled", "paused"}:
+        if status not in {"enabled", "paused"} or scope not in {"camera", "all"}:
             raise PlanInputError("不支持这种观察状态。")
         if not isinstance(client_action_id, str) or not 8 <= len(client_action_id) <= 128:
             raise PlanInputError("观察操作缺少可核对的回执标识。")
@@ -798,6 +820,8 @@ class StudyRepository:
                 if previous["operation"] != status or previous["expected_revision"] != expected_revision or previous["expected_generation"] != expected_generation:
                     raise ObservationControlConflictError("OBSERVATION_CONTROL_ACTION_REUSED")
                 result = json.loads(previous["result_json"])
+                if result["observation_control"].get("requested_scope", "camera") != scope:
+                    raise ObservationControlConflictError("OBSERVATION_CONTROL_ACTION_REUSED")
                 if (result["observation_revision"] != session["observation_revision"]
                         or result["observation_status"] != session["observation_status"]
                         or result["observation_generation"] != session["observation_generation"]):
@@ -807,6 +831,10 @@ class StudyRepository:
                 result["observation_control"].update(effect="replayed", applied=False, fresh=False)
                 return result
             revision = session["observation_revision"]
+            if status == "enabled" and session.get("full_privacy_paused") and scope != "all":
+                raise ObservationControlConflictError("OBSERVATION_PARENT_RESUME_REQUIRED")
+            if status == "enabled" and scope == "all" and expected_revision is None:
+                raise ObservationControlConflictError("OBSERVATION_CONTROL_REVISION_REQUIRED")
             effect = "applied"
             if status == "enabled" and expected_revision is None:
                 if session["observation_status"] != "enabled":
@@ -822,9 +850,27 @@ class StudyRepository:
                                              ("paused", utc_now(), session_id, revision)).rowcount
                 if changed != 1:
                     raise ObservationControlConflictError("OBSERVATION_CONTROL_REVISION_CHANGED")
+            # A later camera-only pause must not narrow an existing global stop.
+            effective = "all" if session.get("full_privacy_paused") else scope
+            if status == "paused" and effective == "all":
+                now = utc_now()
+                connection.execute("""UPDATE sensor_lease SET status='released', released_at=?, release_reason='privacy_pause'
+                    WHERE session_id=? AND status='active'""", (now, session_id))
+                connection.execute("""UPDATE document_monitor_session SET status='paused', pause_origin='privacy',
+                    updated_at=?,generation_started_at=?,generation=generation+1
+                    WHERE session_id=? AND child_id=? AND status='active' AND ended_at IS NULL""",
+                    (now, now, session_id, session['child_id']))
             result = self.get_session(session_id, connection=connection)
             result["observation_control"] = {"client_action_id": client_action_id, "operation": status,
                 "expected_revision": expected_revision, "expected_generation": expected_generation, "result_revision": result["observation_revision"], "effect": effect, "applied": effect == "applied", "fresh": effect == "applied"}
+            if status == "paused":
+                result["observation_control"]["scope"] = effective
+                if effective == "all":
+                    result["full_privacy_paused"] = True
+                else:
+                    result.pop("full_privacy_paused", None)
+            if scope == "all":
+                result["observation_control"]["requested_scope"] = scope
             connection.execute("INSERT INTO observation_control_action(session_id,client_action_id,operation,expected_revision,expected_generation,effects_complete,result_json,created_at) VALUES (?,?,?,?,?,?,?,?)",
                                (session_id, client_action_id, status, expected_revision, expected_generation, int(effect == "no_op"), json.dumps(result, ensure_ascii=False), utc_now()))
             connection.commit()
@@ -851,9 +897,16 @@ class StudyRepository:
                                              (utc_now(), session_id, current["observation_revision"])).rowcount
                 if changed != 1:
                     raise ObservationControlConflictError("OBSERVATION_CONTROL_ACTION_SUPERSEDED")
-                # This callback only performs the existing qualification SQL on
-                # this borrowed transaction. Failure rolls back enabled too.
-                prepare_resume(connection, session_id)
+                # Lifting the parent hold restores eligibility for existing inputs,
+                # never starts a new person-facing camera qualification.
+                if reserved["observation_control"].get("requested_scope") == "all":
+                    now = utc_now()
+                    connection.execute("""UPDATE document_monitor_session SET status='active', pause_origin=NULL,
+                        updated_at=?,generation_started_at=?,generation=generation+1
+                        WHERE session_id=? AND child_id=? AND status='paused' AND pause_origin='privacy'
+                        AND ended_at IS NULL""", (now, now, session_id, current['child_id']))
+                else:
+                    prepare_resume(connection, session_id)
             result = self.get_session(session_id, connection=connection)
             result["observation_control"] = dict(reserved["observation_control"], result_revision=result["observation_revision"])
             connection.execute("UPDATE observation_control_action SET effects_complete=1, result_json=? WHERE session_id=? AND client_action_id=? AND effects_complete=0",

@@ -2895,7 +2895,9 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
     setPrivacySaveStatus('本机监听与播放已停止，正在保存隐私选择。')
     let saved = false
     try {
-      await localApi.pauseObservation(workspace.session.session_id)
+      const receipt = await localApi.pauseObservation(workspace.session.session_id, 'all')
+      if (!receipt.full_privacy_paused || receipt.session_id !== workspace.session.session_id || receipt.observation_status !== 'paused')
+        throw new Error('FULL_PRIVACY_STOP_UNCONFIRMED')
       saved = true
       if (mountedRef.current) setPrivacySaveStatus('隐私选择已保存；本机监听与播放保持停止。')
     } catch {

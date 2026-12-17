@@ -50,6 +50,7 @@ import { ParentTextbookDraftHost } from './parentTextbookDraftHost'
 import { changeParentDraftAuthority,parentDraftAuthorityEvent,parentDraftAuthorityVersion } from './parentDraftAuthority'
 import './ParentReportSupplyLayout.css'
 import './ParentCenterLayout.css'
+import { ParentPrivacyResume, type PrivacyTarget } from './ParentPrivacyResume'
 
 type ViewState =
   | { kind: 'loading' }
@@ -57,7 +58,9 @@ type ViewState =
   | { kind: 'locked'; status: ParentStatus }
   | { kind: 'ready'; today: ParentToday; reports: Record<string, DailyReport[]>; periodReports: Record<string, PeriodReport[]>; learningStates: Record<string, LearningState>; familyRules: Record<string, FamilyRule>; weeklyGoals: Record<string, WeeklyGoal[]>; strategyExperiments: Record<string, StrategyExperiment[]>; privacy: PrivacyPreferences; health: SystemHealth; deviceBindings: DeviceBinding[]; deviceQualification: DeviceQualificationSummary; sensorReleaseReviews: SensorReleaseReview[]; sensorReleasePlatformEligible: boolean; safetyEvents: ChildSafetyEvent[] }
 
-export function ParentCenter({ children, model, onClose, draftHost: externalDraftHost, initialSection }: {
+export function ParentCenter({ children, model, onClose, draftHost: externalDraftHost, initialSection, privacyTarget, onPrivacyReleased }: {
+  privacyTarget?: PrivacyTarget
+  onPrivacyReleased?: () => void
   children: ChildProfile[]
   model: BootstrapState['model']
   onClose: () => void
@@ -310,6 +313,10 @@ export function ParentCenter({ children, model, onClose, draftHost: externalDraf
             <a href="#parent-reports">报告与日志</a>
             <a href="#parent-settings" onClick={() => { if (advancedSettings.current) advancedSettings.current.open = true }}>设备与设置</a>
           </nav>
+          {privacyTarget && profiles.some(child => child.child_id === privacyTarget.childId) &&
+            <ParentPrivacyResume key={privacyTarget.sessionId} target={privacyTarget}
+              name={profiles.find(child => child.child_id === privacyTarget.childId)!.nickname}
+              onReleased={onPrivacyReleased} />}
           <div id="parent-overview" className="parent-tabs" role="group" aria-label="选择孩子">
             {profiles.map((child) => (
               <button aria-pressed={selectedChildId === child.child_id} className={selectedChildId === child.child_id ? 'is-active' : ''} key={child.child_id} onClick={() => { if (setSelectedChildId(child.child_id)) setSelectedReportId(null) }}>

@@ -30,6 +30,33 @@ def open_paper(client, sid, child=CHILD, cold=True):
     return client.post(f'/v1/sessions/{sid}/paper-entry', json={'child_id': child, 'cold_start': cold})
 
 
+@pytest.mark.parametrize('started', [False, True])
+def test_pause_while_opening_without_lease_is_remembered_until_next_launch(tmp_path, started):
+    with client_for(tmp_path) as client:
+        bind(client)
+        sid = start(client)['session_id']
+        monitor = f'/v1/sessions/{sid}/document-monitor'
+        if started:
+            client.post(monitor+'/start', json={'client_action_id': 'opening-device'}).raise_for_status()
+        payload = {'client_action_id':'user-paused', 'pause_origin':'document_control'}
+        paused = client.post(monitor+'/pause', json=payload)
+        assert paused.status_code == 200 and paused.json()['status']=='paused'
+        assert client.post(monitor+'/pause', json=payload).json()['generation']==paused.json()['generation']
+        assert client.post(monitor+'/start', json={'client_action_id':'late-device-start'}).status_code == 409
+        open_paper(client, sid).raise_for_status()
+        assert client.get(monitor).json()['status']=='paused'
+    with client_for(tmp_path) as client:
+        open_paper(client, sid, cold=False).raise_for_status()
+        assert client.get(monitor).json()['status']=='paused'
+        open_paper(client, sid).raise_for_status()
+        assert client.get(monitor).json()['status']=='active'
+        # Never carry an earlier control's consent to an unclassified pause.
+        client.post(monitor+'/pause', json={'client_action_id':'other-pause'}).raise_for_status()
+    with client_for(tmp_path) as client:
+        open_paper(client, sid).raise_for_status()
+        assert client.get(monitor).json()['status']=='paused'
+
+
 def test_new_bound_session_and_voice_switch_skip_check_in_without_fabricating_recall(tmp_path):
     with client_for(tmp_path) as client:
         bind(client)
