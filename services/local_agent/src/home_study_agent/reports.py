@@ -284,6 +284,9 @@ def build_daily_report(evidence: dict) -> tuple[dict, dict]:
         headline = f"完成{len(completed)}/{len(tasks)}项计划，" + ("今天复盘已跳过" if reflection_skipped else "已保存孩子愿意分享的内容")
     summary = {
         **({'learner_progress': evidence['learner_progress']['items']} if evidence.get('learner_progress') else {}),
+        # Never count a visible page as practice or include its text in coaching prompts.
+        **({'textbook_observations': evidence['textbook_observations']['items']}
+           if evidence.get('textbook_observations') else {}),
         'report_task_source_fingerprint': evidence.get('report_task_source_fingerprint'),
         'document_revisit_practice': revisit_practice,
         'document_revisit_practice_fingerprint': evidence.get('document_revisit_practice_fingerprint'),

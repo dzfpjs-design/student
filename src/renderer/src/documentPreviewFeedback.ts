@@ -10,12 +10,12 @@ export function repeatedSparsePreview(items: readonly DocumentOcrPreview[], page
   if (!times.every(Number.isFinite) || now < times[0] || now - times[0] > 90_000
       || times[0] <= times[1] || times[1] <= times[2] || times[0] - times[2] > 120_000
       || new Set(latest.map(item => item.preview_id)).size !== 3) return null
-  if (latest.some(item => item.inspection_turn_id || item.history_reason || item.generation !== generation
+  if (latest.some(item => item.inspection_turn_id || item.history_reason || item.textbook || item.generation !== generation
     || item.page_draft?.page_token !== pageToken || item.question_count !== 0
     || item.page_draft.reason !== 'insufficient_anchors' || item.text.replace(/\s/g, '').length > 16)) return null
   const tip = reading?.paper_light === 'dim' ? '可以从侧面补光。'
     : reading?.paper_light === 'clipped' ? '可以移开纸面上的反光。'
       : reading && reading.paper_sharpness < 40 ? '可以调整镜头和纸面的距离，让字更清楚。'
         : '如果正在写作业，请让题目和题号都在画面里。'
-  return '连续几次都没读清题目。' + tip + '我会继续自动识别。'
+  return '连续几次都没读清纸面文字。' + tip + '我会继续自动识别。'
 }

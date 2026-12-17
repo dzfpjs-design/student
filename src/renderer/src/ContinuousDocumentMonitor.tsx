@@ -15,6 +15,7 @@ import { selectOcrTextCandidate } from './tutorOcrEvidence'
 import { publishVoiceDocumentCapture, releaseVoiceDocumentCapture } from './voiceCaptureContext'
 import { DocumentVisibilityChannel } from './documentVisibilityChannel'
 import { repeatedSparsePreview } from './documentPreviewFeedback'
+import { previewDescription } from './TextbookReading'
 import { isWarmLocalPreviewCandidate, useDocumentMonitorPreviews, type HomeworkObservation } from './documentMonitorPreviews'
 import { broadSpatialChange } from './documentPreviewPageEpoch'
 import { DocumentPageDraft } from './DocumentPageDraft'
@@ -176,6 +177,9 @@ export function ContinuousDocumentMonitor({
   const lifecycleEpochRef = useRef(0)
   const visualInterruptionEpochRef = useRef(0)
   const pageBoundaryEpochRef = useRef(0)
+  // An interrupted full-page read is still history-only. After two interruptions
+  // on the same page, let the independent preview use a short, fresh window.
+  const readerTurn = useRef<{ boundary: number; count: number; until?: number } | null>(null)
   const freshnessInvalidRef = useRef(false)
   const lastEventAtRef = useRef(Number.NEGATIVE_INFINITY)
   const lastDiagnosticAtRef = useRef(Number.NEGATIVE_INFINITY)
@@ -233,6 +237,7 @@ export function ContinuousDocumentMonitor({
     if (previewPhaseRef.current === localOcrPreviewPhase) return
     lateHomeworkRead.current?.abort()
     previewPhaseRef.current = localOcrPreviewPhase
+    readerTurn.current = null
     const inspection = pendingInspectRef.current
     if (inspection?.inspectionTurnId) {
       pendingInspectRef.current = null
@@ -436,6 +441,7 @@ export function ContinuousDocumentMonitor({
     // In-flight OCR still owns backpressure until it settles, even after yield.
     forceCaptureRef.current = false
     setProcessing(false)
+    readerTurn.current = null
     monitorRef.current.reset()
     pendingInspectRef.current?.(false)
     pendingInspectRef.current = null
@@ -605,6 +611,9 @@ export function ContinuousDocumentMonitor({
         revisionCompleted = true
         monitorDiagnostic('revision_historical', { latency_ms: Math.max(0, Math.min(300_000, Date.now() - ocrStartedAt)) })
         if (!canKeepHistory()) return
+        const prior = readerTurn.current
+        readerTurn.current = { boundary: capturePageEpoch,
+          count: prior && prior.boundary === capturePageEpoch ? prior.count + 1 : 1 }
         if (edgeNoiseOnly && submittedContent) monitorRef.current.markEdgeHistory(submittedContent)
         refreshLocalPreviews()
         setMessage('刚才拍清的作业已保存，继续读取当前纸面。')
@@ -654,7 +663,10 @@ export function ContinuousDocumentMonitor({
           paper_fragments: receipt.fragments, paper_pending_work: receipt.pendingWork,
           paper_handwriting_questions: receipt.ink, paper_uncertain_symbols: receipt.uncertain } : {}),
       })
-      if (ownsSnapshot()) setLastRead(receipt)
+      if (ownsSnapshot()) {
+        readerTurn.current = null
+        setLastRead(receipt)
+      }
       if (!currentOrRetry()) return
       if (saved.observation_counts_verified === false || (saved.session_id && saved.session_id !== sessionId)
           || (saved.child_id && childId && saved.child_id !== childId)) {
@@ -711,11 +723,14 @@ export function ContinuousDocumentMonitor({
         if (!current()) return
         const preview = artifact.extracted_text.replace(/\s+/g, ' ').trim().slice(0, 90)
         if (reviewKind !== 'mistake') window.dispatchEvent(new CustomEvent('hsc-agent-intervention', {
-          detail: { sessionId, sourceType: 'document_monitor', message: `识别结果是：“${preview}”。请说“题目正确”，或者直接说需要改哪几个字。` }
+          detail: { sessionId, sourceType: 'document_monitor', message: receipt?.textbook && !receipt.count
+            ? `我读到的课本内容是“${preview}”。请对照课本核对，也可以告诉我哪里读错了。`
+            : `识别结果是：“${preview}”。请说“题目正确”，或者直接说需要改哪几个字。` }
         }))
       }
       setMessage(feedback
         ? feedback.blocked ? '本地页面已记录，云端解析受阻。' : '页面解析已返回，文字尚待核对。'
+        : receipt?.textbook && !receipt.count ? '已记录课本内容，文字待核对。'
         : artifact.extracted_text.trim()
         ? `已在本机记录第${saved.revision_index}个页面版本。${saved.review_required ? '手写或公式需要核对，不会自动判错。' : saved.study_signal?.kind === 'progress_observed' ? '识别到的页面文字与上次不同。' : '页面文字已记录；仅凭两次识别无法判断期间是否持续停留。'}`
         : '页面已检查，但没有识别到可靠文字；请调整位置或光线。')
@@ -1233,6 +1248,7 @@ export function ContinuousDocumentMonitor({
       if (decision.state === 'page_changed' || decision.state === 'no_page'
         || (decision.state === 'stabilizing' && decision.motionScore >= PAGE_MOVEMENT_THRESHOLD)) {
         pageBoundaryEpochRef.current += 1
+        readerTurn.current = null
         lateHomeworkRead.current?.abort()
       }
       if (decision.state !== 'stable' && processingRef.current) {
@@ -1289,6 +1305,18 @@ export function ContinuousDocumentMonitor({
       const page = documentCaptureRef.current.page
       const serverGeneration = monitorGenerationRef.current
       const inspectionOwner = pendingInspectRef.current
+      const turn = readerTurn.current
+      let previewTurn = false
+      if (turn && turn.count >= 2 && turn.boundary === pageBoundaryEpochRef.current
+          && !inspectionOwner && !forceCaptureRef.current && localOcrPreviewPhase === 'homework_capture'
+          && decision.state === 'stable' && decision.captureRecommended && !processingRef.current
+          && receiptsReadable.current && !trialPolicyRef.current?.enabled) {
+        // Four new samples take 1.5 s. Never extend the deadline for a busy
+        // reader, missing receipt, changing pixels, or unchanged paper.
+        turn.until ??= now + 2_500
+        previewTurn = now < turn.until
+        if (!previewTurn) readerTurn.current = null
+      }
       let homeworkObservation: HomeworkObservation | undefined
       if (localOcrPreviewPhase) {
         const lease = leaseRef.current, stream = streamRef.current
@@ -1317,7 +1345,8 @@ export function ContinuousDocumentMonitor({
             onHomeworkObservation: decision.state === 'stable' && !trialPolicyRef.current?.enabled
               ? sample => { homeworkObservation = sample } : undefined,
             allowRegions: !inspectionOwner && !decision.historyOnly && !processingRef.current && decision.state !== 'stable',
-            allowClear: decision.state === 'stable' && (!decision.captureRecommended || newPaperDuringOcr) && !forceCaptureRef.current,
+            recoverReading: previewTurn,
+            allowClear: decision.state === 'stable' && (previewTurn || !decision.captureRecommended || newPaperDuringOcr) && !forceCaptureRef.current,
             pageChanged: decision.changed && decision.state === 'page_changed',
             available: (!processingRef.current || newPaperDuringOcr) && (!forceCaptureRef.current || Boolean(inspectionTurnId)) && receiptsReadable.current,
             ...(inspectionTurnId ? { inspection: { turnId: inspectionTurnId, report: finishInspection, unavailable: () => finishInspection() } } : {}),
@@ -1380,7 +1409,7 @@ export function ContinuousDocumentMonitor({
       }
       // Check on every fresh sample, without queuing an old page or consuming
       // an inspection request while the partial frame still owns local OCR.
-      if (!pendingInspectRef.current?.partialClaimed &&
+      if (!previewTurn && !pendingInspectRef.current?.partialClaimed &&
           (decision.captureRecommended || decision.historyCaptureRecommended || (forceCaptureRef.current && decision.state === 'stable'))) {
         if (exposureRef.current?.settling(now)) {
           setMessage('正在调节纸面亮度，等新画面清晰后再识别。')
@@ -1596,12 +1625,14 @@ export function ContinuousDocumentMonitor({
             <strong>本机待核对预览</strong>
             {!readingHint && status === 'active' && !showBlackVideo && frameState === 'partial' && !manualPaused
               && localPreviewStatus === 'idle' && !localPreviewHistory.unavailable && localPreviewHistory.items.length > 0 &&
-              <small role="status">{localPreviewHistory.items[0].text.trim()
+              <small role="status">{localPreviewHistory.items[0].textbook && !localPreviewHistory.items[0].history_reason
+                ? '读到了课本内容，可以展开预览核对。'
+                : localPreviewHistory.items[0].text.trim()
                 ? localPreviewHistory.items[0].question_count > 0
                   ? `最近一次本机预览找到 ${localPreviewHistory.items[0].question_count} 道可能的题，整页还要核对。`
-                  : '最近一次本机预览读到文字，还没分清题目。'
+                  : '最近一次本机预览读到纸面文字，内容待核对。'
                 : '最近一次本机预览没读清文字。请把灯照到纸面，避开反光，光线改善后会自动重读。'}</small>}
-            <small>此处显示最近 10 次预览，可查看对应读值及累计草稿，可能缺题或混读。请对照原卷核对。</small>
+            <small>可展开最近 10 次预览，对照课本或作业核对文字和合并草稿。</small>
             {manualPaused && <small>已暂停拍摄，仍可查阅已保存的预览。</small>}
             {localPreviewStatus === 'reading' && <small role="status">正在本机读取可见文字…</small>}
             {localPreviewStatus === 'interrupted' && <small role="status">画面变化，预览已中断。可以刷新查看已保存的预览。</small>}
@@ -1609,19 +1640,21 @@ export function ContinuousDocumentMonitor({
             {localPreviewHistory.unavailable && <small role="status">暂时读不到已保存的预览。</small>}
             {(localPreviewHistory.unavailable || localPreviewStatus === 'unconfirmed' || localPreviewStatus === 'interrupted') &&
               <button className="secondary-button" onClick={refreshLocalPreviews}>刷新预览记录</button>}
-            {localPreviewHistory.items.map(item => <details key={item.preview_id}>
-              <summary><time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString()}</time> · {item.history_reason
-                ? item.history_reason === 'fixed_flicker' ? '局部闪动 · 高清复读' : '画面变化 · 历史读值'
-                : `${item.question_count} 个题目候选`}</summary>
-              {item.history_reason && <small>仅供回看，未用于当前题目、计时或判分。</small>}
-              {item.page_draft && (item.page_draft.lines.length > 0 || (item.page_draft.text_continuity?.lines.length ?? 0) > 0) ? <DocumentPageDraft draft={item.page_draft} />
-                : <div className="document-ocr-preview-text">{item.text || '这次未读出可核对的文字。'}</div>}
-              {item.page_draft && item.page_draft.lines.length > 0 && ['source_limit', 'line_limit'].includes(item.page_draft.reason) && <>
-                <div className="document-ocr-preview-text">{item.text || '这次未读出可核对的文字。'}</div>
-              </>}
-              {item.cloud_vision_fallback != null && <PreviewCloudReadback value={item.cloud_vision_fallback}/>}
-              {item.page_draft && !item.page_draft.lines.length && !item.page_draft.text_continuity?.lines.length && item.text && <small>本次文字缺少可配准的位置来源，单独保留，未参与跨帧累计。</small>}
-            </details>)}
+            {localPreviewHistory.items.map(item => {
+              const { label, topics } = previewDescription(item)
+              return <details key={item.preview_id}>
+                <summary><time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString()}</time> · {label}</summary>
+                {topics && <span className="textbook-reading">{topics}</span>}
+                {item.history_reason && <small>仅供回看，未用于当前题目、计时或判分。</small>}
+                {item.page_draft && (item.page_draft.lines.length > 0 || (item.page_draft.text_continuity?.lines.length ?? 0) > 0) ? <DocumentPageDraft draft={item.page_draft} />
+                  : <div className="document-ocr-preview-text">{item.text || '这次未读出可核对的文字。'}</div>}
+                {item.page_draft && item.page_draft.lines.length > 0 && ['source_limit', 'line_limit'].includes(item.page_draft.reason) && <>
+                  <div className="document-ocr-preview-text">{item.text || '这次未读出可核对的文字。'}</div>
+                </>}
+                {item.cloud_vision_fallback != null && <PreviewCloudReadback value={item.cloud_vision_fallback}/>}
+                {item.page_draft && !item.page_draft.lines.length && !item.page_draft.text_continuity?.lines.length && item.text && <small>本次文字缺少可配准的位置来源，单独保留，未参与跨帧累计。</small>}
+              </details>
+            })}
           </section>}
         {cloudFeedback && <div aria-label="云端页面解析">
           <strong>{cloudFeedback.blocked ? '云端解析受阻' : cloudFeedback.geometry ? '云端图文待核对' : '云端文字待核对'}</strong>
@@ -1694,5 +1727,5 @@ function recoverLateHomeworkOcr(sessionId: string, actionId: string, signature: 
 }
 
 function frameStateMessage(state: DocumentMonitorState): string {
-  return ({ no_page: '没有看到完整页面，请把作业纸放到高拍仪下。', stabilizing: '页面还在移动，稳定后再识别。', scene_motion: '高拍仪画面有变化，稳定后再识别。', occluded: '画面暂时有遮挡，监控仍在继续，清晰后会自动识别。', page_changed: '检测到页面变化，正在等待新页面稳定。', stable: '页面已经稳定。', capture_failed: '本地识别失败，监控仍在继续。' })[state]
+  return ({ no_page: '没有看到完整页面，请把课本或作业纸放到高拍仪下。', stabilizing: '页面还在移动，稳定后再识别。', scene_motion: '高拍仪画面有变化，稳定后再识别。', occluded: '画面暂时有遮挡，监控仍在继续，清晰后会自动识别。', page_changed: '检测到页面变化，正在等待新页面稳定。', stable: '页面已经稳定。', capture_failed: '本地识别失败，监控仍在继续。' })[state]
 }

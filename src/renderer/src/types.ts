@@ -394,6 +394,17 @@ export type ChildLearningSummary = {
   remediation: Array<{ title: string; status: string; guidance: string; estimated_minutes?: number; due_at?: string }>
 }
 
+export type TextbookObservation = Pick<TextbookContent, 'subject' | 'title' | 'topics'> & {
+  observed_at: string
+  observations: number
+  estimated_visible_ms: number
+  review_required: boolean
+}
+export type ReportTextbook = TextbookObservation & {
+  source: 'formal' | 'repeated_topic'
+  report_date?: string
+}
+
 export type DailyReport = {
   report_id: string
   session_id: string
@@ -405,6 +416,7 @@ export type DailyReport = {
     facts: string[]
     interpretation: string
     evidence_count: number
+    textbook_observations?: ReportTextbook[]
     learner_progress?: Array<{ subject: string; topic?: string; observation: string; next_step: string; skill_count?: number; change?: string; parent_action?: string }>
   }
   learner_progress_detail?: Array<{ subject: string; topic: string; observation: string; next_step: string; probe: string; change?: string; parent_action?: string }>
@@ -1394,7 +1406,15 @@ export type DocumentMonitorEvent = {
   observed_at: string
 }
 
+export type TextbookContent = {
+  subject: string
+  title: string
+  topics: string[]
+  anchors: string[]
+}
+
 export type DocumentPageRevision = {
+  textbook?: TextbookContent | null
   child_id?: string
   session_id?: string
   suggested_work?: SuggestedPaperWork
@@ -1493,6 +1513,7 @@ export type DocumentPreviewPageDraft = {
 
 export type DocumentOcrPreview = {
   preview_id: string
+  textbook?: TextbookContent | null
   suggested_work?: SuggestedPaperWork
   review_only?: boolean
   history_reason?: 'fixed_flicker' | 'interrupted' | 'quarantined' | 'source_unverified'

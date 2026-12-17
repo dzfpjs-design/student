@@ -1763,6 +1763,35 @@ class ReportDeliveryService:
         return deleted
 
 
+def _textbook_lines(summary: dict, report_type: str) -> list[str]:
+    """Render only the approved, source-bound summary. Never load live OCR for an email."""
+    if report_type in ('weekly', 'monthly'):
+        summary = summary.get('learning_summary') or {}
+    elif report_type != 'daily':
+        return []
+    lines = []
+    for book in summary.get('textbook_observations', []):
+        if book.get('source') == 'repeated_topic':
+            from .textbook_content import is_category_summary
+            if not is_category_summary(book):
+                continue
+            label = ' · '.join(filter(None, (book.get('report_date'), book['subject'], book['title'])))
+            terms = '、'.join(t for t in book['topics'] if t not in book['title'])
+            lines.append(f"- {label}" + (f"　涉及{terms}" if terms else '')
+                         + "（多帧出现相同主题，整页待核对，未计时）")
+            continue
+        if book.get('source') != 'formal':
+            continue
+        label = ' · '.join(filter(None, (book.get('report_date'), book.get('subject'), f"《{book['title']}》")))
+        topics = '、'.join(topic for topic in book['topics'] if topic not in book['title'])
+        duration = book['estimated_visible_ms']
+        timing = f"纸面采样可见约 {duration / 1000:.0f} 秒" if duration >= 1000 else '可见时长不足以估计'
+        note = '，识别结果待核对' if book['review_required'] else ''
+        lines.append(f"- {label}" + (f"　涉及{topics}" if topics else '') + f"（{timing}{note}）")
+    return (["", "高拍仪看到的课本和阅读材料", *lines,
+             "页面可见时间不能用于判断阅读时长、专注程度或掌握情况。"] if lines else [])
+
+
 def render_message(snapshot: dict, redaction_level: str = "standard") -> tuple[str, str, str]:
     content, edit = snapshot["content"], snapshot["parent_edit"]
     summary, coaching = content.get("summary", {}), content.get("parent_coaching", {})
@@ -1816,6 +1845,7 @@ def render_message(snapshot: dict, redaction_level: str = "standard") -> tuple[s
         lines = [
             edit.get("delivery_intro") or "", summary.get("headline", ""), "", "已确认的学习事实：",
             *[f"- {item}" for item in facts],
+            *_textbook_lines(summary, snapshot.get('report_type', '')),
             *(["", "本次作答与下次教学", *progress_lines] if progress_lines else []), "", "下一步：",
             f"- {action.get('what') or '请查看报告中的下一步'}",
             *([f"- 约{action['duration_minutes']}分钟"] if action.get("duration_minutes") is not None else []),

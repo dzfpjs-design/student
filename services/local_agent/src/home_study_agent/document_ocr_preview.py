@@ -200,6 +200,10 @@ class DocumentOcrPreviewService:
                                                'frame_signature', 'phase')}, 'generation': row['monitor_generation']}
         if 'history_reason' in row.keys() and row['history_reason']:
             return {**result, 'history_reason': row['history_reason']}
+        from .textbook_content import textbook_content
+        book = textbook_content(result['text'])
+        if book:
+            result['textbook'] = book
         if row['page_draft_json']:
             draft = json.loads(row['page_draft_json'])
             if draft and 'text_continuity_checked' not in draft and row['geometry_json']:
@@ -490,4 +494,9 @@ class DocumentOcrPreviewService:
                     # while the child works. Failed/unknown reads never renew it.
                     self._visual_landmarks.touch((*scope, page_token), draft['anchor_preview_id'],
                                                  evidence.get('anchor_frame_sha256'))
+            if not history_only:
+                from .textbook_content import textbook_content
+                book = textbook_content(text)
+                if book:
+                    preview['textbook'] = book
             return self._inspection_response(preview, inspection_turn_id)

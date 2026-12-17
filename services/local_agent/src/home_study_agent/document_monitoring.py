@@ -1233,6 +1233,10 @@ class DocumentMonitoringService:
                     ORDER BY crop.mistake_id''', (revision_id, result['child_id']))]
         result["change_summary"] = json.loads(result.pop("change_summary_json"))
         result["study_signal"] = json.loads(result.pop("study_signal_json"))
+        from .textbook_content import textbook_content
+        book = textbook_content(result.get('extracted_text'))
+        if book:
+            result['textbook'] = book
         result["review_required"] = bool(result["review_required"])
         result["raw_image_transmitted"] = False
         return result

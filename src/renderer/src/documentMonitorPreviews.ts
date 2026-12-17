@@ -76,6 +76,7 @@ type PreviewSample = {
   current: () => boolean
   available: boolean
   allowClear?: boolean
+  recoverReading?: boolean
   allowRegions?: boolean
   pageChanged?: boolean
   onHomeworkObservation?: (sample: HomeworkObservation) => void
@@ -484,7 +485,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
     .finally(() => { if (capture.receiptRead === read) capture.receiptRead = undefined })
   }, [sessionId])
 
-  const sample = useCallback(({ video, features, motion, token, generation, leaseId, cameraKey, current, available, inspection, allowClear, allowRegions, pageChanged, onHomeworkObservation }: PreviewSample) => {
+  const sample = useCallback(({ video, features, motion, token, generation, leaseId, cameraKey, current, available, inspection, allowClear, recoverReading, allowRegions, pageChanged, onHomeworkObservation }: PreviewSample) => {
     const owner = ownerRef.current
     if (!owner || owner.scope !== scope || !current()) {
       cancelFramePreview()
@@ -535,7 +536,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
     }
     if (now < busyRetryAt.current || !inspection && now < retiredRetryAt.current) return
     const last = attempts.current?.scope === scope ? attempts.current : null
-    const refreshDue = last?.state === 'saved' && now - last.at >= refreshAttemptInterval
+    const refreshDue = last?.state === 'saved' && now - last.at >= (recoverReading ? minimumAttemptInterval : refreshAttemptInterval)
     const changedSinceAttempt = !!inspection || !last || refreshDue || previewContentChanged(last.frame, features)
     const previous = windowRef.current
     if (previous?.cameraKey === cameraKey && token === previous.token) return

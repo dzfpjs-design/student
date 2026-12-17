@@ -9,6 +9,33 @@ const payload = (child: string, day: string, pages: unknown[] = []) => ({
   document_observation: { pages }, page_observation_time: { status: 'no_segments', pages: [] }
 })
 
+it('separates sampled textbook visibility from preview-only readings and clears them on a date change', async () => {
+  const title = {subject:'科学', title:'水的变化', topics:['凝结','蒸发'], source:'formal',
+    observed_at:'2026-12-17T10:07:05Z',observations:1,estimated_visible_ms:83000,review_required:false}
+  const textbooks = [title, {...title,title:'热的传递',source:'preview',observations:3,estimated_visible_ms:999000},
+    {...title,title:'植物的生长',estimated_visible_ms:0,review_required:true},
+    {...title,title:'不完整来源',source:'preview'}, {...title,title:'未知来源',source:'other'}]
+  vi.spyOn(api,'requestParentLocal').mockImplementation(async path => path.endsWith('/session')
+    ? {expires_at:new Date(Date.now()+60000).toISOString()} as never
+    : {...payload('child-a',path.split('/').pop()!),document_observation:{pages:[],textbooks,cross_day_reading:true}} as never)
+  render(<ParentDailyVisualPreview childId="child-a" />)
+  fireEvent.change(screen.getByLabelText('学习记录日期'), {target:{value:'2026-12-17'}})
+  fireEvent.click(screen.getByRole('button',{name:'查看记录'}))
+  const books=await screen.findByLabelText('课本内容')
+  expect(screen.getByText(/这里按实际拍摄日期显示/)).toBeInTheDocument()
+  expect(books).toHaveTextContent('科学 · 水的变化')
+  expect(books).toHaveTextContent('凝结、蒸发')
+  expect(books).toHaveTextContent('18:07 · 整页记录 · 估计可见 1 分钟 23 秒')
+  const candidate=screen.getByText('科学 · 热的传递').closest('li')
+  expect(candidate).toHaveTextContent('3 次预览 · 待核对，未计时')
+  expect(candidate).not.toHaveTextContent(/估计可见|分钟|秒/)
+  expect(screen.getByText('科学 · 植物的生长').closest('li')).toHaveTextContent('整页记录 · 暂缺可见时长 · 待核对')
+  expect(books).not.toHaveTextContent(/未知来源|不完整来源/)
+  expect(screen.queryByText('这一天没有可核实的高拍页面记录。')).toBeNull()
+  fireEvent.change(screen.getByLabelText('学习记录日期'), {target:{value:'2026-12-16'}})
+  expect(screen.queryByLabelText('课本内容')).toBeNull()
+})
+
 it('shows OCR and low confidence with truthful time and email boundaries', async () => {
   vi.spyOn(api, 'requestParentLocal').mockImplementation(async (path) => {
     if (path.endsWith('/session')) return { expires_at: new Date(Date.now()+60000).toISOString() } as never

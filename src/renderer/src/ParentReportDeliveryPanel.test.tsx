@@ -507,6 +507,45 @@ describe('ParentReportDeliveryPanel', () => {
 
   const status = () => vi.spyOn(localApi, 'reportDeliveryStatus').mockResolvedValue({ scheduled: 7, processing: 2, failed: 3, unknown: 0, recovered: 1 })
 
+  it.each(['daily','weekly','monthly','minimal'] as const)('shows only eligible textbook labels before %s delivery', async kind => {
+    const report_type = kind === 'minimal' ? 'daily' : kind
+    const day = report_type === 'daily'
+    const category = { subject:'数学',title:'四则运算',topics:['被除数','除数'],source:'repeated_topic',
+      observed_at:'2026-08-26T11:30:00Z',observations:3,estimated_visible_ms:600000,review_required:true,
+      ...(!day ? {report_date:'2026-08-26'} : {}) }
+    const evidence = { textbook_observations: [category, {...category,title:'同页无关原文'},
+      {...category, topics:['乘法','非标签文字']},{...category,observations:2,topics:['余数','因数']},
+      {...category,source:'preview',title:'本机预览'}, {...category,source:'formal',title:'相交与垂直',topics:['垂线'],observations:1,estimated_visible_ms:39000}] }
+    const current: ParentReportSnapshot = { ...snapshot, report_type, source_kind: day ? 'daily_report' : 'period_report',
+      content:{...snapshot.content,summary:day ? evidence : {learning_summary:evidence}} }
+    vi.spyOn(localApi,'reportSnapshots').mockResolvedValue([current])
+    vi.spyOn(localApi,'reportRecipients').mockResolvedValue({items:[],preferences:{quiet_start:'21:00',quiet_end:'07:00',retention_days:90,
+      redaction_level: kind === 'minimal' ? 'minimal' : 'standard'}})
+    vi.spyOn(localApi,'reportDeliveryChannels').mockResolvedValue([])
+    vi.spyOn(localApi,'reportDeliveries').mockResolvedValue([])
+    vi.spyOn(localApi,'retractedPeriodEvidence').mockResolvedValue([])
+    status()
+    render(<ParentReportDeliveryPanel childId="child-1" />)
+    await screen.findByText('依据的事实')
+    const disclosure=screen.getByLabelText('送达内容')
+    if (kind === 'minimal') {
+      expect(screen.queryByLabelText('课本内容')).toBeNull()
+      fireEvent.change(disclosure,{target:{value:'standard'}})
+      expect(screen.queryByLabelText('课本内容')).toBeNull()
+      return
+    }
+    const books=screen.getByLabelText('课本内容')
+    expect(books).toHaveTextContent('数学 · 四则运算')
+    expect(books).toHaveTextContent('被除数、除数')
+    expect(books).toHaveTextContent('多帧主题 · 整页待核对，未计时')
+    expect(books).toHaveTextContent('相交与垂直')
+    expect(books).toHaveTextContent('估计可见 39 秒')
+    if (!day) expect(books).toHaveTextContent('2026-08-26')
+    expect(books).not.toHaveTextContent(/本机预览|同页无关原文|非标签文字|10 分钟|余数/)
+    fireEvent.change(disclosure,{target:{value:'minimal'}})
+    expect(screen.queryByLabelText('课本内容')).toBeNull()
+  })
+
   it.each(['legacy', 'qualified'] as const)('puts %s evidence and uncertainty before parent approval, without exposing internal IDs', async (kind) => {
     const current = structuredClone(snapshot)
     current.content.summary = { ...current.content.summary, learner_progress: [{

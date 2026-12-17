@@ -378,7 +378,7 @@ class LearningStateService:
         # observations, separate from confirmed learning or mastery.
         from .daily_visual_evidence import project_daily_visual_evidence
         try:
-            visual = project_daily_visual_evidence(self.database, child_id, day)
+            visual = project_daily_visual_evidence(self.database, child_id, day, local_readings=True)
         except sqlite3.OperationalError:
             # Older databases may not have the optional monitor tables yet.
             # Preserve the existing summary instead of claiming no observation.
@@ -389,7 +389,14 @@ class LearningStateService:
             result['document_observation'] = {'status': 'unavailable', 'reason': 'DELETION_PENDING'}
         else:
             result['document_observation'] = {'status': 'available', **visual}
-            if visual['pages']:
+            if visual.get('textbooks'):
+                from .textbook_observation import reading_recap
+                if not summaries:
+                    result['child_response'] = f'北京时间{day}暂无其他学习记录。'
+                names = reading_recap(visual['textbooks'])
+                result['child_response'] += f'高拍仪读到的课本或阅读材料可能涉及{names}。还需核对读到了哪里。'
+                result['status'] = 'ready'
+            elif visual['pages']:
                 if not summaries:
                     result['child_response'] = f'北京时间{day}暂无其他学习记录。'
                 first = visual['pages'][0]

@@ -15,6 +15,21 @@ const page: DocumentPageRevision = {
 }
 const read = (patch: Partial<DocumentPageRevision> = {}) => paperReceipt({...page,...patch},'session','child')
 
+it('shows a book page independently of question segmentation, without exposing OCR anchors', () => {
+  const textbook = { subject:'数学',title:'平行与垂直',topics:['平行与垂直','垂线','垂线'],anchors:['整页原文'] }
+  const view=render(<PaperReadReceipt value={read({textbook,paper_inventory:null,suggested_work:undefined})!}/>)
+  const saved=screen.getByLabelText('上次保存的纸面')
+  expect(saved).toHaveTextContent('数学 · 平行与垂直')
+  expect(saved).toHaveTextContent('垂线')
+  expect(saved).not.toHaveTextContent(/整页原文|没分清|题号|对不上|垂线、垂线/)
+  view.rerender(<PaperReadReceipt value={read({textbook})!}/>)
+  expect(saved).toHaveTextContent('数学 · 平行与垂直')
+  expect(saved).toHaveTextContent('分出 1 道题')
+  expect(saved).toHaveTextContent('第 3 题')
+  view.rerender(<PaperReadReceipt value={read({textbook,observation_counts_verified:false})!}/>)
+  expect(saved).not.toHaveTextContent('平行与垂直')
+})
+
 it('distinguishes suggestions across frames from verified counts and never displays the original text or IDs', () => {
   const value = read()!
   expect(value).toMatchObject({verified:true,count:1,ink:0,rowCount:0})

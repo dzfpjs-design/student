@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, localApi, requestParentLocal } from './api'
 import { parentDraftAuthorityEvent } from './parentDraftAuthority'
+import { DailyTextbooks, dailyTextbookRows, type DailyTextbook } from './TextbookReading'
 import { captureDeletionUnconfirmed, captureDeletionIntent, confirmCaptureDeletion, parentVisualInvalidationActive, parentVisualInvalidationEvent } from './parentVisualInvalidation'
 
 type Page = { text: string; source?: 'local_ocr' | 'cloud_page'; observations: { revision_id: string; confidence: number; review_required: boolean; observed_at: string }[] }
 type Preview = { child_id: string; learning_date: string; local_only: boolean; is_formal_report: boolean;
-  document_observation: { pages: Page[] }; page_observation_time: { status: string; pages?: { revision_id: string; estimated_visible_ms: number }[] };
+  document_observation: { pages: Page[]; textbooks?: DailyTextbook[]; cross_day_reading?: boolean }; page_observation_time: { status: string; pages?: { revision_id: string; estimated_visible_ms: number }[] };
   recorded_task_time?: { tasks: { subject: string; title: string; recorded_active_seconds: number; reported_minutes: number | null }[]; omitted_count: number };
   camera_and_document_samples?: { sources: { camera?: { eligible_states?: Record<string, number> } } } }
 type PreparationStatus = 'needs_authorization' | 'not_prepared' | 'prepared' | 'source_changed' | 'unknown' | 'already_sent' | 'blocked'
@@ -184,6 +185,8 @@ export function ParentDailyVisualPreview({ childId }: { childId: string }): Reac
     } catch { if (!controller.signal.aborted && recovery.current === controller) setRecoveryMessage('暂时无法核对原删除，请稍后重试；没有再次发送删除。') }
     finally { if (recovery.current === controller) { recovery.current = null; setRecovering(false) } }
   }
+  const books = state.kind === 'ready' && state.data.child_id === childId && state.data.learning_date === day && !invalidating
+    ? dailyTextbookRows(state.data.document_observation.textbooks) : []
   return <section aria-label="高拍仪学习记录" className="report-delivery-panel">
     <h3>高拍仪学习记录（本机查看）</h3>
     <p>查看本机预览没有发送邮件。</p>
@@ -209,6 +212,9 @@ export function ParentDailyVisualPreview({ childId }: { childId: string }): Reac
     {state.kind === 'source_error' && <p role="alert">作业或完成记录的来源尚未核对，暂时无法展示记录。原记录仍然保留，请联系开发者核对后再试。</p>}
     {state.kind === 'ready' && <div>
       <p>这是读取时的记录；数据更改后请重新查看。OCR 可能有误；看到页面不代表孩子已经学习或掌握。可见时间是采样估计，不是做题、背书或专注时长。</p>
+      {books.length > 0 && <DailyTextbooks entries={books}/>}
+      {books.length > 0 && state.data.document_observation.cross_day_reading === true &&
+        <p>有些课本内容来自跨日的学习会话。这里按实际拍摄日期显示，不会补写到早先的日报里。</p>}
       {state.data.recorded_task_time && <section aria-label="任务记录计时">
         <h4>已完成任务的记录计时</h4>
         {state.data.recorded_task_time.tasks.length === 0 ? <p>当天没有可归属到当天的已完成任务计时。</p> : <ul>{state.data.recorded_task_time.tasks.map((task, index) => <li key={index}>{task.subject}：{task.title}；计时 {(task.recorded_active_seconds / 60).toFixed(1)} 分钟{task.reported_minutes !== null && `；填写 ${task.reported_minutes} 分钟`}</li>)}</ul>}
@@ -238,7 +244,8 @@ export function ParentDailyVisualPreview({ childId }: { childId: string }): Reac
           {recipient.status === 'prepared' && recipient.source_id && (sendBlocked(sendKey(childId, day, recipient.recipient_id)) ? <span>发送结果需核对，暂不能再次发送。</span> : <button type="button" disabled onClick={() => void sendReport(recipient)}>手动发送（未开放）</button>)}
         </li>)}</ul>)}
       </section>
-      {state.data.document_observation.pages.length === 0 ? <p>这一天没有可核实的高拍页面记录。</p> : state.data.document_observation.pages.map((page, index) => {
+      {state.data.document_observation.pages.length === 0 && !books.length && <p>这一天没有可核实的高拍页面记录。</p>}
+      {state.data.document_observation.pages.map((page, index) => {
         const revisions = new Set(page.observations.map(observation => observation.revision_id))
         const time = (state.data.page_observation_time.pages ?? []).filter(item => revisions.has(item.revision_id)).reduce((sum, item) => sum + item.estimated_visible_ms, 0)
         return <article key={`${index}-${page.observations[0]?.revision_id ?? 'page'}`}>

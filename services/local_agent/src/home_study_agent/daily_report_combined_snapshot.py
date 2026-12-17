@@ -62,6 +62,10 @@ def _pending_source_state(c, child, report):
         progress = report_progress(c, child, sid)
         if progress:
             state['learner_progress_version'] = progress['source_version']
+        from .textbook_observation import report_textbooks
+        textbooks = report_textbooks(c, child, sid)
+        if textbooks:
+            state['textbook_observations_version'] = textbooks['source_version']
         feedback = session_report_feedback(c, sid)
         dependencies = evidence.get('reliable_learning_dependencies')
         dependency_states = []

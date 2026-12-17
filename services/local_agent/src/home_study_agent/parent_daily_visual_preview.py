@@ -12,7 +12,7 @@ def parent_daily_visual_preview(database, child_id: str, day: str) -> dict:
         connection.execute('BEGIN')
         try:
             view = _RuntimeTransactionDatabase(connection)
-            visual = project_daily_visual_evidence(view, child_id, day)
+            visual = project_daily_visual_evidence(view, child_id, day, local_readings=True)
             timing = daily_page_observation(view, child_id, day)
             observations = project_daily_observation(connection, child_id, day)
             task_time = project_recorded_task_time(connection, child_id, day)

@@ -403,8 +403,9 @@ describe('continuous document monitor device lifecycle', () => {
       expect(text).not.toMatch(/分出|片段|作答|笔迹|484|旧会话页面内容/)
     })
 
-    it.each(['same','other','wrong-session','damaged'] as const)('restores only matching counts, never old text or a live source (%s)', async kind => {
+    it.each(['same','other','wrong-session','damaged'] as const)('restores matching counts and book topics, never old text or a live source (%s)', async kind => {
       const page = { ...saved, child_id:kind==='other'?'other':'child', session_id:kind==='wrong-session'?'other':'session',
+        textbook:{subject:'数学',title:'长方形的面积',topics:['面积单位'],anchors:[artifact.extracted_text]},
         observation_counts_verified:kind!=='damaged', observed_question_count:5, observed_handwritten_question_count:3 }
       vi.mocked(localApi.startDocumentMonitor).mockResolvedValue({session_id:'session', status:'active', latest_event:null, latest_revision:page})
       const onSave = vi.fn()
@@ -416,6 +417,8 @@ describe('continuous document monitor device lifecycle', () => {
         expect(report?.textContent).toContain('对不上')
         expect(report?.textContent).not.toContain('分出')
       } else expect(report).toBeNull()
+      if (kind==='same') expect(report).toHaveTextContent('数学 · 长方形的面积')
+      else expect(view.queryByText(/长方形的面积/)).toBeNull()
       expect(view.queryByText(artifact.extracted_text)).toBeNull()
       expect(voiceCaptureReference('session','child').question_reference).toBeNull()
       expect(onSave).not.toHaveBeenCalled()
@@ -2536,6 +2539,36 @@ describe('continuous document monitor device lifecycle', () => {
       expect(onSaved).toHaveBeenCalledOnce()
     })
 
+    it('gives a new preview a bounded turn when successive full readings become history', async () => {
+      const preview = prepareWarmPreview()
+      features = { ...features, skinRatio: .01, paperRatio: .72 }
+      const first = deferred<typeof artifact>(), second = deferred<typeof artifact>()
+      vi.mocked(localApi.runDocumentMonitorOcr).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+      const published = vi.fn()
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active
+        localOcrPreviewPhase="homework_capture" onSavedRevision={published} />) })
+      await advance(2000)
+      for (const [i, pending] of [first, second].entries()) {
+        expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledTimes(i + 1)
+        // A slow read has already consumed the full capture interval.
+        await advance(15500)
+        features = { ...features, skinRatio: .8 }
+        await advance(500)
+        await act(async () => { pending.resolve(artifact) })
+        expect(localApi.archiveInterruptedDocument).toHaveBeenCalledTimes(i + 1)
+        features = { ...features, skinRatio: .01 }
+        if (!i) await advance(2000)
+      }
+      expect(preview).not.toHaveBeenCalled()
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+      expect(published).not.toHaveBeenCalled()
+      await advance(11000)
+      expect(preview).toHaveBeenCalled()
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledTimes(3)
+      expect(preview.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(localApi.runDocumentMonitorOcr).mock.invocationCallOrder[2])
+      expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledOnce()
+    })
+
     it.each(['writing', 'phase', 'privacy', 'blackout and recovery', 'page turn before first revision'] as const)('handles an already captured homework page during %s', async boundary => {
       prepareWarmPreview()
       features = { ...features, skinRatio: .01, paperRatio: .72 }
@@ -2784,6 +2817,28 @@ describe('continuous document monitor device lifecycle', () => {
       view.unmount(); vi.mocked(navigator.mediaDevices.getUserMedia).mockClear()
       await mount()
       expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled()
+    })
+
+    it('labels textbook previews on the saved paper, retaining exercises and excluding quarantined labels', async () => {
+      prepareWarmPreview()
+      vi.mocked(localApi.documentMonitorStatus).mockResolvedValue({
+        session_id: 'session', status: 'paused', latest_event: null, latest_revision: null
+      })
+      const textbook = { title:'Patterns',subject:'英语',topics:['What shape is it?'],anchors:['不要显示原始锚点'] }
+      vi.mocked(localApi.documentMonitorPreviews).mockResolvedValue({items:[
+        {...warmPreview, preview_id:'page', question_count:0, textbook},
+        {...warmPreview, preview_id:'mixed', textbook:{...textbook,title:'My school'}},
+        {...warmPreview, preview_id:'old', history_reason:'quarantined', textbook:{...textbook,title:'已隔离内容'}}
+      ]})
+      let view!: ReturnType<typeof render>
+      await act(async () => {
+        view = render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />)
+      })
+      const history = view.getByLabelText('本机待核对预览')
+      expect(history).toHaveTextContent('课本预览 · 英语 · Patterns')
+      expect(history).toHaveTextContent('What shape is it?')
+      expect(history).toHaveTextContent('课本预览 · 英语 · My school · 2 个题目候选')
+      expect(history).not.toHaveTextContent(/0 个题目|没分清|已隔离内容|不要显示原始锚点/)
     })
 
     it('opens saved paper history on a paused camera without requesting camera access', async () => {

@@ -91,6 +91,14 @@ def _render(day, body, redaction):
         visual, timing = projection['visual'], projection['timing']
         by_revision = {x['revision_id']:x['estimated_visible_ms'] for x in timing.get('pages', [])}
         details = {x['artifact_id']:x for x in body['details']['pages']}
+        for book in visual.get('textbooks', []):
+            if book['source'] != 'formal':
+                continue
+            subjects = book['subject'] or '学科待核对'
+            topics = '、'.join(t for t in book['topics'] if t not in book['title'])
+            note = f"纸面采样可见约 {book['estimated_visible_ms'] / 1000:.0f} 秒" if book['estimated_visible_ms'] else '未取得可见时长'
+            lines += [f"课本或阅读材料 · {subjects}《{book['title']}》" + (f'，涉及{topics}' if topics else '')
+                      + f'（{note}，内容待核对）']
         lines += ['', '高拍仪识别的页面：']
         if not visual['pages']:
             lines += ['当天没有可用的页面识别记录。']

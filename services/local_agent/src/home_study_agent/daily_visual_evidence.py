@@ -69,7 +69,7 @@ def cloud_page_dependency_bytes(details_json) -> bytes:
                       separators=(',', ':'), allow_nan=False).encode('utf-8')
 
 
-def project_daily_visual_evidence(database, child_id: str, day: str) -> dict:
+def project_daily_visual_evidence(database, child_id: str, day: str, *, local_readings=False, timing_out=None) -> dict:
     """Return observed OCR text and questions, never inferred mastery or durations.
 
     Uses revision/occurrence observation time in China time.  Identical page
@@ -109,11 +109,13 @@ def project_daily_visual_evidence(database, child_id: str, day: str) -> dict:
         required = {'child_profile','document_observation_segment','document_page_revision',
                     'capture_artifact','document_monitor_session','daily_session'}
         timed = {}
+        visible = {}
         if required <= tables:
             from .agent_runtime import _RuntimeTransactionDatabase
             from .daily_page_observation import daily_page_observation
             timing = daily_page_observation(_RuntimeTransactionDatabase(connection), child_id, day)
             timed = {page['revision_id']: page['segments'][0]['started_at'] for page in timing.get('pages', [])}
+            visible = {page['revision_id']: page for page in timing.get('pages', [])}
         extra = ''' OR EXISTS (SELECT 1 FROM document_observation_segment x
                     WHERE x.child_id=r.child_id AND x.revision_id=r.revision_id
                     AND julianday(x.started_at)>=julianday(?) AND julianday(x.started_at)<julianday(?))''' if required <= tables else ''
@@ -162,8 +164,14 @@ def project_daily_visual_evidence(database, child_id: str, day: str) -> dict:
             if source == 'cloud_page': page_needs_review = True
             valid_pages[row['revision_id']] = (normalized, page_needs_review)
             content_hash = sha256(normalized.encode('utf-8')).hexdigest()
+            first_read = (source, content_hash) not in pages
             entry = pages.setdefault((source, content_hash), {'text': normalized[:1200], 'source': source,
                 'content_sha256': content_hash, 'observations': []})
+            if first_read:
+                from .textbook_content import public_textbook, textbook_content
+                book = (textbook_content if local_readings else public_textbook)(normalized)
+                if book:
+                    entry['textbook'] = {k:book[k] for k in ('subject','title','topics')}
             entry['observations'].append({'revision_id': row['revision_id'], 'artifact_id': row['artifact_id'],
                 'session_id': row['session_id'], 'observed_at': observed_at, 'confidence': confidence,
                 'review_required': page_needs_review,
@@ -198,10 +206,26 @@ def project_daily_visual_evidence(database, child_id: str, day: str) -> dict:
                 'observed_at': row['observed_at'], 'confidence': confidence,
                 'review_required': confidence < .75 or page_evidence[1],
                 'canonical_text_sha256': sha256(row['canonical_text'].encode('utf-8')).hexdigest()})
+        from .textbook_observation import formal_books, local_books
+        books, _ = formal_books(pages.values(), visible)
+        cross_day_reading = False
+        if local_readings:
+            sessions = {item['session_id'] for page in pages.values() if page.get('textbook')
+                        for item in page['observations']}
+            books.extend(local_books(connection, child_id, start, end, tables, books, session_ids=sessions))
+            if sessions and 'daily_plan' in tables:
+                from .report_calendar import study_day
+                cross_day_reading = any(study_day(connection, sid) != day for sid in sessions)
         connection.rollback()
     result = {'version': 1, 'child_id': child_id, 'day': day, 'timezone': 'Asia/Shanghai',
               'pages': list(pages.values()), 'questions': list(questions.values()),
               'excluded_invalid_count': invalid, 'interpretation': 'ocr_observation_not_learning_or_mastery'}
+    if timing_out is not None:
+        timing_out.update(visible)
+    if books:
+        result['textbooks'] = books
+        if cross_day_reading:
+            result['cross_day_reading'] = True
     result['source_fingerprint'] = sha256(json.dumps(result, sort_keys=True, ensure_ascii=False,
         separators=(',', ':'), allow_nan=False).encode('utf-8')).hexdigest()
     return result

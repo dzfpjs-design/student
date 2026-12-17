@@ -855,19 +855,20 @@ class ParentReportService:
 
     @staticmethod
     def period_learning_sources(connection, child_id, start, end, *, effective=None, observations=None,
-                                coaching_experiences=None, goal_progress=None):
+                                coaching_experiences=None, goal_progress=None, qualified_daily_ids=None):
         """Source-only proof, excluding the aggregate and its approval snapshots."""
         if report_read_connection(connection) and not connection.in_transaction:
             connection.execute('BEGIN')
             try:
                 return ParentReportService.period_learning_sources(
                     connection, child_id, start, end, effective=effective, observations=observations,
-                    coaching_experiences=coaching_experiences, goal_progress=goal_progress)
+                    coaching_experiences=coaching_experiences, goal_progress=goal_progress,
+                    qualified_daily_ids=qualified_daily_ids)
             finally:
                 connection.rollback()
         return ParentReportService._period_learning_sources(connection, child_id, start, end,
             effective=effective, observations=observations, coaching_experiences=coaching_experiences,
-            goal_progress=goal_progress)
+            goal_progress=goal_progress, qualified_daily_ids=qualified_daily_ids)
 
     @staticmethod
     def _period_source_fingerprints(connection, child_id, start, end):
@@ -899,7 +900,7 @@ class ParentReportService:
 
     @staticmethod
     def _period_learning_sources(connection, child_id, start, end, *, effective=None, observations=None,
-                                 coaching_experiences=None, goal_progress=None, daily_reader=None):
+                                 coaching_experiences=None, goal_progress=None, daily_reader=None, qualified_daily_ids=None):
         from .period_reports import PeriodReportService
         from .period_written_observations import observations_for_period
         from .family_clock import EVIDENCE_CALENDAR_VERSION, FAMILY_ZONE
@@ -950,6 +951,10 @@ class ParentReportService:
         payload['daily_sources'] = (qualify(daily_reader) if daily_reader is not None else
             _with_daily_behavior_batch(connection, child_id, qualify) if len(payload['daily_sources']) > 1
             else qualify(daily_behavior_fingerprint))
+        # Reuse this transaction's qualification. A stale daily summary may outlive
+        # the source page, even after a family member has removed it.
+        if qualified_daily_ids is not None:
+            qualified_daily_ids.update(x['report_id'] for x in payload['daily_sources'] if x['qualification'])
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
     @staticmethod
@@ -973,9 +978,14 @@ class ParentReportService:
         if not report_supply_matches(connection, child_id, row['session_id'], json.loads(row['summary_json'])):
             return None
         from .daily_learner_progress import report_progress
+        from .textbook_observation import report_textbooks
         progress = report_progress(connection, child_id, row['session_id'])
+        textbooks = report_textbooks(connection, child_id, row['session_id'])
+        summary = json.loads(row['summary_json'])
         if (evidence.get('learner_progress_version') != progress.get('source_version')
-                or json.loads(row['summary_json']).get('learner_progress', []) != progress.get('items', [])):
+                or summary.get('learner_progress', []) != progress.get('items', [])
+                or evidence.get('textbook_observations_version') != textbooks.get('source_version')
+                or summary.get('textbook_observations', []) != textbooks.get('items', [])):
             return None
         reliable = session_report_feedback(connection, row['session_id'])
         current = reliable['evidence_fingerprint']

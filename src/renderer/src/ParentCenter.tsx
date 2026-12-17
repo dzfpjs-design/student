@@ -16,6 +16,7 @@ import type { BackupManifest, BehaviorBaseline, BehaviorPersonalization, Behavio
 import { PetBaselineProgress } from './PetBaselineProgress'
 import { ParentReportDeliveryPanel } from './ParentReportDeliveryPanel'
 import { DailyLearningProgress, LongitudinalLearningProgress } from './DailyLearningProgress'
+import { ReportTextbooks } from './TextbookReading'
 import { ParentDailyVisualPreview } from './ParentDailyVisualPreview'
 import { beginParentVisualInvalidation, endParentVisualInvalidation, beginCaptureDeletion, confirmCaptureDeletion, parentVisualInvalidationActive } from './parentVisualInvalidation'
 import { ParentDiagnosticEmail } from './ParentDiagnosticEmail'
@@ -3477,6 +3478,7 @@ export function ReportDetail({ report }: { report: DailyReport }): React.JSX.Ele
     <article className="report-detail">
       <div className="report-title"><span>{report.report_date} · {['local_rules_v1', 'local_rules_v2', 'local_rules_revalidated_v3'].includes(report.source) ? '本地证据规则' : report.source}</span><h2>{report.summary.headline}</h2><p>{report.summary.interpretation}</p></div>
       <DailyLearningProgress items={report.summary.learner_progress} detail={report.learner_progress_detail} />
+      <ReportTextbooks entries={report.summary.textbook_observations}/>
       <section>
         <h3>今天发生了什么</h3>
         <ul>{report.summary.facts.map((fact) => <li key={fact}>{fact}</li>)}</ul>

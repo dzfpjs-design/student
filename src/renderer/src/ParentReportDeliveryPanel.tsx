@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { DailyLearningProgress } from './DailyLearningProgress'
+import { ReportTextbooks } from './TextbookReading'
 import { ApiError, localApi, requestParentLocal } from './api'
 import type { DailyReport, ParentReportSnapshot, ReportDelivery, ReportDeliveryRecipient } from './types'
 import { ReportFeedbackHistory } from './ReportFeedbackHistory'
@@ -97,6 +98,7 @@ function ReportDeliveryContent({ childId, refreshToken = 0, onReviewChanged, foc
   const [quietEnd, setQuietEnd] = useState('07:00')
   const [retentionDays, setRetentionDays] = useState(90)
   const [redactionLevel, setRedactionLevel] = useState<'standard' | 'minimal'>('standard')
+  const [savedStandardChild, setSavedStandardChild] = useState<string | null>(null)
   const [smtpHost, setSmtpHost] = useState('')
   const [smtpPort, setSmtpPort] = useState('587')
   const [smtpUsername, setSmtpUsername] = useState('')
@@ -163,6 +165,7 @@ function ReportDeliveryContent({ childId, refreshToken = 0, onReviewChanged, foc
         setMessage(nextSecretStatus.state === 'unavailable' ? '系统安全存储不可用；不会尝试外发。请恢复系统安全存储后重新输入通道凭据。' : '已保存的通道凭据不可用或损坏；不会尝试外发。请重新输入凭据，或删除对应通道配置。')
       }
       setQuietStart(recipientResult.preferences.quiet_start); setQuietEnd(recipientResult.preferences.quiet_end); setRetentionDays(recipientResult.preferences.retention_days); setRedactionLevel(recipientResult.preferences.redaction_level)
+      setSavedStandardChild(recipientResult.preferences.redaction_level === 'standard' ? childId : null)
       if (historicalDeleted) setMessage('已选历史报告已删除或不可访问，已返回当前报告列表。')
       if (historicalUnreadable) setMessage('已选历史快照暂不能读取，旧稿仍保留；请核对下方来源问题。')
       setSelectedId((current) => nextSnapshots.some((item) => item.snapshot_id === current) ? current : nextSnapshots[0]?.snapshot_id ?? null)
@@ -437,7 +440,9 @@ function ReportDeliveryContent({ childId, refreshToken = 0, onReviewChanged, foc
     ...(selected?.facts.daily_signals ?? []).map((item) => `${typeof item.date === 'string' ? item.date : '记录日'}：${typeof item.headline === 'string' ? item.headline : '已记录学习信号'}`),
   ].filter((item): item is string => Boolean(item))
   const facts = summaryFacts.length > 0 ? summaryFacts : periodFacts
-  const learningProgress = (selected?.content.summary as DailyReport['summary'] | undefined)?.learner_progress
+  const summary = selected?.content.summary as DailyReport['summary'] & { learning_summary?: PeriodLearningSummary } | undefined
+  const learningProgress = summary?.learner_progress
+  const reportBooks = selected?.report_type === 'daily' ? summary?.textbook_observations : summary?.learning_summary?.textbook_observations
   const evidenceInsufficient = selected?.confidence.overall === 'limited' || facts.length === 0
   const coaching = selected?.content.parent_coaching
   const baseAction = coaching?.action
@@ -508,6 +513,8 @@ function ReportDeliveryContent({ childId, refreshToken = 0, onReviewChanged, foc
         {selected.correction_status?.source_current === false && <section aria-label="旧版审核需更新"><p role="status">这份报告的依据已变化，不能批准旧版。已保存的采用方式和备注仍保留在原稿。</p><button disabled={busy || refreshing || carryPending !== null || selectedEditDirty} onClick={() => run(viewReplacementWithSavedEdits)}>查看新版并沿用修改</button></section>}
         {carrySource && carrySource.child_id === childId && carrySource.snapshot_id !== selected.snapshot_id && <section aria-label="核对旧稿已保存修改"><h4>旧稿已保存的修改</h4><p>新版证据显示在本页。沿用只保存人工修改，不改变证据，也不会批准；如果任一稿已被其他窗口修改，会停止并保留两稿。</p><p>采用方式：{carrySource.parent_edit.coaching_decision === 'skip' ? '本次跳过' : carrySource.parent_edit.coaching_decision === 'custom' ? '修改后采用' : '采用建议'}</p><p>{carrySource.parent_edit.coaching_script}</p><p>{carrySource.parent_edit.coaching_action}</p><p>{carrySource.parent_edit.parent_note}</p><p>{carrySource.parent_edit.coaching_observation}</p><button disabled={busy || refreshing || carryPending !== null || selectedEditDirty || selected.status !== 'draft' || selected.correction_status?.source_current !== true} onClick={() => run(() => carrySavedEdits())}>沿用已保存修改到这份新版</button></section>}
         <DailyLearningProgress items={learningProgress} />
+        {selected.child_id === childId && savedStandardChild === childId && redactionLevel === 'standard' && !readFailed &&
+          <ReportTextbooks entries={reportBooks}/>}
         <section><h4>依据的事实</h4>{facts.length > 0 ? <ul>{facts.map((fact) => <li key={fact}>{fact}</li>)}</ul> : <p>该报告没有可外发的学习事实；系统不会补造结论。</p>}{evidenceInsufficient && <p className="report-uncertainty"><strong>证据不足：</strong>这份报告只反映已确认的少量记录，不据此推断掌握程度、能力、态度或趋势。</p>}<p className="report-uncertainty">{selected.confidence.uncertainty}</p></section>
         <section><h4>基于事实的解读</h4><p>{selected.inferences.interpretation}</p></section>
         <details className="report-delivery-evidence"><summary>查看学习证据明细</summary>{selected.report_type !== 'daily' ? <PeriodLearningEvidence summary={periodLearning} retracted={retractedEvidence} restoreNote={restoreNote} onRestoreNoteChange={setRestoreNote} busy={busy || refreshing || readFailed || pendingPeriodAction !== null} onRetract={(item) => run(() => changePeriodEvidence('retract', item.evidence_ref, '家长请求撤回本期汇总中的这条记录，待核对。'))} onRestore={(item) => run(() => changePeriodEvidence('restore', item.evidence_ref, restoreNote.trim()))} /> : <div>{recalls.length === 0 && tasks.length === 0 && knowledgeEvidence.length === 0 && mistakes.length === 0 && !reflection ? <p>这份日报没有可继续下钻的证据条目；系统不会补造细节。</p> : <>{recalls.length > 0 && <section><h5>课堂回想</h5><ul>{recalls.map((item, index) => <li key={`${item.subject}-${index}`}>{item.subject}：{item.summary}（{item.confirmation_status === 'child_confirmed' ? '孩子确认' : '待确认'}）</li>)}</ul></section>}{tasks.length > 0 && <section><h5>计划完成</h5><ul>{tasks.map((item, index) => <li key={`${item.title}-${index}`}>{item.subject} · {item.title}：{item.status === 'completed' ? `记录完成${item.actual_minutes ?? item.expected_minutes}分钟` : item.status === 'rescheduled' ? '已延期' : '未完成'}</li>)}</ul></section>}{knowledgeEvidence.length > 0 && <section><h5>作答证据</h5><ul>{knowledgeEvidence.map((item, index) => <li key={`${item.knowledge_title}-${index}`}>{item.subject} · {item.knowledge_title}：{item.score_status === 'verified_local' ? (item.independent ? '已核验独立作答' : '已核验辅助作答') : '历史评分，未重新核验'}{item.correctness == null ? '' : ` · 正确率${Math.round(item.correctness * 100)}%`}{item.mastery_probability == null ? '' : ` · 历史掌握估计${Math.round(item.mastery_probability * 100)}%`}</li>)}</ul></section>}{mistakes.length > 0 && <section><h5>关联错题</h5><ul>{mistakes.map((item, index) => <li key={`${item.title}-${index}`}>{item.subject} · {item.title}：{item.status === 'mastered' ? '已掌握' : item.status === 'excluded' ? '已排除' : '待继续处理'}；证据置信度{Math.round(item.confidence * 100)}%</li>)}</ul></section>}{reflection && <section><h5>孩子复盘</h5><p>{reflection.skipped ? '孩子本次选择跳过复盘，系统不对空白内容推断。' : `自述困难：${reflection.difficult_text || '未填写'}；下一步：${reflection.next_action || '未填写'}`}</p></section>}</>}</div>}</details>
@@ -590,6 +597,7 @@ function ReportCorrectionReview({ snapshot, selectedId, snapshots, recipients, b
 type PeriodEvidence = { subject: string; title?: string; knowledge_title?: string; date: string; summary: string; stage?: string; independent?: boolean; correctness?: number | null; evidence_ref: string }
 type RetractedPeriodEvidence = { evidence_ref: string; subject: string; knowledge_title: string; summary: string; date: string; note: string }
 type PeriodLearningSummary = {
+  textbook_observations?: DailyReport['summary']['textbook_observations']
   new_weaknesses?: PeriodEvidence[]; independent_variant_retests?: PeriodEvidence[]
   pending_confirmation?: PeriodEvidence[]; evidence?: PeriodEvidence[]; qualified_observations?: PeriodEvidence[]
   knowledge_support?: Array<{ subject: string; knowledge_title: string; evidence_count: number; support: string }>

@@ -22,6 +22,7 @@ it('clears on another page, generation, read type, stale or duplicated receipt, 
   expect(repeatedSparsePreview(readings,'page',4,undefined,now+91000)).toBeNull()
   expect(hint(readings.slice(0,2))).toBeNull()
   for(const changed of [{generation:2},{question_count:1},{page_draft:null},{preview_id:'1'},
+    {textbook:{subject:'语文',title:'古诗二首',topics:[],anchors:[]}},
     {text:'这是一段已经能读出完整内容的较长文字。'},{inspection_turn_id:'turn'},{history_reason:'interrupted' as const}]){
     expect(hint([{...readings[0],...changed},...readings.slice(1)])).toBeNull()
   }

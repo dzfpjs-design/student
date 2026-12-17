@@ -533,7 +533,11 @@ select:focus, input:focus, textarea:focus { border-color: #397aa5; box-shadow: 0
 .paper-read-receipt > span, .paper-read-receipt > header span { font-size: 12px; color: #42605b; }
 .paper-read-receipt div b { font-size: 16px; font-variant-numeric: tabular-nums; }
 .document-ocr-preview-history { display: grid; gap: 6px; margin: 4px 0; min-width: 0; }
-.document-ocr-preview-history summary { cursor: pointer; font-size: 12px; }
+.document-ocr-preview-history summary { cursor: pointer; font-size: 12px; overflow-wrap: anywhere; }
+.textbook-reading { display: grid; gap: 2px; overflow-wrap: anywhere; line-height: 1.5; color: #234b48; }
+.daily-textbooks ul { display: grid; gap: 8px; padding: 0; margin: 0; list-style: none; }
+.daily-textbooks li { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 16px; border-left: 3px solid #73ab9e; padding: 7px 10px; background: #f0f7f6; }
+.daily-textbooks li > span:last-child { color: #42605b; font-size: .9em; font-variant-numeric: tabular-nums; }
 .document-ocr-preview-history button { justify-self: start; }
 .document-ocr-preview-text { max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; }
 .continuous-document-actions { display: flex !important; flex-wrap: wrap; gap: 8px; margin-left: auto; }

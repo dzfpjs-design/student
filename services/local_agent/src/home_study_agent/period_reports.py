@@ -420,9 +420,10 @@ class PeriodReportService:
                 key=lambda row: (evidence_calendar_time(row['occurred_at']).replace(tzinfo=None),
                                  row['intervention_id']), reverse=True)[:5]
             goal_progress = self._goal_progress(connection, child_id, start, end)
+            qualified_daily_ids = set()
             learning_fingerprint = ParentReportService.period_learning_sources(connection, child_id, start, end,
                 effective=effective, observations=written_observations,
-                coaching_experiences=feedback, goal_progress=goal_progress)
+                coaching_experiences=feedback, goal_progress=goal_progress, qualified_daily_ids=qualified_daily_ids)
         for report_id, problem in source_issues:
             ParentReportService(self.database).record_source_issue(child_id, 'daily_report', report_id, problem)
         daily = [
@@ -451,6 +452,11 @@ class PeriodReportService:
             daily_signals.append({"date": report_date, "headline": headline, "session_count": len(items)})
         trend_threshold = 3 if report_type == "weekly" else 8
         learning_summary = self._learning_summary(evidence_rows, new_mistakes, retests)
+        textbooks = [{**item, 'report_date': row['report_date']}
+                     for row, report in zip(rows, daily) if row['report_id'] in qualified_daily_ids
+                     for item in report['summary'].get('textbook_observations', [])]
+        if textbooks:
+            learning_summary['textbook_observations'] = textbooks
         learning_summary['qualified_observations'] = written_observations
         learning_summary['coverage']['qualified_observation_count'] = len(written_observations)
         if written_observations and not evidence_rows:

@@ -27,6 +27,10 @@ def report_source_fingerprint(c: sqlite3.Connection, session_id: str) -> str:
     progress = report_progress(c, child_id, session_id)
     if progress:
         payload['learner_progress_version'] = progress['source_version']
+    from .textbook_observation import report_textbooks
+    textbooks = report_textbooks(c, child_id, session_id)
+    if textbooks:
+        payload['textbook_observations_version'] = textbooks['source_version']
     from .pet_audio_memory import report_memory
     oral = report_memory(c, child_id, session_id)['items']
     if oral:

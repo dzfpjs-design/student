@@ -564,6 +564,8 @@ describe('ReportDetail', () => {
     const report: DailyReport = {
       report_id: 'report-1', session_id: 'session-1', child_id: 'child-1', report_date: '2026-08-26', source: 'local_rules_v2',
       summary: { headline: '完成1/1项计划', facts: ['数学任务已记录'], interpretation: '只汇总事实。', evidence_count: 2,
+        textbook_observations: [{ subject:'数学',title:'图形与测量',topics:['面积','周长'],source:'repeated_topic',
+          observed_at:'2026-08-26T10:00:00Z',observations:3,estimated_visible_ms:0,review_required:true }],
         learner_progress: [{ subject: '数学', observation: '在帮助下完成一次。', next_step: '换道题自己列式。' }] },
       learner_progress_detail: [{ subject: '数学', topic: '面积差', observation: '在帮助下完成一次。',
         change: '隔天换题又遇到困难。', parent_action: '请孩子画出重叠部分。',
@@ -591,6 +593,8 @@ describe('ReportDetail', () => {
       completion_evidence_type: 'review_evidence' })
     render(<ReportDetail report={report} />)
     expect(screen.getByRole('region', { name: '本次作答与下次教学' })).toHaveTextContent('数学 · 面积差')
+    expect(screen.getByRole('region', { name: '课本内容' })).toHaveTextContent('数学 · 图形与测量')
+    expect(screen.getByRole('region', { name: '课本内容' })).toHaveTextContent('多帧主题 · 整页待核对，未计时')
     expect(screen.getByRole('region', { name: '本次作答与下次教学' })).toHaveTextContent('隔天换题又遇到困难。')
     expect(screen.getByRole('region', { name: '本次作答与下次教学' })).toHaveTextContent('请孩子画出重叠部分。')
     expect(screen.getByText(/从这一步开始/)).toHaveTextContent('请指出两块面积的位置')
