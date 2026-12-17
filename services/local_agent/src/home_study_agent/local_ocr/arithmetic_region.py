@@ -1,6 +1,7 @@
 """Recover competing readings of an overlapped equation from one native paper crop."""
 
 import re
+from numbers import Real
 from time import monotonic
 from unicodedata import normalize
 
@@ -432,6 +433,25 @@ def reread_open_group(image, rows, read_line):
             row['arithmetic_focus'] = focus
 
 
+def _operator_alignment(line, minimum):
+    """Keep normalized symbols paired with their original recognizer columns."""
+    if not isinstance(line, (tuple, list)) or len(line) != 4:
+        return None
+    text, score, cols, scale = line
+    if (not isinstance(text, str) or not 1 <= len(text) <= 512
+            or not isinstance(score, Real) or isinstance(score, bool) or not minimum <= score <= 1
+            or not isinstance(scale, Real) or isinstance(scale, bool) or not 1 <= scale <= 512
+            or not isinstance(cols, (tuple, list)) or len(cols) != len(text)
+            or any(not isinstance(c, Real) or isinstance(c, bool) or not 0 <= c < scale for c in cols)
+            or any(a >= b for a, b in zip(cols, cols[1:]))):
+        return None
+    # A ligature expanding into two symbols has no separate position for each.
+    symbols = [(normalize('NFKC', ch), c) for ch, c in zip(text, cols) if not ch.isspace()]
+    if not symbols or any(len(ch) != 1 for ch, _ in symbols):
+        return None
+    return ''.join(ch for ch, _ in symbols), score, [float(c) for _, c in symbols], float(scale)
+
+
 def reread_compound_operator(image, rows, read_line):
     """Keep disagreements about a division glyph without changing the observed equation or its owner."""
     checked = 0
@@ -448,12 +468,14 @@ def reread_compound_operator(image, rows, read_line):
         if not located:
             continue
         crop = located[0]
-        line = read_line(crop)
-        if not line or _form(line[0]) != raw or line[1] < .82:
+        line = _operator_alignment(read_line(crop), .82)
+        if not line or line[0] != raw:
             continue
-        text, _, cols, scale = line
-        if len(text) != len(raw) or len(cols) != len(raw) or not 1 <= scale <= 512:
+        index = raw.index('÷')
+        focus = character_focus(located, line, index, index+1, 'operator')
+        if not focus:
             continue
+        _, _, cols, scale = line
         width = crop.shape[1]
         def edge(i):
             return round((cols[i-1]+cols[i])*width/(2*scale)) if i else 0
@@ -464,17 +486,15 @@ def reread_compound_operator(image, rows, read_line):
         reads = (read_line(crop[:, left:right]), read_line(_review_view(crop[:, left+shift:right+shift])))
         values = []
         before,after = term.group().split('÷')
-        for item in reads:
-            if not item or item[1] < .73:
+        for read in reads:
+            item = _operator_alignment(read, .73)
+            if not item:
                 break
-            match = re.fullmatch(re.escape(before)+r'([+×÷*/−#-])'+re.escape(after), _form(item[0]))
+            match = re.fullmatch(re.escape(before)+r'([+×÷*/−#-])'+re.escape(after), item[0])
             if not match or match[1] == '÷':
                 break
             values.append(match[1])
         if len(values) == 2:
-            row['operator_reread'] = dict(index=raw.index('÷'), original_symbol='÷',
+            row['operator_reread'] = dict(index=index, original_symbol='÷',
                 alternate_symbols=sorted(set(values)), basis='same_frame_operator_crops',review_required=True)
-            index = raw.index('÷')
-            focus = character_focus(located, line, index, index+1, 'operator')
-            if focus:
-                row['arithmetic_focus'] = focus
+            row['arithmetic_focus'] = focus

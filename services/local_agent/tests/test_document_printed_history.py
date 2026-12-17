@@ -5,7 +5,8 @@ import sqlite3
 
 import pytest
 
-from home_study_agent.document_printed_history import recover_missing_printed_questions
+from home_study_agent.document_printed_history import _history_sources, recover_missing_printed_questions
+from home_study_agent.local_ocr.cache_lifecycle import request_digest
 from test_document_page_question_inventory import A, B, source
 
 TAIL = '小明已经读完了其中的二十五页，第二天又读了十六页，请问他还有多少页没有读完？'
@@ -17,9 +18,16 @@ def fixture():
     db = sqlite3.connect(':memory:')
     db.row_factory = sqlite3.Row
     db.executescript("""
+        CREATE TABLE daily_session (session_id PRIMARY KEY,child_id,status);
+        INSERT INTO daily_session VALUES ('s','c','completed'),('x','c','completed');
+        CREATE TABLE ocr_cache_epoch (singleton PRIMARY KEY,epoch);
+        INSERT INTO ocr_cache_epoch VALUES (1,'active-epoch');
+        CREATE TABLE ocr_request_tombstone (request_digest PRIMARY KEY,reason);
         CREATE TABLE document_ocr_preview (preview_id,frame_sha256,created_at,monitor_generation,lease_id,
-            phase,page_token,child_id,session_id,client_action_id,page_draft_json);
-        CREATE TABLE ocr_job (request_id,image_hash,child_id,session_id,monitor_generation,status,result_json);
+            phase,page_token,child_id,session_id,client_action_id,page_draft_json,text,
+            history_reason,frame_signature,inspection_turn_id);
+        CREATE TABLE ocr_job (request_id PRIMARY KEY,image_hash,child_id,session_id,monitor_generation,status,result_json,
+             parent_artifact_id,artifact_id,publication_started,owner_key,owner_epoch);
     """)
     def insert(tag, stem=STEM, token='one', siblings=HEADINGS, image_from=None, child='c', session='s', root='parent', conflict=None):
         result = source(image_from or tag, [*siblings, ('question', '3. ' + stem, False)])
@@ -34,10 +42,16 @@ def fixture():
                      'status': 'conflicting_page', 'anchor_frame_sha256': sha256(conflict.encode()).hexdigest(),
                      'source_frame_sha256': sha}}
         draft.update(alignment_method='local_orb_v1', merged=draft['reason'] == 'merged')
-        db.execute('insert into document_ocr_preview values (?,?,?,?,?,?,?,?,?,?,?)',
-                   (tag, sha, stamp, 1, 'lease', 'homework_capture', token, child, session, tag, json.dumps(draft)))
-        db.execute('insert into ocr_job values (?,?,?,?,?,?,?)', ('document-preview:' + tag, sha,
-                   child, session, 1, 'completed', json.dumps(result['result'])))
+        text = '\n'.join(line['text'] for line in result['result']['lines'])
+        db.execute('insert into document_ocr_preview values (?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)',
+                   (tag, sha, stamp, 1, 'lease', 'homework_capture', token, child, session, tag, json.dumps(draft),text))
+        owner = dict(child_id=child, session_id=session, owner_epoch='active-epoch', monitor_generation=1,
+                     parent_artifact_id=None, preview_lease_id='lease')
+        if token is not None:
+            owner['preview_signature'] = sha256(json.dumps([None, token]).encode()).hexdigest()
+        key = sha256(json.dumps(owner, sort_keys=True).encode()).hexdigest()
+        db.execute("insert into ocr_job values (?,?,?,?,?,?,?,NULL,NULL,0,?,'active-epoch')",
+                   ('document-preview:' + tag, sha, child, session, 1, 'completed', json.dumps(result['result']), key))
     insert('parent')
     inventory = dict(questions=[dict(number=n, section='', question_text=f'{n}. {text}') for n, text in enumerate([A, B], 1)],
         partial_questions=[dict(partial_id='cropped', section='', number=None, observed_text=TAIL,
@@ -61,6 +75,56 @@ def test_only_confirmed_printed_stem_is_recovered_and_each_origin_is_recorded():
     assert set(question['corroborating_preview_ids']) == {'later', 'older'}
     assert inv['written_response_candidates'] == [{'source_id':'parent','text':'43'}]
     assert inv['partial_questions'] == [pending] and not inv['complete']
+
+
+@pytest.mark.parametrize('fault', ['history_only', 'replaced_text', 'bad_signature', 'wrong_lease',
+    'quarantine', 'isolated', 'foreign_owner', 'expired', 'attached', 'publishing', 'parent_source',
+    'bad_record', 'broken_json', 'bad_geometry_json', 'revoked'])
+def test_invalid_previous_capture_cannot_vote_or_join_the_papers_on_either_side(fault):
+    db, insert, inv = fixture()
+    for tag in ('trusted', 'barrier', 'after-one', 'after-two'):
+        insert(tag)
+    preview = {'history_only': "history_reason='fixed_flicker'", 'replaced_text': "text='different'",
+               'bad_signature': "frame_signature='another'", 'wrong_lease': "lease_id='changed'",
+               'bad_geometry_json': "page_draft_json='{'"}
+    jobs = {'quarantine': "status='quarantined'", 'isolated': "owner_key='isolated'",
+            'foreign_owner': "owner_key='another'", 'expired': "owner_epoch='pre-restore'",
+            'attached': "artifact_id='another'", 'publishing': 'publication_started=1',
+            'parent_source': "parent_artifact_id='parent-material'", 'broken_json': "result_json='{'",
+            'bad_record': "result_json=json_set(result_json,'$.lines',json('[{}]'))"}
+    if fault in preview:
+        db.execute(f"UPDATE document_ocr_preview SET {preview[fault]} WHERE preview_id='barrier'")
+    elif fault in jobs:
+        db.execute(f"UPDATE ocr_job SET {jobs[fault]} WHERE request_id='document-preview:barrier'")
+    else:
+        db.execute("INSERT INTO ocr_request_tombstone VALUES (?,'deleted')", (request_digest('document-preview:barrier'),))
+    assert [r['source_id'] for r in _history_sources(db, 'c', 's', ['parent'])] == ['trusted']
+    assert not list(_history_sources(db, 'c', 's', ['barrier']))
+    assert not list(_history_sources(db, 'c', 's', ['parent', 'after-two']))
+    recover_missing_printed_questions(db, 'c', 's', ['parent'], inv, 3, None)
+    assert inv['recognized_count'] == 2 and 'possible_printed_reading' not in inv['partial_questions'][0]
+
+
+def test_retired_anchor_cannot_certify_later_references_even_with_matching_frame_hashes():
+    db, insert, _ = fixture()
+    for tag in ('selected', 'same-a', 'same-b'):
+        insert(tag)
+    db.execute("UPDATE ocr_job SET owner_key='isolated' WHERE request_id='document-preview:parent'")
+    rows = list(_history_sources(db, 'c', 's', ['selected']))
+    assert [r['source_id'] for r in rows] == ['same-a', 'same-b']
+    assert all(r['page_association'] == 'unconfirmed' and not r['selected_source_ids'] for r in rows)
+
+
+def test_legacy_homework_readings_are_checked_in_a_bounded_number_of_queries():
+    db, insert, _ = fixture()
+    for index in range(50):
+        insert('old' + str(index))
+    db.execute('UPDATE document_ocr_preview SET phase=NULL')
+    statements = []
+    db.set_trace_callback(statements.append)
+    rows = list(_history_sources(db, 'c', 's', ['parent']))
+    assert len(rows) == 50 and all(r['page_association'] == 'verified' for r in rows)
+    assert len(statements) <= 4
 
 
 @pytest.mark.parametrize('unsafe', ['same_image', 'new_page', 'conflicting_prefix', 'one_matching_sibling',

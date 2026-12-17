@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
-import { ApiError, localApi } from './api'
+import { ApiError, localApi, type DocumentPaperContext } from './api'
 import type { DocumentInspectionOutput } from './cameraDeviceRuntime'
 import { contentChanged, extractDocumentFrameFeatures, type DocumentFrameFeatures, type DocumentInkRegions } from './documentFrameMonitor'
 import type { DocumentOcrPreview, DocumentOcrPreviewPhase } from './types'
@@ -59,6 +59,12 @@ function acknowledgeRegisteredPreview(epoch: DocumentPreviewPageEpoch, attempt: 
       && draft.registration.status === 'verified') epoch.acknowledgeRegistered(attempt.pageToken, attempt.frameToken, Date.now())
 }
 
+export type HomeworkObservation = {
+  frameToken: number
+  context: DocumentPaperContext
+  current: () => boolean
+}
+
 type PreviewSample = {
   video: HTMLVideoElement
   features: DocumentFrameFeatures
@@ -72,6 +78,7 @@ type PreviewSample = {
   allowClear?: boolean
   allowRegions?: boolean
   pageChanged?: boolean
+  onHomeworkObservation?: (sample: HomeworkObservation) => void
   inspection?: {
     turnId: string
     report: (result: Extract<DocumentInspectionOutput, { page_status: 'partial_local_preview' }>) => void
@@ -178,6 +185,7 @@ type RegionalCapture = {
   changed: Set<number>
   prior?: DocumentFrameFeatures
   retryInBetterLight: boolean
+  warmWindow?: readonly InkSample[]
 }
 function changedInk(capture: RegionalCapture, cell: number, bins: Uint8Array, light: number): boolean {
   const prior = capture.prior?.inkRegions?.get(cell)
@@ -186,6 +194,24 @@ function changedInk(capture: RegionalCapture, cell: number, bins: Uint8Array, li
   let delta = 0
   for (let i = 0; i < bins.length; i++) delta += Math.abs(bins[i] - prior[i])
   return delta >= 5
+}
+
+// The whole sheet looked unchanged. A moving shadow can still change a
+// different bin of the same text cell on each tick. Require new ink in the
+// same bins throughout the window and on the exact frozen image sent to OCR.
+function persistentInk(capture: RegionalCapture, cell: number, bins: Uint8Array): boolean {
+  if (!capture.warmWindow) return true
+  const prior = capture.prior?.inkRegions?.get(cell)
+  let gain = 0
+  for (let i = 0; i < bins.length; i++) {
+    const before = prior?.[i] ?? 0
+    if (bins[i] <= before) continue
+    let minimum = bins[i]
+    for (const sample of capture.warmWindow) minimum = Math.min(minimum, sample.regions.get(cell)?.[i] ?? 0)
+    gain += Math.max(0, minimum - before)
+    if (gain >= 5) return true
+  }
+  return false
 }
 
 // A moving hand can prevent global stability for an entire exercise. Keep
@@ -243,7 +269,7 @@ function frozenPreviewImage(video: HTMLVideoElement, observed: DocumentFrameFeat
       if (sameInk(bins, regional.stable.get(cell))) visible.set(cell, bins)
     }
     if (visible.size < 3 || ![...visible].some(([cell, bins]) => regional.changed.has(cell)
-        && changedInk(regional, cell, bins, features.fingerprint[cell]))) return
+        && changedInk(regional, cell, bins, features.fingerprint[cell]) && persistentInk(regional, cell, bins))) return
     // A cell seen only during the shutter tick still needs a stable read.
     features.inkRegions = visible
   } else if (previewWarmth(features, coarseDistance(features.fingerprint, observed.fingerprint), warmth === 'clear') !== warmth) return
@@ -458,7 +484,7 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
     .finally(() => { if (capture.receiptRead === read) capture.receiptRead = undefined })
   }, [sessionId])
 
-  const sample = useCallback(({ video, features, motion, token, generation, leaseId, cameraKey, current, available, inspection, allowClear, allowRegions, pageChanged }: PreviewSample) => {
+  const sample = useCallback(({ video, features, motion, token, generation, leaseId, cameraKey, current, available, inspection, allowClear, allowRegions, pageChanged, onHomeworkObservation }: PreviewSample) => {
     const owner = ownerRef.current
     if (!owner || owner.scope !== scope || !current()) {
       cancelFramePreview()
@@ -469,6 +495,15 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
       cancelFramePreview()
       attempts.current = null
       pageTokenRef.current = pageToken
+    }
+    // This observation is synchronous even when a separate preview is
+    // unnecessary. A render-time token can belong to a previous camera.
+    if (phase === 'homework_capture' && leaseId && Number.isSafeInteger(generation) && generation >= 0) {
+      onHomeworkObservation?.({
+        frameToken: token,
+        context: { page_token: pageToken, expected_generation: generation, expected_lease_id: leaseId },
+        current: () => ownerRef.current === owner && pageTokenRef.current === pageToken && current()
+      })
     }
     const inspectionTurnId = inspection?.turnId
     const inProgress = pending.current
@@ -516,20 +551,23 @@ export function useDocumentMonitorPreviews(sessionId: string, childId: string | 
     const highWarmth = warmth === 'high'
     const wholeReady = warmth !== 'regional' && observed.count >= (highWarmth ? 7 : sampleCount)
       && now - observed.firstAt >= (highWarmth ? 3_000 : minimumSpan)
-    const captureMode = wholeReady ? warmth : 'regional'
-    if (!available || pending.current || (!wholeReady && !stableRegions)
+    // A stationary hand can make the warm full-frame window ready before
+    // seven regional samples settle. Faint new ink may be invisible to the
+    // global comparison. Require the normal per-cell and frozen-frame checks.
+    const captureMode = wholeReady && changedSinceAttempt ? warmth : 'regional'
+    if (!available || pending.current || (captureMode === 'regional' && !stableRegions)
         || (inspection ? last?.inspectionTurnId === inspectionTurnId
-          : !history.loaded || history.scope !== scope || !!(last && now - last.at < minimumAttemptInterval)
-            || (!changedSinceAttempt && captureMode !== 'regional'))) return
+          : !history.loaded || history.scope !== scope || !!(last && now - last.at < minimumAttemptInterval))) return
     let regional: RegionalCapture | undefined
     if (captureMode === 'regional' && stableRegions) {
       // Global exposure normalisation can hide a corrected symbol or a lamp
       // switched on over just one question. Compare the stable cells instead.
       const saved = last?.actionId && history.items.find(item => item.client_action_id === last.actionId)
       const capture: RegionalCapture = { stable: stableRegions, changed: new Set(),
+        warmWindow: wholeReady ? inkWindow.current : undefined,
         prior: !refreshDue ? last?.frame : undefined, retryInBetterLight: !!saved && !saved.text.trim() }
-      for (const cell of stableRegions.keys()) {
-        if (inkWindow.current.every(item => {
+      for (const [cell, stableBins] of stableRegions) {
+        if (persistentInk(capture, cell, stableBins) && inkWindow.current.every(item => {
           const bins = item.regions.get(cell)
           return bins && changedInk(capture, cell, bins, item.fingerprint[cell])
         })) capture.changed.add(cell)

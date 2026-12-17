@@ -15,7 +15,7 @@ import { selectOcrTextCandidate } from './tutorOcrEvidence'
 import { publishVoiceDocumentCapture, releaseVoiceDocumentCapture } from './voiceCaptureContext'
 import { DocumentVisibilityChannel } from './documentVisibilityChannel'
 import { repeatedSparsePreview } from './documentPreviewFeedback'
-import { isWarmLocalPreviewCandidate, useDocumentMonitorPreviews } from './documentMonitorPreviews'
+import { isWarmLocalPreviewCandidate, useDocumentMonitorPreviews, type HomeworkObservation } from './documentMonitorPreviews'
 import { broadSpatialChange } from './documentPreviewPageEpoch'
 import { DocumentPageDraft } from './DocumentPageDraft'
 import { mistakeLearningApi } from './mistakeLearningApi'
@@ -460,7 +460,7 @@ export function ContinuousDocumentMonitor({
     }).catch(() => undefined)
   }, [sessionId])
 
-  const captureStablePage = useCallback(async (historyOnly = false): Promise<void> => {
+  const captureStablePage = useCallback(async (historyOnly = false, observation?: HomeworkObservation): Promise<void> => {
     const video = videoRef.current
     const stream = streamRef.current, lease = leaseRef.current
     if (!runningRef.current || !stream || !lease || !video || video.videoWidth < 320 || processingRef.current || !receiptsReadable.current || !monitorRef.current.canCaptureAt(Date.now())) return
@@ -565,6 +565,12 @@ export function ContinuousDocumentMonitor({
       monitorRef.current.markCaptureAttempt(Date.now())
       const trialFrameId = await retainTrialFrame(imageBase64, 'ocr_capture')
       if (!currentOrRetry()) return
+      const paper = !trialFrameId && !trialPolicyRef.current?.enabled && capturePhase === 'homework_capture'
+        && observation?.frameToken === captureFrameToken ? observation : undefined
+      const ownsPaper = () => !!paper && current() && paper.current()
+        && pageBoundaryEpochRef.current === capturePageEpoch && paper.context.expected_lease_id === lease
+        && paper.context.expected_generation === captureGeneration && !trialPolicyRef.current?.enabled
+      if (paper && !ownsPaper()) return
       lateHomeworkRead.current?.abort()
       submittedContent = snapshotFeatures.contentFingerprint
       submittedSignature = fingerprintSignature(snapshotFeatures.fingerprint)
@@ -581,6 +587,7 @@ export function ContinuousDocumentMonitor({
           monitorDiagnostic('ocr_pending', { latency_ms: Math.max(0, Math.min(300_000, Date.now() - ocrStartedAt)) }, 'warn')
       }, 30_000)
       const artifact = trialFrameId ? await localApi.runDocumentMonitorOcr(sessionId, imageBase64, trialFrameId)
+        : paper ? await localApi.runDocumentMonitorOcr(sessionId, imageBase64, undefined, paper.context, ownsPaper)
         : await localApi.runDocumentMonitorOcr(sessionId, imageBase64)
       submittedPaper.current = null
       if (ocrPendingTimer !== null) { window.clearTimeout(ocrPendingTimer); ocrPendingTimer = null }
@@ -1282,6 +1289,7 @@ export function ContinuousDocumentMonitor({
       const page = documentCaptureRef.current.page
       const serverGeneration = monitorGenerationRef.current
       const inspectionOwner = pendingInspectRef.current
+      let homeworkObservation: HomeworkObservation | undefined
       if (localOcrPreviewPhase) {
         const lease = leaseRef.current, stream = streamRef.current
         const finishInspection = (output?: DocumentInspectionOutput): void => {
@@ -1306,6 +1314,8 @@ export function ContinuousDocumentMonitor({
             && contentChanged(submitted.content, features.contentFingerprint, 12))
           observePreview({ video, features, motion: decision.motionScore, token: frameToken, generation: serverGeneration, leaseId: lease,
             cameraKey: JSON.stringify([generation, serverGeneration, lease]),
+            onHomeworkObservation: decision.state === 'stable' && !trialPolicyRef.current?.enabled
+              ? sample => { homeworkObservation = sample } : undefined,
             allowRegions: !inspectionOwner && !decision.historyOnly && !processingRef.current && decision.state !== 'stable',
             allowClear: decision.state === 'stable' && (!decision.captureRecommended || newPaperDuringOcr) && !forceCaptureRef.current,
             pageChanged: decision.changed && decision.state === 'page_changed',
@@ -1379,7 +1389,7 @@ export function ContinuousDocumentMonitor({
           waitingForReader.current = true
         } else {
           waitingForReader.current = false
-          void captureStablePage(decision.historyCaptureRecommended)
+          void captureStablePage(decision.historyCaptureRecommended, homeworkObservation)
         }
       } else if (statusChanged && !processingRef.current && !analysisBlocked) {
         setMessage(partial ? '部分区域有可见笔迹，稳定后会自动读取。增加补光有助于看清整页。'

@@ -982,11 +982,19 @@ class CaptureDeletionRequest(BaseModel):
     client_action_id: str = Field(min_length=8, max_length=128)
 
 
+class PaperCaptureContext(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    page_token: str = Field(pattern=r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+    expected_lease_id: str = Field(min_length=1, max_length=128)
+    expected_generation: int = Field(strict=True, ge=0)
+
+
 class OcrRequest(BaseModel):
     image_base64: str = Field(min_length=32, max_length=24_000_000)
     client_action_id: str = Field(min_length=8, max_length=128)
     trial_frame_id: Optional[str] = Field(default=None, min_length=1, max_length=120)
     capture_kind: Literal['single_frame', 'multiframe_candidate'] = 'single_frame'
+    paper_context: Optional[PaperCaptureContext] = None
 
 
 class DocumentOcrPreviewRequest(BaseModel):
@@ -6622,10 +6630,18 @@ def _create_app_without_money_owner(
             if capture_phase != 'study' and payload.trial_frame_id:
                 raise ValueError('document trial frame not authorized for this phase')
             monitor_generation = document_monitoring.status(session_id).get("generation", 0)
+            paper_window = None
+            if payload.paper_context and (capture_phase != 'homework_capture' or payload.trial_frame_id):
+                raise ValueError('DOCUMENT_HOMEWORK_CAPTURE_SOURCE_CHANGED')
             if capture_phase == 'homework_capture':
                 with database.connect() as connection:
+                    connection.execute('BEGIN')
                     session = document_monitoring._active_study_session(session_id, connection)
                     homework_capture = HomeworkVisionCapture.current(connection, session_id, monitor_generation, session['child_id'])
+                    if payload.paper_context:
+                        from .document_work_alignment import open_window
+                        paper_window = open_window(connection, session_id, session['child_id'],
+                                                   homework_capture, payload.paper_context, utc_now())
             frame_digest = sha256(image_bytes).hexdigest()
             if payload.capture_kind == 'multiframe_candidate' and payload.trial_frame_id:
                 raise ValueError('composite candidate cannot be a retained original frame')
@@ -6636,9 +6652,12 @@ def _create_app_without_money_owner(
                                               (payload.client_action_id,)).fetchone()
             if existing:
                 prior_details = json.loads(existing["details_json"] or "{}")
+                if not isinstance(prior_details, dict) or not isinstance(prior_details.get('monitor_paper_window', {}), dict):
+                    raise HTTPException(status_code=409, detail="DOCUMENT_OCR_ACTION_CONFLICT")
                 if prior_details.get('monitor_history_id'):
                     raise ValueError('DOCUMENT_PREVIEW_HISTORY_ONLY')
                 if (existing["session_id"] != session_id
+                        or (prior_details.get('monitor_paper_window') or {}).get('scope') != (paper_window or {}).get('scope')
                         or prior_details.get("monitor_frame_sha256") != frame_digest
                         or prior_details.get("monitor_capture_kind", "single_frame") != payload.capture_kind):
                     raise HTTPException(status_code=409, detail="DOCUMENT_OCR_ACTION_CONFLICT")
@@ -6689,6 +6708,8 @@ def _create_app_without_money_owner(
                                    "monitor_capture_phase": capture_phase}
                 if homework_capture is not None:
                     monitor_changes['monitor_lease_digest'] = sha256(homework_capture.lease_id.encode()).hexdigest()
+                if paper_window:
+                    monitor_changes['monitor_paper_window'] = paper_window
                 details.update(monitor_changes)
                 visual_prepared = None
                 if capture_phase == 'study' and payload.capture_kind == 'single_frame':

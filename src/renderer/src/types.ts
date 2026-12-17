@@ -1397,6 +1397,7 @@ export type DocumentMonitorEvent = {
 export type DocumentPageRevision = {
   child_id?: string
   session_id?: string
+  suggested_work?: SuggestedPaperWork
   observation_counts_verified?: boolean
   observed_handwritten_question_count?: number
   paper_inventory?: {
@@ -1455,7 +1456,14 @@ type DocumentPreviewObservation = {
   original_polygon: number[][]
 }
 
+export type SuggestedPaperWork = {
+  review_required: true
+  source_preview_ids: string[]
+  groups: Array<{ number: number; line_count: number; conflict_count: number }>
+}
+
 export type DocumentPreviewPageDraft = {
+  suggested_work?: SuggestedPaperWork
   page_token: string
   anchor_preview_id: string
   frame_count: number
@@ -1485,7 +1493,9 @@ export type DocumentPreviewPageDraft = {
 
 export type DocumentOcrPreview = {
   preview_id: string
-  history_reason?: 'fixed_flicker' | 'interrupted'
+  suggested_work?: SuggestedPaperWork
+  review_only?: boolean
+  history_reason?: 'fixed_flicker' | 'interrupted' | 'quarantined' | 'source_unverified'
   created_at: string
   text: string
   question_count: number

@@ -373,7 +373,24 @@ async function readSavedDocumentResult<T>(sessionId: string, operation: Document
   return saved.result
 }
 
-async function requestDocumentMutation<T>(sessionId: string, operation: DocumentOperation, body: { client_action_id: string } & Record<string, unknown>, timeoutMs: number, ownerSignal?: AbortSignal): Promise<T> {
+export type DocumentPaperContext = Readonly<{
+  page_token: string
+  expected_lease_id: string
+  expected_generation: number
+}>
+
+function paperContextFields(context?: DocumentPaperContext) {
+  if (!context || !Number.isSafeInteger(context.expected_generation) || context.expected_generation < 0
+      || typeof context.expected_lease_id !== 'string' || !context.expected_lease_id.trim() || context.expected_lease_id.length > 128
+      || typeof context.page_token !== 'string'
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(context.page_token)) return {}
+  // Only these three ownership fields may accompany the image. No text,
+  // child profile, geometry, raw event or capture callback belongs here.
+  return { paper_context: { page_token: context.page_token, expected_lease_id: context.expected_lease_id,
+    expected_generation: context.expected_generation } }
+}
+
+async function requestDocumentMutation<T>(sessionId: string, operation: DocumentOperation, body: { client_action_id: string } & Record<string, unknown>, timeoutMs: number, ownerSignal?: AbortSignal, ownsPaper?: () => boolean): Promise<T> {
   const epoch = runtimeEpoch
   const privacy = new AbortController()
   const deadline = new AbortController()
@@ -405,6 +422,12 @@ async function requestDocumentMutation<T>(sessionId: string, operation: Document
     const pending = unresolvedDocumentDeliveries.get(key)
     supersedes.forEach(id => pending?.delete(id))
     if (pending?.size === 0) unresolvedDocumentDeliveries.delete(key)
+    // A camera lease, session or preview epoch can change while the receipt
+    // is being prepared. Supersede that empty preparation on the next shot.
+    if (ownsPaper && !ownsPaper()) {
+      rememberUnconfirmedDocument(sessionId, operation, body.client_action_id)
+      throw new ApiError('纸面来源已变化，本次图片尚未提交。', 409, 'DOCUMENT_PREVIEW_SOURCE_CHANGED')
+    }
     let result: T
     try {
       submitted = true
@@ -1742,10 +1765,12 @@ export const localApi = {
         observed_at: new Date().toISOString(), client_action_id: crypto.randomUUID()
       })
     }),
-  runDocumentMonitorOcr: (sessionId: string, imageBase64: string, trialFrameId?: string): Promise<OcrArtifact> =>
+  runDocumentMonitorOcr: (sessionId: string, imageBase64: string, trialFrameId?: string,
+    paperContext?: DocumentPaperContext, ownsPaper?: () => boolean): Promise<OcrArtifact> =>
     requestDocumentMutation(sessionId, 'ocr', {
-      image_base64: imageBase64, client_action_id: crypto.randomUUID(), ...(trialFrameId ? { trial_frame_id: trialFrameId } : {})
-    }, 180_000),
+      image_base64: imageBase64, client_action_id: crypto.randomUUID(),
+      ...(trialFrameId ? { trial_frame_id: trialFrameId } : paperContextFields(paperContext))
+    }, 180_000, undefined, !trialFrameId && paperContext ? ownsPaper : undefined),
   documentMonitorStatus: (sessionId: string): Promise<DocumentMonitorStatus> =>
     request(`/v1/sessions/${sessionId}/document-monitor`),
   documentMonitorPreviews: (sessionId: string, signal: AbortSignal): Promise<{ items: DocumentOcrPreview[] }> =>

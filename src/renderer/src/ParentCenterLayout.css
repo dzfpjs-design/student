@@ -239,6 +239,10 @@
 .worksheet-corrected { border-left: .25rem solid #126653; }
 .worksheet-reader-body textarea { display: block; width: 100%; box-sizing: border-box; margin-top: .35rem; padding: .65rem; font: inherit; line-height: 1.6; border-radius: .5rem; border: 1px solid #839c95; resize: vertical; }
 .assisted-page-receipt li { margin-block: .35rem; white-space: pre-line; overflow-wrap: anywhere; }
+.paper-confirmed-questions { padding-inline-start: 0; list-style: none; }
+.assisted-page-desk .printed-recapture { display: grid; gap: .65rem; margin-top: .5rem; grid-template-columns: minmax(0, 1fr); white-space: normal; }
+.printed-recapture > label:not(.assisted-page-attest) { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: .25rem; }
+.printed-recapture > p { margin: 0; white-space: pre-line; }
 .assisted-page-source { display: block; margin-block: .25rem; }
 .assisted-work-rows { padding: 0; list-style: none; }
 .assisted-work-rows > li { border-top: 1px solid #d9e4df; padding-block: .75rem; }

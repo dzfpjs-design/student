@@ -171,6 +171,9 @@ def _geometry_rows(result, key):
         left, top = int(min(xs)), int(min(ys))
         rows.append(dict(
             i=index, t=key(text), raw=text, quad=quad, score=score, profile=item.get('paper_ink_contrast'),
+            # Preserve the precise quadrilateral as well as the original
+            # integer-pixel envelope used by older capture clients.
+            precise=(min(xs), min(ys), max(xs)-min(xs), max(ys)-min(ys)),
             orig=(left, top, int(max(xs)) - left, int(max(ys)) - top),
             h=math.hypot(bottom_left[0] - top_left[0], bottom_left[1] - top_left[1]),
             angle=math.degrees(math.atan2(dy, dx)), slope=dy / dx,
@@ -186,7 +189,8 @@ def _geometry_rows(result, key):
     return rows
 
 
-def locate_review_work(result, source_id, work, questions, *, confirmed_page, key, strip_heading, printed_number=None):
+def locate_review_work(result, source_id, work, questions, *, confirmed_page, key, strip_heading,
+                       printed_number=None, review_slots=()):
     """Locate reviewable work on this source alone. Each question needs a later printed boundary.
 
     A parent can confirm physical sheet identity. That never supplies missing words
@@ -221,15 +225,16 @@ def locate_review_work(result, source_id, work, questions, *, confirmed_page, ke
     offers={}
     for q,stem in stems:
         numbered=(q['section'],q['number'])
+        allow_clipped = confirmed_page is True or numbered in review_slots
         if numbered not in witnesses or (q['section'],q['number']+1) not in witnesses: continue
         matched,_=witnesses[numbered]
         own=[r for _,_,r in matched]
         covered=sum(n for _,n,_ in matched)
         share=covered/max(len(stem),1)
         complete=covered==len(stem)
-        if (not complete and (confirmed_page is not True or len(own)<2 or share<.85 or covered<36 or matched[0][0]>3)
+        if (not complete and (not allow_clipped or len(own)<2 or share<.85 or covered<36 or matched[0][0]>3)
                 or matched[-1][0]+matched[-1][1]!=len(stem) or not re.search(r'[？?][”」]?$' ,stem)
-                or (source_id not in q['source_ids'] and confirmed_page is not True)
+                or (source_id not in q['source_ids'] and not allow_clipped)
                 or any(not evidence(r) for r in own)): continue
         top=min(r['b'][1] for r in own); left=min(r['b'][0] for r in own); right=max(r['b'][2] for r in own)
         end=max(r['b'][3] for r in own); height=median(r['h'] for r in own)
@@ -270,7 +275,7 @@ def locate_review_work(result, source_id, work, questions, *, confirmed_page, ke
                 if candidate.get('reading_conflict') or candidate.get('notation_uncertain') or candidate['region_scope'] != 'ocr_line':
                     continue
                 region = tuple(candidate['region'][axis] for axis in ('x', 'y', 'width', 'height'))
-                hits = [row for row in near if row['raw'] == candidate['text'] and row['orig'] == region and evidence(row)]
+                hits = [row for row in near if row['raw'] == candidate['text'] and region in (row['orig'], row['precise']) and evidence(row)]
             if len(hits) != 1:
                 continue
             line = hits[0]
@@ -444,7 +449,7 @@ def _lighter_than_print(row, printed_contrast, minimum_difference):
 
 def _observed_work(lane, work):
     region = tuple(work['region'][axis] for axis in ('x', 'y', 'width', 'height'))
-    hits = [row for row in lane.rows if row['orig'] == region and row['raw'] == work['text']]
+    hits = [row for row in lane.rows if region in (row['orig'], row['precise']) and row['raw'] == work['text']]
     if len(hits) != 1 or not 1.25 * lane.height <= hits[0]['h'] <= 3.4 * lane.height:
         return None
     if not all(_valid_profile(row['profile']) for row in lane.printed):
@@ -550,7 +555,7 @@ def _boundary_position(lane, row):
 
 def _boundary_witnesses(work, source_id, lane, references, sources, key):
     region = tuple(work['region'][axis] for axis in ('x', 'y', 'width', 'height'))
-    hits = [row for row in lane.rows if row['raw'] == work['text'] and row['orig'] == region]
+    hits = [row for row in lane.rows if row['raw'] == work['text'] and region in (row['orig'], row['precise'])]
     position = _boundary_position(lane, hits[0]) if len(hits) == 1 else None
     if not position:
         return []
@@ -630,7 +635,7 @@ def _sequence_assignment(work, observation, works, lane, references, geometry, s
     for row in chain[:2]:
         anchors = [other for other in works if (other['source_id'],other.get('section',''),other.get('number')) == (sid,*identity)
                    and other.get('binding_basis')=='corroborated_print_and_work_region' and other['text']==row['raw']
-                   and tuple(other['region'][axis] for axis in ('x','y','width','height'))==row['orig']]
+                   and tuple(other['region'][axis] for axis in ('x','y','width','height')) in (row['orig'], row['precise'])]
         if len(anchors)!=1:
             return False
     for ref in witnesses:

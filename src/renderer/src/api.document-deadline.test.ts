@@ -7,6 +7,56 @@ const prepared = (url: string) => new Response(JSON.stringify({ session_id: 'syn
 beforeEach(() => { resetRuntimeCache(); vi.useFakeTimers() })
 afterEach(() => { resetRuntimeCache(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
+const paper = { page_token: '12345678-1234-4321-8234-123456789abc', expected_lease_id: 'lease-private', expected_generation: 0 }
+
+it('sends only the bound paper fields on the single formal image POST, never on recovery or receipt requests', async () => {
+  const fetcher = vi.fn(async (url: string, _init: RequestInit) => {
+    if (url.endsWith('/prepare')) return prepared(url)
+    if (url.endsWith('/result')) return Response.json({
+      session_id: 'synthetic-session', client_action_id: url.split('/').at(-2), operation: 'ocr',
+      local_only: true, replay_allowed: false, status: 'saved', artifact_id: 'original-artifact', revision_id: null,
+      result: { session_id: 'synthetic-session', artifact_id: 'original-artifact' }
+    })
+    if (url.endsWith('/acknowledge')) return Response.json({})
+    return new Response('{')
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const privateContext = { ...paper, nickname: 'synthetic-child', text: 'private-answer', pixels: [1, 2, 3] }
+  await localApi.runDocumentMonitorOcr('synthetic-session', 'cGFnZQ==', undefined, privateContext)
+  expect(fetcher.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['prepare', 'ocr', 'result', 'acknowledge'])
+  for (const [url, init] of fetcher.mock.calls) {
+    expect(url).not.toMatch(/lease-private|12345678|private-answer|cGFnZQ/)
+    if (url.endsWith('/ocr')) expect(JSON.parse(String(init.body))).toEqual({
+      client_action_id: expect.any(String), image_base64: 'cGFnZQ==', paper_context: paper
+    })
+    else expect(init.body).toBeUndefined()
+  }
+})
+
+it('keeps legacy and diagnostic uploads free of paper context', async () => {
+  const bodies: Array<Record<string, unknown>> = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith('/prepare')) return prepared(url)
+    if (url.endsWith('/ocr')) bodies.push(JSON.parse(String(init.body)))
+    return Response.json({ artifact_id: 'captured' })
+  }))
+  await localApi.runDocumentMonitorOcr('synthetic-session', 'cGFnZQ==')
+  await localApi.runDocumentMonitorOcr('synthetic-session', 'cGFnZQ==', 'diagnostic-frame', paper)
+  expect(bodies).toEqual([
+    { image_base64: 'cGFnZQ==', client_action_id: expect.any(String) },
+    { image_base64: 'cGFnZQ==', client_action_id: expect.any(String), trial_frame_id: 'diagnostic-frame' }
+  ])
+})
+
+it('does not dispatch old pixels when the camera changes during receipt preparation', async () => {
+  let active = true
+  const fetcher = vi.fn(async (url: string) => { active = false; return prepared(url) })
+  vi.stubGlobal('fetch', fetcher)
+  await expect(localApi.runDocumentMonitorOcr('synthetic-session', 'cGFnZQ==', undefined, paper, () => active))
+    .rejects.toMatchObject({ code: 'DOCUMENT_PREVIEW_SOURCE_CHANGED' })
+  expect(fetcher).toHaveBeenCalledOnce()
+})
+
 it.each(['ocr', 'revision'])('bounds a hung %s mutation without replaying an unknown outcome', async stage => {
   let signal!: AbortSignal
   const fetcher = vi.fn((url, init) => url.endsWith('/prepare') ? Promise.resolve(prepared(url))

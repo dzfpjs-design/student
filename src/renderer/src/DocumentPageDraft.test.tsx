@@ -11,6 +11,16 @@ const draft: DocumentPreviewPageDraft = {
 }
 afterEach(cleanup)
 describe('accumulated paper text', () => {
+  it('summarizes possible work without treating it as a grade or current answer', () => {
+    const suggestion = { review_required: true as const, source_preview_ids: ['p0', 'p1'], groups: [
+      { number: 4, line_count: 2, conflict_count: 1 }, { number: 5, line_count: 3, conflict_count: 0 }
+    ] }
+    const view = render(<DocumentPageDraft draft={{ ...draft, suggested_work: suggestion }}/>)
+    expect(screen.getByText(/作答可能对应第 4 题 2 行、第 5 题 3 行/)).toHaveTextContent(/1 行的符号或读数待核对，未判分/)
+    expect(screen.queryByRole('button')).toBeNull()
+    view.rerender(<DocumentPageDraft draft={{ ...draft, suggested_work: { ...suggestion, source_preview_ids:['p1','p0'] } }}/>)
+    expect(screen.queryByText(/作答可能对应/)).toBeNull()
+  })
   it('shows both actual reads and distinguishes history and conflicts', () => {
     render(<DocumentPageDraft draft={draft} />)
     expect(screen.getByText('先前看清的第一题')).toBeTruthy()

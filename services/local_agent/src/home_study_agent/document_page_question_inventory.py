@@ -751,7 +751,7 @@ def _bind_reread_segment(work, segment):
                 region=dict(zip(('x','y','width','height'), observed)))
 
 
-def _bind_response_rows(works, questions, sources, confirmed_page):
+def _bind_response_rows(works, questions, sources, confirmed_page, *, review_slots=None):
     for work in works:
         prompt = work.pop('_prompt',None)
         matches = [q for q in questions if prompt and work['source_id'] in q['source_ids']
@@ -762,12 +762,13 @@ def _bind_response_rows(works, questions, sources, confirmed_page):
     for sid, source in sources.items():
         local_work = [w for w in works if w['source_id']==sid and not w.get('inline_kind')]
         locate_review_work(source['result'], sid, local_work, questions, confirmed_page=confirmed_page,
+                           review_slots=(review_slots or {}).get(sid, ()),
                            key=_key, strip_heading=_strip_head, printed_number=_printed_number)
     for work in works:
         segment = work.pop('_segment', None)
         if segment and work.get('region_question') and work.get('source_line_readings'):
             _bind_reread_segment(work, segment)
-    if confirmed_page is True:
+    if confirmed_page is True or review_slots:
         corroborate_answer_locations(works, questions, sources, key=_key, strip_heading=_strip_head, printed_number=_printed_number)
     hold_changed_answer_rows(works, sources, key=_key)
     for work in works:

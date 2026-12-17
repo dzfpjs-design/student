@@ -306,3 +306,71 @@ def test_notation_rereads_require_pixels_of_the_same_operands_and_keep_both_read
         assert record['text']==raw and bool(record.get(field)) is expected
         if expected:
             assert record[field]['review_required'] is True
+
+
+def test_compound_operator_requires_trustworthy_character_positions_and_scores():
+    from home_study_agent.local_ocr.arithmetic_region import reread_compound_operator
+    color, _ = paper()
+    raw = '21+6÷2=25(组)'
+
+    def aligned(text):
+        return text, .93, list(range(len(text))), len(text)
+
+    def check(original, second):
+        line = row(raw, 400, 500, 500, 70)
+        reads = iter([original, aligned('6+2'), second])
+        reread_compound_operator(color, [line], lambda _: next(reads))
+        assert line['text'] == raw
+        return line
+
+    # The term boundaries can be in range even though the disputed slot
+    # itself is not aligned. It must not produce a rival transcription.
+    for bad_column in (float('nan'), -1, 3, 5, len(raw)):
+        baseline = aligned(raw)
+        baseline[2][raw.index('÷')] = bad_column
+        assert 'operator_reread' not in check(baseline, aligned('6+2'))
+    for bad_score in (float('nan'), float('inf'), 1.1, True):
+        rival = ('6+2', bad_score, [0, 1, 2], 3)
+        assert 'operator_reread' not in check(aligned(raw), rival)
+
+    # Retain real layout spaces in the CTC geometry, but not as symbols.
+    result = check(aligned('21 + 6 ÷ 2 = 25（组）'), aligned('6 + 2'))
+    assert result['operator_reread']['index'] == raw.index('÷')
+    assert result['operator_reread']['alternate_symbols'] == ['+']
+    assert result['arithmetic_focus']['component'] == 'operator'
+
+
+def test_operator_dispute_reaches_manual_review_and_survives_reload(tmp_path):
+    from home_study_agent.local_ocr import service as ocr
+    color, _ = paper()
+    raw = cv2.imencode('.png', color)[1].tobytes()
+    text = '21+6÷2=25(组)'
+
+    class Reader:
+        name = RapidOcrEngine.name
+        reads = iter((text, '6#2', '6+2'))
+        called = False
+
+        def health(self):
+            return {'ready': True, 'route': 'cpu'}
+
+        def recognize(self, image, route):
+            if self.called:
+                return []
+            self.called = True
+            return [row(text, 400, 500, 500, 70)]
+
+        recognize_page_orientation = recognize
+
+        def read_rectified_line(self, crop):
+            value = next(self.reads)
+            return value, .93, list(range(len(value))), len(value)
+
+    path = tmp_path / 'review.db'
+    service = ocr.LocalOcrService(path, [Reader()])
+    result = service.run(service.enqueue(raw, 'first')['job_id'], raw)['result']
+    assert result['lines'][0]['text'] == text
+    assert result['lines'][0]['operator_reread']['review_required'] is True
+    assert result['manual_review']['required'] is True
+    assert 'disputed_arithmetic_operator' in result['manual_review']['reasons']
+    assert ocr.LocalOcrService(path, [Reader()]).enqueue(raw, 'first')['result'] == result

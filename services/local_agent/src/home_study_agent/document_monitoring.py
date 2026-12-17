@@ -1215,6 +1215,11 @@ class DocumentMonitoringService:
         if review is not None:
             result['paper_inventory'] = dict(**review, located_questions=len(visible),
                 located_handwriting=sum(r['occurrence_id'] in visible for r in handwriting))
+            if isinstance(details, dict) and isinstance(details.get('monitor_paper_window'), dict):
+                from .document_work_alignment import formal_suggestion
+                match = formal_suggestion(connection, result['child_id'], result['session_id'], result['artifact_id'])
+                if match:
+                    result['suggested_work'] = match
         elif bound or (isinstance(details, dict) and isinstance(details.get('local_pipeline'), dict)
                        and details['local_pipeline'].get('text_geometry')):
             # Never revert to counting raw text blocks after source loss.

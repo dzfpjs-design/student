@@ -77,6 +77,206 @@ beforeEach(() => vi.stubGlobal('crypto', webcrypto))
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
 
+const suggestion = { review_required: true, source_preview_ids: ['a', 'b', 'c'],
+  groups: [{ number: 4, line_count: 3, conflict_count: 1 }] }
+const suggestionTarget = { ...frame('c', '最近的记录'), suggested_work: suggestion }
+
+function showGroup(items: () => unknown[]) {
+  const posts: { preview_ids: string[]; session_id: string }[] = []
+  async function request<T>(path: string, options?: RequestInit): Promise<T> {
+    if (path.endsWith('/assisted-page-previews?include_published=true')) return {sessions:[
+      {session_id: 'session-1', started_at: now, status: 'active'},
+      {session_id: 'session-2', started_at: now, status: 'completed'},
+    ]} as T
+    if (path.includes('session_id=session-1')) return {items: items()} as T
+    if (path.includes('session_id=session-2')) return {items: [suggestionTarget, frame('b', '另一堂课')]} as T
+    if (options?.method === 'POST') { posts.push(JSON.parse(String(options.body))); return receipt as T }
+    if (path.endsWith('/sheet-1')) return receipt as T
+    return {items: []} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  return posts
+}
+
+const formalHint = { artifact_id: 'formal', created_at: now, text: '保存的高清题干',
+  suggested_work: { ...suggestion, source_preview_ids: ['a', 'b'] } }
+
+it('only joins a formal page to its complete suggestion on explicit request and cancels as one group', async () => {
+  const posts = showGroup(() => [formalHint, { ...frame('a', '左边作答'),
+    printed_pair: {previous_preview_id:'other',question_count:4,recovered_numbers:[2]} },
+    frame('b', '右边作答'), frame('other', '旁边的预览'),
+    {artifact_id:'another',created_at:now,text:'另一页纸'}])
+  const checkbox = (name: RegExp) => screen.getByRole('checkbox', {name})
+  const pick = '合看本页和 2 条预览'
+  await screen.findByRole('button', {name:pick})
+  expect(screen.getByText(/作答可能对应第 4 题/)).toHaveTextContent('有 1 行的符号或读数待核对，未判分')
+  fireEvent.click(checkbox(/旁边的预览/))
+  expect(checkbox(/保存的高清题干/)).toBeDisabled()
+  expect(screen.queryByRole('button', {name:pick})).toBeNull()
+  fireEvent.click(checkbox(/旁边的预览/))
+  fireEvent.click(checkbox(/保存的高清题干/))
+  expect(checkbox(/左边作答/)).toBeDisabled()
+  fireEvent.click(checkbox(/确认来自同一张纸/))
+  fireEvent.click(checkbox(/孩子在家长讲解后完成/))
+  click(pick)
+  for (const label of [/保存的高清题干/, /左边作答/, /右边作答/]) expect(checkbox(label)).toBeChecked()
+  for (const label of [/旁边的预览/, /另一页纸/]) {
+    expect(checkbox(label)).not.toBeChecked()
+    expect(checkbox(label)).toBeDisabled()
+  }
+  expect(checkbox(/已比对所选 3 条/)).not.toBeChecked()
+  expect(checkbox(/孩子在家长讲解后完成/)).not.toBeChecked()
+  expect(screen.getByRole('button', {name:'录入错题本并安排复测'})).toBeDisabled()
+  click('取消合看')
+  expect(screen.queryByRole('button', {name:/清除已选/})).toBeNull()
+  click(pick)
+  fireEvent.click(checkbox(/右边作答/))
+  expect(screen.queryByRole('button', {name:/清除已选/})).toBeNull()
+  expect(posts).toEqual([])
+  click(pick)
+  fireEvent.click(checkbox(/确认来自同一张纸/))
+  fireEvent.click(checkbox(/孩子在家长讲解后完成/))
+  click('录入错题本并安排复测')
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]).toMatchObject({artifact_id:'formal', preview_ids:['a','b'], parent_confirms_same_page:true})
+  expect(posts[0]).not.toHaveProperty('suggested_work')
+})
+
+it('clears a confirmed mixed selection if the visible suggestion changes on refresh', async () => {
+  let source_preview_ids = ['a','b']
+  const posts = showGroup(() => [{...formalHint, suggested_work:{...suggestion,source_preview_ids}},
+    frame('a','第一条'),frame('b','第二条')])
+  fireEvent.click(await screen.findByRole('button',{name:'合看本页和 2 条预览'}))
+  fireEvent.click(screen.getByRole('checkbox',{name:/确认来自同一张纸/}))
+  fireEvent.click(screen.getByRole('checkbox',{name:/孩子在家长讲解后完成/}))
+  source_preview_ids = ['b']
+  click('刷新纸面记录')
+  expect(await screen.findByText(/已取消选择/)).toBeVisible()
+  expect(screen.getByRole('button',{name:'录入错题本并安排复测'})).toBeDisabled()
+  click('合看本页和 1 条预览')
+  expect(screen.getByRole('checkbox',{name:/第一条/})).not.toBeChecked()
+  expect(screen.getByRole('checkbox',{name:/已比对所选 2 条/})).not.toBeChecked()
+  expect(posts).toEqual([])
+})
+
+it('rejects missing, duplicate, stale, historical or oversized formal joins and never uses printed pairs to form one', async () => {
+  const ids = ['a','b','c','d','e','f','g','h']
+  const groups = [[], ['a','a'], ['other-session'], ['other-child'], ['history'], ['formal-5'], ['missing'], ids]
+  showGroup(() => [...groups.map((source_preview_ids,i) => ({...formalHint,artifact_id:'formal-'+i,
+    printed_pair:{previous_preview_id:'a', question_count:1,recovered_numbers:[1]},
+    suggested_work:{...suggestion,source_preview_ids},text:'单独选页'+i})),
+    ...ids.map(id => frame(id,'可选预览'+id)),
+    {...frame('other-session','另一节课'),session_id:'session-2'},
+    {...frame('other-child','其他学生'),child_id:'other'},
+    {...frame('history','以往预览'),review_only:true,history_reason:'interrupted'}])
+  fireEvent.click(await screen.findByRole('checkbox',{name:/单独选页0/}))
+  expect(screen.getByRole('checkbox',{name:/可选预览a/})).not.toBeChecked()
+  expect(screen.getByRole('button',{name:'清除已选 1 条'})).toBeVisible()
+  click('清除已选 1 条')
+  expect(screen.queryByRole('button',{name:/合看/})).toBeNull()
+  expect(screen.queryByText(/作答可能对应/)).toBeNull()
+})
+
+it.each([['fixed_flicker','画面闪动'],['interrupted','采集曾中断'],['quarantined','已被隔离'],
+  ['source_unverified','暂时无法核实原始记录']])('explains read-only records of both kinds (%s)', async (history_reason, reason) => {
+  showGroup(() => [{...formalHint,review_only:true,history_reason},
+    {...frame('a','已存预览文字'),review_only:true,history_reason}, frame('b','其他预览')])
+  const formal = await screen.findByRole('article',{name:/仅供核对的纸页/})
+  const preview = screen.getByRole('article',{name:'仅供回看的纸面预览'})
+  for (const card of [formal, preview]) {
+    expect(card).toHaveTextContent(reason)
+    expect(card).not.toHaveTextContent('画质警告')
+    expect(within(card).queryByRole('checkbox')).toBeNull()
+  }
+  expect(formal).toHaveTextContent(formalHint.text)
+  expect(preview).toHaveTextContent('已存预览文字')
+  expect(screen.queryByRole('button',{name:/合看/})).toBeNull()
+})
+
+it('selects exactly the suggested visible set, preserves other manual choices, requires fresh confirmation and allows cancellation', async () => {
+  const posts = showGroup(() => [suggestionTarget, frame('b', '中间的记录'),
+    { ...frame('a', '前面的记录'), printed_pair:{previous_preview_id:'other',question_count:4,recovered_numbers:[2]} },
+    frame('other', '别处的记录')])
+  expect(await screen.findByText(/作答可能对应第 4 题 3 行/)).toHaveTextContent('待核对，未判分')
+  expect(screen.getByText(/仍需比对原卷/)).toBeVisible()
+  const pick = '选择这组 3 条记录'
+  const manually = (name: RegExp) => fireEvent.click(screen.getByRole('checkbox', {name}))
+  manually(/别处的记录/)
+  expect(screen.queryByRole('button', {name: pick})).toBeNull()
+  manually(/别处的记录/)
+  manually(/中间的记录/)
+  manually(/确认来自同一张纸/)
+  manually(/孩子在家长讲解后完成/)
+  click(pick)
+  expect(screen.getByRole('checkbox', {name:/别处的记录/})).not.toBeChecked()
+  expect(screen.getByRole('checkbox', {name:/已比对所选 3 条/})).not.toBeChecked()
+  expect(screen.getByRole('checkbox', {name:/孩子在家长讲解后完成/})).not.toBeChecked()
+  expect(screen.getByRole('button', {name:'录入错题本并安排复测'})).toBeDisabled()
+  click('取消选择这组 3 条记录')
+  expect(screen.queryByRole('button', {name:/清除已选/})).toBeNull()
+  click(pick)
+  manually(/前面的记录/)
+  expect(screen.getByRole('checkbox', {name:/已比对所选 2 条/})).not.toBeChecked()
+  click(pick)
+  expect(posts).toEqual([])
+  manually(/确认来自同一张纸/)
+  manually(/孩子在家长讲解后完成/)
+  click('录入错题本并安排复测')
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]).toMatchObject({session_id:'session-1', preview_ids:['a','b','c']})
+})
+
+it.each(['missing','duplicate','ambiguous','formal','wrong-session','wrong-child','wrong-last','bad-number','bad-conflict','unverified'])(
+  'does not offer or apply an unsafe set (%s)', async kind => {
+    const subset: unknown[] = [frame('b','普通记录')]
+    const first = frame('a', '其他孩子或其他课的内容')
+    if (kind === 'ambiguous') subset.push(first, first)
+    else if (kind === 'formal') subset.push({artifact_id:'a', created_at:now, text:'正式页'})
+    else if (kind === 'wrong-session') subset.push({...first,session_id:'session-2'})
+    else if (kind === 'wrong-child') subset.push({...first,child_id:'other'})
+    else if (kind !== 'missing') subset.push(first)
+    const hint = { ...suggestion }
+    if (kind === 'duplicate') hint.source_preview_ids = ['b','b','c']
+    if (kind === 'wrong-last') hint.source_preview_ids = ['a','c','b']
+    if (kind === 'bad-number') hint.groups = [{number:0, line_count:1, conflict_count:0}]
+    if (kind === 'bad-conflict') hint.groups = [{number:2, line_count:1, conflict_count:2}]
+    if (kind === 'unverified') hint.review_required = false
+    showGroup(() => [{...suggestionTarget, suggested_work:hint}, ...subset])
+    fireEvent.click(await screen.findByRole('checkbox',{name:/最近的记录/}))
+    expect(screen.getByRole('button', {name:'清除已选 1 条'})).toBeVisible()
+    expect(screen.queryByRole('button', {name:/选择这组/})).toBeNull()
+    expect(screen.queryByText(/作答可能对应/)).toBeNull()
+    if (kind.startsWith('wrong-') && kind !== 'wrong-last') expect(screen.queryByText(first.text)).toBeNull()
+  })
+
+it('keeps a flickering preview readable but outside selection, figure lookup and printed-pair linking after refresh', async () => {
+  let history = false
+  const a = frame('a', '保留闪动时读到的文字')
+  const posts = showGroup(() => [
+    {...suggestionTarget, printed_pair:{previous_preview_id:'a',question_count:4,recovered_numbers:[1]}},
+    frame('b', '普通记录'), history ? {...a,review_only:true,history_reason:'fixed_flicker'} : a, warning,
+  ])
+  fireEvent.click(await screen.findByRole('button', {name:'选择这组 3 条记录'}))
+  history = true
+  click('刷新纸面记录')
+  const preview = await screen.findByRole('article', {name:'仅供回看的纸面预览'})
+  expect(preview).toHaveTextContent(a.text)
+  expect(preview).toHaveTextContent('画面闪动')
+  expect(within(preview).queryByRole('checkbox')).toBeNull()
+  expect(screen.getByRole('article',{name:/仅供核对的纸页/})).toHaveTextContent('画质警告')
+  expect(screen.queryByRole('button', {name:/选择这组/})).toBeNull()
+  expect(screen.queryByText(/相邻画面题文对齐/)).toBeNull()
+  expect(screen.getByRole('checkbox', {name:/已比对所选 0 条/})).toBeDisabled()
+  fireEvent.click(screen.getByRole('checkbox', {name:/最近的记录/}))
+  expect(screen.getByRole('button', {name:'清除已选 1 条'})).toBeVisible()
+  fireEvent.change(screen.getByRole('combobox', {name:'选择作业日期'}), {target:{value:'session-2'}})
+  await screen.findByText('另一堂课')
+  expect(screen.queryByRole('button', {name:/选择这组|清除已选/})).toBeNull()
+  expect(screen.queryByText(a.text)).toBeNull()
+  expect(posts).toEqual([])
+})
+
 it('links the adjacent complementary pair only, keeps opt-out and requires paper confirmation', async()=>{
   async function request<T>(path:string): Promise<T> {
     if(path.endsWith('/assisted-page-previews?include_published=true')) return {sessions:[{session_id:'s',started_at:now,status:'completed'}]} as T
@@ -616,6 +816,85 @@ it('compares a new session capture with an old fragment and reads the amended pa
   await screen.findByText(/已入错题本 2 道/)
   expect(attempts[0]).toEqual(attempts[1])
   expect(attempts[0]).toMatchObject({partial_id:'f1',source_session_id:'new-session',preview_id:'newer',parent_confirms_original_page:true})
+})
+
+const tail = {
+  partial_id:'tail', observed_text:'剩下的图书平均分给四个班级，每个班级还能分到多少本图书？',
+  missing:['question_start_unconfirmed'], full_recapture:{expected_number:13,overlap:'剩下的图书平均分给四个班级'}
+}
+
+it('requests a complete original question for a possible tail, retries safely and reads the resulting page without sending text', async () => {
+  const fragments = [1,2,3].map(i=>({partial_id:'part'+i, observed_text:'片段'+i, missing:['layout_unresolved']}))
+  const paper = {...receipt,expected_question_numbers:[12,13],expected_count:2,preview_ids:['already-used'],
+    questions:[{...receipt.questions[0],question_text:'12. 1.5 米长的绳子'}], partial_questions:[...fragments,tail]}
+  const unavailable = [
+    frame('already-used','已经选入的画面'),{...frame('history','历史回看'),review_only:true,history_reason:'interrupted'},
+    {...frame('foreign','其他学生的画面'),child_id:'another'}, {...frame('stale','过早画面'),created_at:'2026-11-29T00:00:00Z'}]
+  const complete = {...frame('new','13. 图书馆新到 80 本书，借出 20 本。'+tail.observed_text),created_at:'2026-12-02T12:00:00Z'}
+  const amended = {...paper,partial_questions:[],pending:[],recognized_count:2,complete:true,
+    questions:[...paper.questions,{mistake_id:'second',number:13,question_text:'图书馆新到 80 本书，借出 20 本。'+tail.observed_text}]}
+  const posts:Record<string,unknown>[] = []
+  let captured = false
+  let saved = false
+  async function request<T>(path:string,init?:RequestInit):Promise<T> {
+    if (path.endsWith('/printed-recapture')) {
+      posts.push(JSON.parse(init?.body as string))
+      if (posts.length === 1) throw {code:'ASSISTED_PAGE_RECAPTURE_UNCONFIRMED'}
+      if (posts.length === 2) return paper as T
+      saved = true
+      return amended as T
+    }
+    if (path.endsWith('/assisted-page-previews')) return {sessions:[{session_id:'later',started_at:complete.created_at}]} as T
+    if (path.includes('session_id=later')) return {items:captured ? [...unavailable,complete] : unavailable} as T
+    if (path.endsWith('include_published=true')) return {sessions:[]} as T
+    if (path.endsWith('/sheet-1')) return (saved ? amended : paper) as T
+    return {items:[saved ? amended : paper]} as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('button',{name:/已入 1 道/}))
+  expect(await screen.findByText(/还缺第 13 题。若这段是该题结尾/)).toHaveTextContent('画面需含「'+tail.full_recapture.overlap+'」')
+  expect(screen.getByText(/第 12 题\s+1\.5 米长的绳子/)).toBeVisible()
+  click('查看第 13 题的补拍提示')
+  expect(screen.getByRole('button',{name:'用新拍的整道题补全题干'})).toHaveFocus()
+  expect(screen.queryByText(/请将题号和第一行/)).toBeNull()
+  click('用新拍的整道题补全题干')
+  expect(await screen.findByText(/这一组里没有新补拍/)).toHaveTextContent('整道题拍全')
+  captured = true
+  click('刷新补拍记录')
+  const select = await screen.findByLabelText('选择补拍画面')
+  expect(within(select).getAllByRole('option')).toHaveLength(2)
+  fireEvent.change(select,{target:{value:'new'}})
+  expect(screen.getByRole('button',{name:'核对并补全题干'})).toBeDisabled()
+  fireEvent.click(screen.getByRole('checkbox',{name:/我已对照原卷.*完整题干/}))
+  click('核对并补全题干')
+  expect(await screen.findByText(/这张补拍和原片段还对不上/)).toHaveTextContent('题号、完整题干和题尾一起拍全')
+  click('核对并补全题干')
+  expect(await screen.findByText(/暂未读回补拍结果/)).toHaveTextContent('可以重试同一张')
+  expect(screen.queryByText(/已入错题本 2 道/)).toBeNull()
+  click('核对并补全题干')
+  await screen.findByText(/已入错题本 2 道/)
+  expect(screen.queryByText(/若这段是该题结尾/)).toBeNull()
+  expect(posts[0]).toEqual({partial_id:'tail',source_session_id:'later',preview_id:'new',parent_confirms_original_page:true,
+    client_action_id:expect.any(String)})
+  expect(posts).toEqual([posts[0],posts[0],posts[0]])
+})
+
+it('never invents a recapture target, labels a tail from another number, or replaces a possible historical reading', async () => {
+  const fragments = [ {...tail,full_recapture:undefined}, {...tail,number:14}, {...tail,missing:['orphan_subquestion']},
+    {...tail,full_recapture:{expected_number:0,overlap:'题尾'}}, {...tail,full_recapture:{expected_number:13,overlap:' '}},
+    {...tail,possible_printed_reading:receipt.partial_questions[0].possible_printed_reading} ]
+  const paper = {...receipt,partial_questions:fragments.map((part,i) => ({...part,partial_id:String(i)}))}
+  async function request<T>(path:string):Promise<T> {
+    if (path.endsWith('include_published=true')) return {sessions:[]} as T
+    return (path.endsWith('/sheet-1') ? paper : {items:[paper]}) as T
+  }
+  render(<ParentAssistedPage child={child} request={request}/>)
+  click('核对纸面作业')
+  fireEvent.click(await screen.findByRole('button',{name:/已入 1 道/}))
+  expect(await screen.findByRole('button',{name:'用新拍的题首补全这道题'})).toBeVisible()
+  expect(screen.queryByRole('button',{name:'用新拍的整道题补全题干'})).toBeNull()
+  expect(screen.queryByText(/若这段是该题结尾/)).toBeNull()
 })
 
 it.each(['previous','other-line','text','question','no-row'])('keeps an unsaved correction open on a mismatched %s receipt',async mismatch=>{

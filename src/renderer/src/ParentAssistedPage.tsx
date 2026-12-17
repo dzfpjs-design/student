@@ -3,23 +3,40 @@ import { requestParentLocal } from './api'
 import { GeometryReview } from './GeometryReview'
 import { ParentWorksheetReadings } from './ParentWorksheetReadings'
 import { bookSubjects } from './MistakeBookBrowse'
-import type { ChildProfile } from './types'
+import type { ChildProfile, SuggestedPaperWork } from './types'
+import { checkedWorkSuggestion, suggestedWorkText } from './DocumentPageDraft'
 
 type Request = typeof requestParentLocal
 type Session = { session_id: string; started_at: string; status: string }
 type Preview = { preview_id: string; anchor_id: string; created_at: string; text: string; question_count: number
+  review_only?: false
+  suggested_work?: SuggestedPaperWork
   printed_pair?: {previous_preview_id: string; question_count: number; recovered_numbers: number[]} }
-type FormalPage = { artifact_id: string; created_at: string; text: string | null }
+type FormalPage = { artifact_id: string; created_at: string; text: string | null; suggested_work?: SuggestedPaperWork }
 type SelectablePaper = (Preview | FormalPage) & { geometry?: unknown; review_only?: false }
 type PaperSection = { figure: string; lines: string[]; parts: { number: number; lines: string[] }[]; numeric_conflict_with?: string }
 type WarningPage = FormalPage & {
-  question_count: null; review_only: true; paper_sections?: PaperSection[]; unread_boundary_ink?: boolean
+  question_count: number | null; review_only: true; history_reason?: string; paper_sections?: PaperSection[]; unread_boundary_ink?: boolean
   boundary_sign_review?: { whole: string; crop: string }[]
 }
-type PaperRecord = SelectablePaper | WarningPage
+type HistoricalPreview = Omit<Preview, 'review_only'> & { review_only: true; history_reason?: string }
+type PaperRecord = (SelectablePaper | WarningPage | HistoricalPreview) & { session_id?: string; child_id?: string }
 const recordId = (record: PaperRecord) => 'artifact_id' in record ? record.artifact_id : record.preview_id
+function historyReason(reason?: string, formal = false) {
+  switch (reason) {
+    case 'fixed_flicker': return formal ? '画面闪动时保存的纸页' : '画面闪动时的预览'
+    case 'interrupted': return '采集曾中断，文字可能不完整'
+    case 'quarantined': return '这条记录已被隔离，暂不能使用'
+    case 'source_unverified': return '暂时无法核实原始记录'
+    default: return formal ? (reason === undefined ? '画质警告' : '历史纸页') : '历史预览'
+  }
+}
+const inScope = (record: PaperRecord, session: string, child: string) =>
+  (record.session_id === undefined || record.session_id === session)
+    && (record.child_id === undefined || record.child_id === child)
 const isPreview = (record: PaperRecord): record is Preview =>
-  !record.review_only && !('artifact_id' in record) && typeof record.preview_id === 'string' && !!record.preview_id
+  (record.review_only === undefined || record.review_only === false) && !('artifact_id' in record)
+    && !('history_reason' in record) && typeof record.preview_id === 'string' && !!record.preview_id
 type Helper = 'mother' | 'father' | 'guardian'
 type CloudReading = { status: 'agrees' | 'conflicts' | 'partial' | 'unreadable'; reading: string }
 type ReviewFocus = { component: 'unit' | 'closing_parenthesis' | 'operator'; stroke_observation?: 'same_line_closing_parenthesis' | 'shorter_than_same_line_digit' | 'separate_lower_mark'; supported_unit?: string; pixel_reading?: {text: string}; frame_region?: {x: number; y: number; width: number; height: number} }
@@ -38,6 +55,7 @@ type Page = {
   questions: { mistake_id: string; number: number | null; section: string; question_text: string; corroborating_preview_ids?: string[]; source_ids?: string[]; selected_text_spans?: { source_id: string; role: string }[] }[]
   pending: { reason: string; number?: number | null; section?: string }[]
   partial_questions?: { partial_id: string; observed_text: string; missing: string[]; number?: number | null; region_source_id?: string; cloud_readings?: CloudReading[]
+    full_recapture?: { expected_number: number; overlap: string }
     possible_printed_reading?: { number: number; question_text: string; source_ids: string[]; page_association: 'unconfirmed'; recapture_overlap?: string; missing_prefix_length?: number } }[]
   unmatched_cloud_work?: {source_id: string; count: number}[]
   unread_ink_regions?: {zone: string}[]
@@ -195,7 +213,20 @@ function CloudPaperRecheck({ childId, sourceId, label, request, refresh }: {
 }
 
 
-function PrintedRecapture({ page, partialId, request, refresh }: { page: Page; partialId: string; request: Request; refresh: () => void }) {
+type QuestionFragment = NonNullable<Page['partial_questions']>[number]
+// Never infer a missing question from the count, fragment or handwriting.
+function wholeQuestionHint(part: QuestionFragment) {
+  const full = part.full_recapture
+  if (!full || part.possible_printed_reading || (part.number != null && part.number !== full.expected_number)
+    || part.missing.some(code => code === 'orphan_subquestion' || code === 'question_end_not_seen')
+    || !Number.isSafeInteger(full.expected_number) || full.expected_number < 1 || full.expected_number > 999
+    || typeof full.overlap !== 'string' || !full.overlap.trim()) return undefined
+  return full
+}
+
+function PrintedRecapture({ page, partialId, whole, request, refresh }: {
+  page: Page; partialId: string; whole?: QuestionFragment['full_recapture']; request: Request; refresh: () => void
+}) {
   const [open, setOpen] = useState(false)
   const [session, setSession] = useState('')
   const [preview, setPreview] = useState('')
@@ -211,7 +242,10 @@ function PrintedRecapture({ page, partialId, request, refresh }: { page: Page; p
   const selectedSession = session || sessions.data?.sessions[0]?.session_id || ''
   const captures = useRead<{items: PaperRecord[]; has_more: boolean}>(request,open && selectedSession ?
     `${list}?session_id=${encodeURIComponent(selectedSession)}&offset=${offset}` : '')
-  const options = captures.data?.items.filter(isPreview).filter(f => !page.preview_ids?.includes(f.preview_id) && Date.parse(f.created_at) >= Date.parse(page.created_at)) ?? []
+  const batch = captures.data?.items ?? []
+  const options = batch.filter(f => inScope(f, selectedSession, page.child_id)).filter(isPreview)
+    .filter(f => f.text?.trim() && batch.filter(other => recordId(other) === f.preview_id).length === 1
+      && !page.preview_ids?.includes(f.preview_id) && Date.parse(f.created_at) >= Date.parse(page.created_at))
   const chosen = options.find(f => f.preview_id === preview)
   function change() { setPreview(''); setConfirmed(false); setFeedback('') }
   async function submit() {
@@ -225,15 +259,21 @@ function PrintedRecapture({ page, partialId, request, refresh }: { page: Page; p
       const client_action_id = await actionId(page.child_id, {page_id:page.page_id,...payload})
       const saved = await request<Page>(`${base}/assisted-pages/${encodeURIComponent(page.page_id)}/printed-recapture`,
         {method:'POST',body:JSON.stringify({...payload,client_action_id}),signal:controller.signal})
-      if (saved.child_id !== page.child_id || saved.page_id !== page.page_id) throw Error('scope')
+      if (saved.child_id !== page.child_id || saved.page_id !== page.page_id || saved.session_id !== page.session_id
+        || (whole && !saved.questions.some(q => q.number === whole.expected_number && q.question_text.trim()))) throw Error('scope')
       if (!controller.signal.aborted) { setFeedback('已保存本题，正在读回题卡。'); refresh() }
     } catch (err) {
-      if (!controller.signal.aborted) setFeedback((err as {code?:string})?.code === 'ASSISTED_PAGE_RECAPTURE_UNCONFIRMED' ?
-        '这张补拍和原片段还对不上。请把题号、题首和上面引号中的文字一起拍入。' : '暂未读回补拍结果，可以重试同一张。')
+      const mismatch = (err as {code?:string})?.code === 'ASSISTED_PAGE_RECAPTURE_UNCONFIRMED'
+      if (!controller.signal.aborted) setFeedback(whole
+        ? (mismatch ? '这张补拍和原片段还对不上。请把题号、完整题干和题尾一起拍全，刷新补拍记录后重试。'
+          : '暂未读回补拍结果，可以重试同一张。若题目不全，请将题号和整道题拍全后刷新。')
+        : mismatch ? '这张补拍和原片段还对不上。请把题号、题首和上面引号中的文字一起拍入。' : '暂未读回补拍结果，可以重试同一张。')
     } finally { flight.current=null; if (!controller.signal.aborted) setBusy(false) }
   }
-  return <div><button type="button" className="secondary-button" disabled={busy} aria-expanded={open} onClick={() => setOpen(!open)}>
-    {open ? '收起补拍' : '用新拍的题首补全这道题'}</button>{open && <fieldset disabled={busy}>
+  return <div>
+    {whole && <p>还缺第 {whole.expected_number} 题。若这段是该题结尾，请把带题号的整道题拍清，画面需含「{whole.overlap}」。</p>}
+    <button type="button" className="secondary-button" disabled={busy} aria-expanded={open} onClick={() => setOpen(!open)}>
+    {open ? '收起补拍' : whole ? '用新拍的整道题补全题干' : '用新拍的题首补全这道题'}</button>{open && <fieldset className="printed-recapture" disabled={busy}>
     <legend>核对原卷补拍</legend>
     {sessions.failed ? <Retry onClick={sessions.retry}>作业日期读取失败。</Retry> : sessions.data?.sessions.length ?
       <label>补拍作业日期<select value={selectedSession} onChange={e=>{setSession(e.target.value);setOffset(0);change()}}>
@@ -242,15 +282,15 @@ function PrintedRecapture({ page, partialId, request, refresh }: { page: Page; p
     {captures.failed ? <Retry onClick={captures.retry}>补拍记录读取失败。</Retry> : captures.data &&
       (options.length ? <label>选择补拍画面<select value={preview} onChange={e=>{change();setPreview(e.target.value)}}>
         <option value="">请选择</option>{options.map(f=><option key={f.preview_id} value={f.preview_id}>{time(f.created_at)}　{f.text.slice(0,60)}</option>)}</select></label>
-       : <p>这一组里没有新补拍。拍好题首后可刷新。</p>)}
+       : <p>这一组里没有新补拍。{whole ? '请将题号和整道题拍全后刷新。' : '拍好题首后可刷新。'}</p>)}
     {chosen && <p>{chosen.text}</p>}
     <div className="assisted-page-actions">
       {offset > 0 && <button type="button" onClick={()=>{change();setOffset(Math.max(0,offset-20))}}>较新的补拍</button>}
       {captures.data?.has_more && <button type="button" onClick={()=>{change();setOffset(offset+20)}}>较早的补拍</button>}
-      <button type="button" onClick={()=>{change();setSession('');setOffset(0);sessions.retry();captures.retry()}}>刷新补拍记录</button>
+      <button type="button" className="secondary-button" onClick={()=>{change();setSession('');setOffset(0);sessions.retry();captures.retry()}}>刷新补拍记录</button>
     </div>
-    <label><input type="checkbox" disabled={!chosen} checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>
-      我已对照原卷，补拍的是上面这道题。</label>
+    <label className="assisted-page-attest"><input type="checkbox" disabled={!chosen} checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>
+      我已对照原卷，{whole ? '补拍画面包含同一题的题号、完整题干和上面的题尾。' : '补拍的是上面这道题。'}</label>
     <button type="button" className="primary-button" disabled={!confirmed || !chosen} onClick={submit}>{busy ? '正在核对…' : '核对并补全题干'}</button>
     {feedback && <p role="status">{feedback}</p>}</fieldset>}</div>
 }
@@ -360,7 +400,21 @@ function ParentRowReview({ row, page, initial, detached, request, refresh, onRev
     {feedback && <p role="status">{feedback}<button type="button" className="secondary-button" onClick={refresh}>刷新核对记录</button></p>}</div>
 }
 
+function questionLabel(number: number | null | undefined, text: string) {
+  if (number == null) return text
+  const marker = /^\s*(?:(\d{1,3})[.．、](?!\d)|第\s*(\d{1,3})\s*题)\s*/.exec(text)
+  const prompt = marker && Number(marker[1] || marker[2]) === number ? text.slice(marker[0].length) : text
+  return `第 ${number} 题　${prompt}`
+}
+
 function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; request: Request; refresh: () => void; onReviewed: (lineKey: string) => void }) {
+  const supplement = useRef<HTMLLIElement>(null)
+  const missingQuestion = page.partial_questions?.map(wholeQuestionHint).find(hint => hint !== undefined)
+  const showJump = missingQuestion && (page.partial_questions?.length ?? 0) > 3
+  const pendingNotes = !missingQuestion ? page.pending : page.pending.filter(item =>
+    !['expected_count_mismatch', 'expected_numbers_mismatch'].includes(item.reason)
+    && !(item.reason === 'expected_question_unresolved' && item.number === missingQuestion.expected_number)
+    && !(item.reason === 'unresolved_fragment' && page.partial_questions?.length === 1))
   const pending = new Map<string, {work:number[]; printed:number[]}>()
   function mark(id:string, role:'work'|'printed', index:number) {
     const entry = pending.get(id) ?? {work:[],printed:[]}
@@ -383,19 +437,28 @@ function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; reque
   return <article className="assisted-page-receipt" aria-label="错题本入本结果">
     <h4>{page.subject || '纸面作业'} · 已入错题本 {page.recognized_count} 道{page.expected_count != null && ` / 全页 ${page.expected_count} 道`}</h4>
     <p>{page.observation === 'completed_with_parent_explanation' && `${helpers[page.helper] || '家长'}讲解后完成`}{page.needs_independent_retest && ' · 待独立复测'}</p>
-    {page.questions.length > 0 && <ol>{page.questions.map(q => <li key={q.mistake_id}>{q.section && `${q.section} `}{q.number != null && `第 ${q.number} 题　`}{q.question_text}
+    {showJump && <button type="button" className="secondary-button" onClick={() => {
+      const target = supplement.current?.querySelector('button')
+      target?.focus({ preventScroll: true })
+      supplement.current?.scrollIntoView?.({ block: 'center' })
+    }}>查看第 {missingQuestion.expected_number} 题的补拍提示</button>}
+    {page.questions.length > 0 && <ol className="paper-confirmed-questions">{page.questions.map(q => <li key={q.mistake_id}>{q.section && `${q.section} `}{questionLabel(q.number, q.question_text)}
       {q.selected_text_spans?.length ? <small className="assisted-page-source">已在所选原页画面中核对题号、开头和后半题文。</small> : !!q.corroborating_preview_ids?.length && <small className="assisted-page-source">从同次采集的 {q.corroborating_preview_ids.length} 张画面找回了完整题干。</small>}
       {!!q.source_ids?.some(id => sources.has(id)) && <small className="assisted-page-source">采集时间　{q.source_ids.map(id => sources.get(id)).filter(Boolean).join('、')}</small>}</li>)}</ol>}
     {!!page.partial_questions?.length && <section aria-label="读到的题干片段"><h5>读到的题干片段</h5>
-      <ul>{page.partial_questions.map(p => <li key={p.partial_id}>{p.number != null && `第 ${p.number} 题　`}{p.observed_text}
-        <small className="assisted-page-source">{p.missing.map(code => missingParts[code] || '待核对原卷').join(' · ')}</small>
+      <ul>{page.partial_questions.map(p => {
+        const whole = wholeQuestionHint(p)
+        return <li key={p.partial_id} ref={whole && whole === missingQuestion ? supplement : undefined}>{whole ? p.observed_text : questionLabel(p.number, p.observed_text)}
+        {!whole && <small className="assisted-page-source">{p.missing.map(code => missingParts[code] || '待核对原卷').join(' · ')}</small>}
         {p.possible_printed_reading?.recapture_overlap && <p>{!!p.possible_printed_reading.missing_prefix_length &&
           `题首可能少了约 ${p.possible_printed_reading.missing_prefix_length} 个字。`}请补拍原卷第 {p.possible_printed_reading.number} 题的题号和开头，并在同一画面带上「{p.possible_printed_reading.recapture_overlap}」。</p>}
-        {p.possible_printed_reading?.recapture_overlap && <PrintedRecapture page={page} partialId={p.partial_id} request={request} refresh={refresh}/>}
+        {(p.possible_printed_reading?.recapture_overlap || whole) &&
+          <PrintedRecapture key={whole ? `full-${whole.expected_number}-${whole.overlap}` : 'prefix'}
+            page={page} partialId={p.partial_id} whole={whole} request={request} refresh={refresh}/>}
         <CloudReadings readings={p.cloud_readings}/>{p.possible_printed_reading && <details><summary>其他画面读到了相似题文，点开与原卷核对</summary>
           <p>{p.possible_printed_reading.question_text}</p>
           <small>{p.possible_printed_reading.source_ids.length} 张画面的读值一致，是否属于本页仍待核对。</small>
-        </details>}</li>)}</ul></section>}
+        </details>}</li>})}</ul></section>}
     {!!page.written_response_candidates?.length && <section aria-label="纸面作答待核对"><h5>纸面作答待核对</h5>
       <ul className="assisted-work-rows">{page.written_response_candidates.map((line, index) => <li key={line.line_key ?? index} data-review-line={line.line_key}>
         {line.same_frame_reread ? <ReadingPair whole={line.text} local={line.same_frame_reread.text}/> : line.text}
@@ -443,8 +506,8 @@ function PageReceipt({ page, request, refresh, onReviewed }: { page: Page; reque
     {!!page.unmatched_cloud_work?.length && <p>还有 {page.unmatched_cloud_work.reduce((sum,r)=>sum+r.count,0)} 处云端读值无法与单行笔迹对齐。请单独补拍有分歧的算式。</p>}
     {!!page.detached_parent_reviews?.length && <section aria-label="较早笔迹的家长核对"><h5>较早笔迹的家长核对</h5>
       {page.detached_parent_reviews.map(r=><ParentRowReview key={`${r.line_key}:${r.parent_review_revision}`} row={r} page={page} initial="" detached request={request} refresh={refresh} onReviewed={onReviewed}/>)}</section>}
-    {page.complete ? <p>已核齐本页题目。</p> : <><strong>待补录</strong>
-      {page.pending.length > 0 ? <ul>{page.pending.map((p, i) => <li key={i}>{p.section && `${p.section} `}{p.number != null && `第 ${p.number} 题 · `}{pendingReasons[p.reason] ?? '请核对原卷，补充能看清题干和题号的采集记录'}</li>)}</ul> : <p>请核对原卷，补充清晰的采集记录。</p>}</>}
+    {page.complete ? <p>已核齐本页题目。</p> : (pendingNotes.length > 0 || !missingQuestion) && <><strong>待补录</strong>
+      {pendingNotes.length > 0 ? <ul>{pendingNotes.map((p, i) => <li key={i}>{p.section && `${p.section} `}{p.number != null && `第 ${p.number} 题 · `}{pendingReasons[p.reason] ?? '请核对原卷，补充能看清题干和题号的采集记录'}</li>)}</ul> : <p>请核对原卷，补充清晰的采集记录。</p>}</>}
   </article>
 }
 
@@ -491,7 +554,7 @@ function indexPaperFigures(items: PaperRecord[]) {
   const latest = new Map<string, WarningPage>()
   const byId = new Map<string, WarningPage | null>()
   for (const frame of items) {
-    if (!frame.review_only) continue
+    if (!frame.review_only || !('artifact_id' in frame)) continue
     byId.set(frame.artifact_id, byId.has(frame.artifact_id) ? null : frame)
     const readable = readableSections(frame)
     sections.set(frame, readable)
@@ -574,10 +637,12 @@ function ReadOnlyPaper({ frame, index, location }: {
   const text = frame.text ?? ''
   const excerpt = text.trim()
   const stamp = time(frame.created_at)
+  const suggestion = !frame.history_reason && checkedWorkSuggestion(frame.suggested_work, frame)
   return <article className="assisted-page-frame" aria-label={`仅供核对的纸页 · ${stamp}`}>
     <div style={{ minWidth: 0, width: '100%' }}>
       <strong id={`${id}-stamp`}>{stamp} · 已保存整页</strong>
-      <span className="assisted-page-source" style={{ color: '#874610' }}>画质警告 · 仅供核对</span>
+      <span className="assisted-page-source" style={{ color: '#874610' }}>{historyReason(frame.history_reason, true)} · 仅供核对</span>
+      {suggestion && <small className="assisted-page-source">{suggestedWorkText(suggestion)}请对照原纸，当前记录不能入本。</small>}
       {frame.unread_boundary_ink && <strong style={{ color: '#874610' }}>页边有未核实的笔迹，请对照原卷检查正负号、数字和单位。</strong>}
       {frame.boundary_sign_review?.map((pair, i) =>
         <div key={i} style={{ overflowWrap: 'anywhere' }}>
@@ -613,7 +678,9 @@ function PageForm({ child, session, base, request, onSaved, photoScope }: {
   const [offsets, setOffsets] = useState([0])
   const offset = offsets[offsets.length - 1]
   const frames = useRead<{ items: PaperRecord[]; has_more: boolean }>(request, `${base}/assisted-page-previews?session_id=${encodeURIComponent(session)}&offset=${offset}&include_published=true`, photoScope)
-  const index = useMemo(() => indexPaperFigures(frames.data?.items ?? []), [frames.data])
+  const items = useMemo(() => (frames.data?.items ?? []).filter(p => inScope(p, session, child.child_id)),
+    [frames.data, session, child.child_id])
+  const index = useMemo(() => indexPaperFigures(items), [items])
   const [location, locate] = useState<FigureLocation>()
   useLayoutEffect(() => locate(undefined), [frames.data])
   const [selected, setSelected] = useState<SelectablePaper[]>([])
@@ -631,28 +698,71 @@ function PageForm({ child, session, base, request, onSaved, photoScope }: {
   const wanted = numbered(numbers)
   const countValid = !count || (/^[1-9]\d{0,2}$/.test(count) && Number(count) <= 100 && (wanted?.length ?? 0) <= Number(count))
   const anchor = (p: Preview) => p.anchor_id || p.preview_id
-  const items = frames.data?.items ?? []
-  const reviewIds = new Set(items.filter(p => p.review_only).map(recordId))
-  const selectionInvalid = selected.some(p => reviewIds.has(recordId(p)))
+  const batch = frames.data?.items ?? []
+  const reviewIds = new Set(batch.filter(p => p.review_only || 'history_reason' in p || !inScope(p, session, child.child_id)
+    || ('preview_id' in p && !isPreview(p)) || batch.filter(other => recordId(other) === recordId(p)).length !== 1).map(recordId))
+  const eligible = new Map(items.filter(isPreview).filter(p => !reviewIds.has(p.preview_id)).map(p => [p.preview_id, p]))
+  function suggestedGroup(frame: SelectablePaper) {
+    const hint = checkedWorkSuggestion(frame.suggested_work, frame)
+    if (!hint) return null
+    const group: SelectablePaper[] = 'artifact_id' in frame ? [frame] : []
+    for (const id of hint.source_preview_ids) {
+      const preview = eligible.get(id)
+      if (!preview) return null
+      group.push(preview)
+    }
+    return { hint, group }
+  }
+  // A formal page can only be joined to its complete, still-visible suggestion.
+  const combined = selected.length > 1 && 'artifact_id' in selected[0]
+  const currentPage = combined && items.find((p): p is FormalPage =>
+    'artifact_id' in p && !p.review_only && p.artifact_id === recordId(selected[0]))
+  const linked = currentPage && suggestedGroup(currentPage)
+  const selectionInvalid = selected.some(p => reviewIds.has(recordId(p))) || (combined && !!frames.data
+    && (!linked || linked.group.length !== selected.length
+      || linked.group.some((p, i) => recordId(p) !== recordId(selected[i]))))
   const ready = !!frames.data && !selectionInvalid && !!selected.length && samePage && confirmed && countValid && !!wanted
   useLayoutEffect(() => {
     if (!selectionInvalid) return
     setSelected([])
     setSamePage(false)
     setConfirmed(false)
-    setError('此前选中的纸页有画质警告，已取消选择。请改选清晰的记录。')
+    setError('此前选中的记录或合看建议已变化，已取消选择。请重新核对。')
   }, [selectionInvalid])
-  function toggle(frame: SelectablePaper) {
-    if (reviewIds.has(recordId(frame))) return
-    const partner = 'preview_id' in frame && frame.printed_pair &&
-      items.filter(isPreview).find(p => !reviewIds.has(p.preview_id) && p.preview_id === frame.printed_pair?.previous_preview_id && p.preview_id !== frame.preview_id)
-    setSelected(old => {
-      if (!old.length && partner) return [frame, partner]
-      return old.some(p => recordId(p) === recordId(frame)) ? old.filter(p => recordId(p) !== recordId(frame)) : [...old, frame]
-    })
+  function changeSelection(next: SelectablePaper[]) {
+    setSelected(next)
     setSamePage(false)
     setConfirmed(false)
     setError('')
+  }
+  function toggle(frame: SelectablePaper) {
+    if (reviewIds.has(recordId(frame))) return
+    if (combined) return changeSelection([])
+    const partner = 'preview_id' in frame && frame.printed_pair &&
+      frame.printed_pair.previous_preview_id !== frame.preview_id && eligible.get(frame.printed_pair.previous_preview_id)
+    if (!selected.length && partner) changeSelection([frame, partner])
+    else changeSelection(selected.some(p => recordId(p) === recordId(frame))
+      ? selected.filter(p => recordId(p) !== recordId(frame)) : [...selected, frame])
+  }
+  function workSelection(frame: SelectablePaper) {
+    const plan = suggestedGroup(frame)
+    if (!plan) return null
+    const { hint, group } = plan
+    // Never extend printed-pair suggestions transitively, or replace a
+    // different manual selection (including records on another list page).
+    const compatible = selected.every(p => group.some(member =>
+      ('artifact_id' in p) === ('artifact_id' in member) && recordId(p) === recordId(member)))
+    const allSelected = compatible && selected.length === group.length
+    return <div>
+      <small className="assisted-page-source">{suggestedWorkText(hint)}</small>
+      {compatible && <div className="assisted-page-actions">
+        <button type="button" className="secondary-button" onClick={() => changeSelection(allSelected ? [] : group)}>
+          {'artifact_id' in frame ? (allSelected ? '取消合看' : `合看本页和 ${hint.source_preview_ids.length} 条预览`)
+            : `${allSelected ? '取消选择这组' : '选择这组'} ${group.length} 条记录`}
+        </button>
+        <small>仍需比对原卷，确认是同一面。</small>
+      </div>}
+    </div>
   }
   async function save() {
     if (pending.current || !ready || !wanted) return
@@ -698,22 +808,33 @@ function PageForm({ child, session, base, request, onSaved, photoScope }: {
         </div>
       </details>}
       {frames.failed ? <Retry onClick={frames.retry}>该次作业的采集记录读取失败。</Retry> : !frames.data ? <p role="status">正在读取纸面文字…</p> :
-        items.length ? <div className="assisted-page-frames">{items.map(frame => {
-          if (frame.review_only) return <ReadOnlyPaper key={frame.artifact_id} frame={frame}
+        items.length ? <div className="assisted-page-frames">{items.map((frame, position) => {
+          if ('preview_id' in frame && !isPreview(frame)) {
+            return <article key={`history-${frame.preview_id}-${position}`} className="assisted-page-frame" aria-label="仅供回看的纸面预览">
+              <span><strong>{time(frame.created_at)}</strong> · {historyReason('history_reason' in frame ? frame.history_reason : undefined)}
+                <small className="assisted-page-source">仅供回看，不能选入错题本或用于判分。</small>
+                <span className="assisted-page-excerpt">{frame.text?.trim() || '此记录暂无可读文字'}</span>
+              </span>
+            </article>
+          }
+          if (frame.review_only && 'artifact_id' in frame) return <ReadOnlyPaper key={frame.artifact_id} frame={frame}
             index={index} location={location?.frame === frame ? location : undefined}/>
-          if (reviewIds.has(recordId(frame))) return null
+          if (frame.review_only || reviewIds.has(recordId(frame))) return null
           const first = selected[0]
           const checked = selected.some(p => recordId(p) === recordId(frame))
           const formal = 'artifact_id' in frame
           const standalone = first && (formal || 'artifact_id' in first)
           const otherAnchor = first && 'preview_id' in first && !formal && anchor(frame) !== anchor(first)
-          return <label key={recordId(frame)} className="assisted-page-frame"><input type="checkbox" checked={checked}
-            disabled={!checked && (selected.length >= 32 || Boolean(standalone))} onChange={() => toggle(frame)} /><span><strong>{time(frame.created_at)}</strong> · {formal ? '已保存的纸页（单独选用）' : `初识 ${frame.question_count} 道`}
-            {!formal && frame.printed_pair && !reviewIds.has(frame.printed_pair.previous_preview_id) && <small className="assisted-page-source">
+          return <div key={recordId(frame)}><label className="assisted-page-frame"><input type="checkbox" checked={checked}
+            disabled={!checked && (selected.length >= 32 || Boolean(standalone))} onChange={() => toggle(frame)} /><span><strong>{time(frame.created_at)}</strong> · {formal ? (combined && checked ? '已保存的纸页（合看中）' : '已保存的纸页（勾选则单独使用）') : `初识 ${frame.question_count} 道`}
+            {!formal && frame.printed_pair && frame.preview_id !== frame.printed_pair.previous_preview_id
+              && eligible.has(frame.printed_pair.previous_preview_id) && <small className="assisted-page-source">
               相邻画面题文对齐，合看有 {frame.printed_pair.question_count} 道完整题干。{!selected.length && '先选这条会一起选中前一张，可取消。'}
             </small>}
             {otherAnchor && ' · 请与已选记录核对是否同一面'}<span className="assisted-page-excerpt">{frame.text?.trim() || '此记录暂无可读文字'}</span>
             {photoScope && <GeometryReview geometry={frame.geometry}/>}</span></label>
+            {workSelection(frame)}
+          </div>
         })}</div> : <p>此次作业还没有纸面文字记录。</p>}
       <div className="assisted-page-actions">
         {offsets.length > 1 && <button type="button" className="secondary-button" onClick={() => setOffsets(old => old.slice(0, -1))}>较新记录</button>}

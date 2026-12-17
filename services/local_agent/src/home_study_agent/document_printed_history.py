@@ -83,37 +83,67 @@ def _agreed_readings(fragments, votes):
 
 def _history_sources(connection, child, session, selected_ids):
     from .document_visual_registration import METHOD
+    from .local_ocr.cache_lifecycle import request_digest
+    from .parent_assisted_pages import _PREVIEW_RECEIPT_JOIN, _preview_result
 
     # A renderer page token can span real page turns. Read the original capture
-    # boundaries before choosing sources, even when the selected frames are sparse.
-    timeline = connection.execute("""SELECT preview_id,frame_sha256,client_action_id,monitor_generation,
-        lease_id,phase,page_token,
-        json_extract(page_draft_json,'$.reason') reason,
-        json_extract(page_draft_json,'$.alignment_method') alignment,
-        json_extract(page_draft_json,'$.merged') merged,
-        json_extract(page_draft_json,'$.anchor_preview_id') anchor,
-        json_extract(page_draft_json,'$.registration.status') status,
-        json_extract(page_draft_json,'$.registration.method') method,
-        json_extract(page_draft_json,'$.registration.anchor_frame_sha256') anchor_sha,
-        json_extract(page_draft_json,'$.registration.source_frame_sha256') source_sha
-        FROM document_ocr_preview WHERE child_id=? AND session_id=? ORDER BY created_at,rowid""", (child, session))
-    records, previous_scope, segment = {}, None, 0
+    # boundaries, including unusable receipts. Dropping those in a WHERE clause
+    # would silently reconnect captures on opposite sides of a missing page.
+    receipt = """SELECT p.preview_id,p.frame_sha256,p.client_action_id,p.monitor_generation,p.lease_id,
+        p.phase,p.page_token,p.child_id,p.session_id,p.frame_signature,p.inspection_turn_id,p.text,
+        j.result_json,j.owner_key,j.owner_epoch """
+    where = "WHERE p.child_id=? AND p.session_id=? "
+    order = "ORDER BY p.created_at,p.rowid"
+    timeline = connection.execute(receipt + ",p.page_draft_json " + _PREVIEW_RECEIPT_JOIN + where + order,
+                                  (child, session))
+    # Keep only registration metadata in memory, never the session's OCR payloads.
+    rows = []
     for raw in timeline:
-        row = dict(raw)
-        scope = tuple(row[k] for k in ('monitor_generation', 'lease_id', 'phase', 'page_token'))
+        try:
+            _preview_result(raw)
+            draft = json.loads(raw['page_draft_json']) if raw['page_draft_json'] is not None else {}
+            proof = draft.get('registration') if isinstance(draft, dict) else None
+            if proof is None:
+                proof = {}
+            if not isinstance(draft, dict) or not isinstance(proof, dict):
+                raise ValueError
+            row = dict(preview_id=raw['preview_id'], frame_sha256=raw['frame_sha256'],
+                       digest=request_digest('document-preview:' + raw['client_action_id']),
+                       scope=tuple(raw[k] for k in ('monitor_generation', 'lease_id', 'phase', 'page_token')),
+                       reason=draft.get('reason'), alignment=draft.get('alignment_method'),
+                       merged=draft.get('merged'), anchor=draft.get('anchor_preview_id'),
+                       status=proof.get('status'), method=proof.get('method'),
+                       anchor_sha=proof.get('anchor_frame_sha256'), source_sha=proof.get('source_frame_sha256'))
+            if any(row[k] is not None and not isinstance(row[k], str)
+                   for k in ('anchor', 'status', 'anchor_sha', 'source_sha')):
+                raise ValueError
+        except (ValueError, TypeError, RecursionError):
+            row = None
+        rows.append(row)
+    revoked = {r[0] for r in connection.execute("""
+        SELECT request_digest FROM ocr_request_tombstone WHERE request_digest IN (SELECT value FROM json_each(?))
+        """, (json.dumps([r['digest'] for r in rows if r]),))}
+    records, previous_scope, segment, boundary = {}, None, 0, 0
+    for row in rows:
+        if not row or row['digest'] in revoked:
+            previous_scope = None
+            boundary += 1
+            continue
+        scope = row['scope']
         if (scope != previous_scope or row['reason'] == 'conflicting_page'
                 or row['status'] in {'conflicting_page', 'ambiguous_anchor', 'pose_outside_limits', 'holdout_unstable'}):
             segment += 1
-        row.update(segment=segment, scope=scope)
+        row.update(segment=segment, boundary=boundary)
         previous_scope = scope
         records[row['preview_id']] = row
     selected = [records[pid] for pid in selected_ids if pid in records]
-    if not selected or len(selected) != len(selected_ids) or len({r['scope'] for r in selected}) != 1:
+    if not selected or len(selected) != len(selected_ids) or len({(r['scope'], r['boundary']) for r in selected}) != 1:
         return
     scope = selected[0]['scope']
     if not scope[1] or not scope[3]:
         return
-    records = {pid: r for pid, r in records.items() if r['scope'] == scope}
+    records = {pid: r for pid, r in records.items()
+               if r['scope'] == scope and r['boundary'] == selected[0]['boundary']}
     roots = {}
     forbidden = set()
     for pid, r in records.items():
@@ -145,16 +175,15 @@ def _history_sources(connection, child, session, selected_ids):
         confirmed = [other['preview_id'] for other in neighbours if pid in roots
                      and roots[pid] == roots.get(other['preview_id'])]
         eligible[pid] = confirmed
-    jobs = connection.execute("""SELECT p.preview_id,p.frame_sha256,j.result_json FROM document_ocr_preview p
-        JOIN ocr_job j ON j.request_id='document-preview:'||p.client_action_id AND j.image_hash=p.frame_sha256
-          AND j.child_id=p.child_id AND j.session_id=p.session_id AND j.monitor_generation=p.monitor_generation
-        WHERE p.preview_id IN (SELECT value FROM json_each(?)) AND p.child_id=? AND p.session_id=?
-          AND j.status='completed' AND j.result_json IS NOT NULL ORDER BY p.created_at,p.rowid""",
-                              (json.dumps(list(eligible)), child, session))
+    if not eligible:
+        return
+    jobs = connection.execute(receipt + _PREVIEW_RECEIPT_JOIN + where +
+                              "AND p.preview_id IN (SELECT value FROM json_each(?)) " + order,
+                              (child, session, json.dumps(list(eligible))))
     for row in jobs:
         confirmed = eligible[row['preview_id']]
         yield {'source_kind': 'preview', 'source_id': row['preview_id'], 'frame_sha256': row['frame_sha256'],
-               'result': json.loads(row['result_json']), 'page_association': 'verified' if confirmed else 'unconfirmed',
+               'result': _preview_result(row), 'page_association': 'verified' if confirmed else 'unconfirmed',
                'selected_source_ids': confirmed}
 
 
@@ -323,6 +352,41 @@ def recover_missing_printed_questions(connection, child, session, selected_ids, 
     _finish_inventory(inventory, set().union(*(ids for _, ids in additions)),
                       {_slot(q) for q, _ in additions}, expected_count, expected)
 
+def full_recapture_target(inventory, count, expected_numbers):
+    """Invite a new complete scan. A gap in the parent's list is never itself a reading."""
+    expected = set(expected_numbers)
+    present = {q['number'] for q in inventory['questions']}
+    if (not expected or len(expected - present) != 1 or not present <= expected
+            or len(present) != len(inventory['questions']) or count and count != len(expected)
+            or any(p['reason'] in {'conflicting_readings','conflicting_question','historical_support_unavailable'}
+                   for p in inventory['pending'])):
+        return None
+    number, = expected - present
+    candidates = []
+    for part in inventory['partial_questions']:
+        if (part.get('possible_printed_reading') or part.get('number') not in (None, number)
+                or not part.get('region_source_id') or not part.get('region')
+                or 'question_start_unconfirmed' not in part['missing']
+                or set(part['missing']) - {'question_start_unconfirmed', 'frame_edge'}):
+            continue
+        body = _body(part['observed_text'])
+        if (len(body) >= 24 and len(set(body)) >= 12
+                and not any(body in _body(q['question_text']) for q in inventory['questions'])):
+            candidates.append(part)
+    if len(candidates) != 1:
+        return None
+    tail, = candidates
+    if (any((q.get('section') or '') != (tail.get('section') or '') for q in inventory['questions'])
+            or any(p is not tail and (p.get('number') == number
+                   or (p.get('possible_printed_reading') or {}).get('number') == number)
+                   for p in inventory['partial_questions'])):
+        return None
+    body = _body(tail['observed_text'])
+    stop = re.search('[，,。；;！？?!]', body[9:24])
+    overlap = body[:9 + stop.start()] if stop else body[:16]
+    return tail, dict(expected_number=number, overlap=overlap)
+
+
 def apply_targeted_printed_recapture(inventory, partial_id, source, original_sources, count, expected_numbers):
     """Admit just the identified opening on a parent-selected follow-up scan."""
     selected = {s['source_id']: s for s in original_sources}
@@ -331,20 +395,23 @@ def apply_targeted_printed_recapture(inventory, partial_id, source, original_sou
     if not tail or tail.get('region_source_id') not in selected:
         return False
     suggestion = tail.get('possible_printed_reading') or {}
-    if not suggestion.get('recapture_overlap'):
-        return False
-    number = suggestion['number']
+    if suggestion:
+        if not suggestion.get('recapture_overlap'):
+            return False
+        number = suggestion['number']
+    else:
+        target = full_recapture_target(inventory, count, expected_numbers)
+        if not target or target[0] is not tail:
+            return False
+        number = target[1]['expected_number']
     slot = (tail.get('section') or '', number)
     expected = set(expected_numbers)
     if (any(_slot(q) == slot for q in inventory['questions']) or count and len(inventory['questions']) >= count
             or expected and number not in expected
             or any(p['reason'] in {'conflicting_readings','conflicting_question'} and _slot(p) == slot
                    for p in inventory['pending'])
-            or sum((p.get('section') or '', (p.get('possible_printed_reading') or {}).get('number')) == slot
+            or suggestion and sum((p.get('section') or '', (p.get('possible_printed_reading') or {}).get('number')) == slot
                    for p in parts) != 1):
-        return False
-    question = dict(number=number, section=slot[0], question_text=suggestion['question_text'], worksheet_ref=None)
-    if not _located_suffix(tail, question):
         return False
     # Count visible numbered starts even when the block splitter left one
     # unassigned. Two copies of a heading in the picture are ambiguous.
@@ -364,9 +431,19 @@ def apply_targeted_printed_recapture(inventory, partial_id, source, original_sou
         observed = _body(part['observed_text'])
         if sibling and len(observed) >= 16 and observed not in sibling:
             return False
-    if any(p['reason'] == 'conflicting_readings' and _slot(p) == slot for p in fresh['pending']):
+    if any(p['reason'] in {'conflicting_readings','conflicting_question'} and _slot(p) == slot for p in fresh['pending']):
         return False
     fresh_number = [q for q in fresh['questions'] if _slot(q) == slot]
+    # With no corroborated prior opening, accept only a complete, independently
+    # located question in the new frame. Never splice or infer its first line.
+    if not suggestion:
+        if (len(fresh_number) != 1 or fresh_number[0].get('region_source_id') != source['source_id']
+                or any(p.get('number') == number for p in fresh['partial_questions'])):
+            return False
+        suggestion = dict(question_text=fresh_number[0]['question_text'], source_ids=[])
+    question = dict(number=number, section=slot[0], question_text=suggestion['question_text'], worksheet_ref=None)
+    if not _located_suffix(tail, question):
+        return False
     selected[source['source_id']] = source
     if fresh_number:
         if len(fresh_number) != 1 or not fresh_number[0].get('region'):

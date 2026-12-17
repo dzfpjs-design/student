@@ -9,7 +9,7 @@ from PyInstaller.archive.readers import CArchiveReader
 CAMERA_MODULES = (
     'app', 'config', 'agent_runtime', 'document_lighting', 'daily_observed_report_source', 'daily_visual_evidence',
     'document_monitoring', 'document_frame_state', 'daily_observation_projection',
-    'document_ocr_preview', 'document_operation_receipts',
+    'document_ocr_preview', 'document_operation_receipts', 'document_work_alignment',
     'daily_diagnostic_schema', 'daily_learner_progress', 'proactive_plan', 'proactive_practice',
     'learner_state', 'mistake_learning', 'teaching_notes', 'tutor_playback',
     'document_report_source_guard', 'document_vision', 'document_vision_regions',

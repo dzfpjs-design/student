@@ -6,8 +6,9 @@ import { ContinuousDocumentMonitor } from './ContinuousDocumentMonitor'
 import { PaperReadReceipt, paperReceipt } from './PaperReadReceipt'
 import { DocumentCameraCapture } from './DocumentCameraCapture'
 import * as frameMonitor from './documentFrameMonitor'
+import { DocumentPreviewPageEpoch } from './documentPreviewPageEpoch'
 import { configureDocumentCameraAutofocus } from './mediaDevices'
-import { partialDocumentInspectionReceipt, queryCameraDevices, requestCameraDevice } from './cameraDeviceRuntime'
+import { CameraFrameClock, partialDocumentInspectionReceipt, queryCameraDevices, requestCameraDevice } from './cameraDeviceRuntime'
 import { requestOwnedVoiceEvent } from './voiceJourneyRuntime'
 import { clearVoiceCaptureContext, publishVoiceDocumentCapture, voiceCaptureReference } from './voiceCaptureContext'
 import { mistakeLearningApi } from './mistakeLearningApi'
@@ -467,6 +468,70 @@ describe('continuous document monitor device lifecycle', () => {
       return vi.spyOn(localApi, 'createDocumentMonitorPreview').mockResolvedValue(warmPreview)
     }
 
+    it('binds the sole formal homework upload to the shutter tick even in generation zero and releases that scope on a phase change', async () => {
+      const preview = prepareWarmPreview()
+      vi.mocked(localApi.startDocumentMonitor).mockResolvedValue({
+        session_id: 'session', status: 'active', generation: 0, latest_event: null, latest_revision: null
+      })
+      features = { ...features, skinRatio: .01, paperRatio: .72 }
+      let sample = 0
+      const observed = vi.spyOn(DocumentPreviewPageEpoch.prototype, 'observe')
+        .mockImplementation(() => `12345678-1234-4321-8234-${String(++sample).padStart(12, '0')}`)
+      const diagnostic = vi.fn()
+      vi.stubGlobal('desktop', { ...window.desktop, recordRendererDiagnostic: diagnostic })
+      let view!: ReturnType<typeof render>
+      const camera = (phase: 'homework_capture' | 'study') => <ContinuousDocumentMonitor sessionId="session" childId="child"
+        active localOcrPreviewPhase={phase} />
+      await act(async () => { view = render(camera('homework_capture')) })
+      await advance(2000)
+      expect(observed.mock.calls.length).toBeGreaterThan(1)
+      const token = observed.mock.results.at(-1)?.value
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledExactlyOnceWith('session', 'dGVzdA==', undefined,
+        { page_token: token, expected_lease_id: 'lease-document', expected_generation: 0 }, expect.any(Function))
+      const owns = vi.mocked(localApi.runDocumentMonitorOcr).mock.calls[0][4]!
+      expect(owns()).toBe(true)
+      expect(preview).not.toHaveBeenCalled()
+      expect(JSON.stringify(diagnostic.mock.calls)).not.toMatch(/12345678|lease-document|dGVzdA==/)
+      await act(async () => { view.rerender(camera('study')) })
+      expect(owns()).toBe(false)
+    })
+
+    it.each(['study', 'plan_review', 'old sample', 'advanced shutter', 'failed trial'] as const)('does not attach the last preview token on %s', async kind => {
+      prepareWarmPreview()
+      features = { ...features, skinRatio: .01, paperRatio: .72 }
+      const first = Date.now()
+      const epoch = vi.spyOn(DocumentPreviewPageEpoch.prototype, 'observe')
+      if (kind === 'old sample') vi.spyOn(CameraFrameClock.prototype, 'frameAgeMs')
+        .mockImplementation(() => Date.now() - first >= 1750 ? 1300 : 0)
+      if (kind === 'advanced shutter') {
+        let counter = 0
+        vi.spyOn(CameraFrameClock.prototype, 'frameToken').mockImplementation(() => ++counter)
+      }
+      if (kind === 'failed trial') trialPolicy().mockRejectedValue(new Error('test storage unavailable'))
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active
+        localOcrPreviewPhase={kind === 'study' || kind === 'plan_review' ? kind : 'homework_capture'} />) })
+      await advance(2200)
+      expect(epoch).toHaveBeenCalled()
+      expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledExactlyOnceWith('session', 'dGVzdA==')
+    })
+
+    it.each(['owner', 'camera', 'privacy'])('revokes the captured paper context at a %s boundary', async boundary => {
+      prepareWarmPreview()
+      features = { ...features, skinRatio: .01, paperRatio: .72 }
+      const camera = (child = 'child', active = true) => <ContinuousDocumentMonitor sessionId="session" childId={child}
+        active={active} localOcrPreviewPhase="homework_capture" />
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(camera()) })
+      await advance(2000)
+      const owns = vi.mocked(localApi.runDocumentMonitorOcr).mock.calls[0][4]!
+      expect(owns()).toBe(true)
+      await act(async () => {
+        if (boundary === 'privacy') window.dispatchEvent(new Event('hsc-privacy-pause'))
+        else view.rerender(boundary === 'camera' ? camera('child', false) : camera('sibling'))
+      })
+      expect(owns()).toBe(false)
+    })
+
     // The 1280 × 720 feed is sampled at 320 × 180 by the mounted monitor.
     // Four cells contain illuminated ink, the rest can be in deep shadow.
     function worksheet(top: number, background = 6, handLeft?: number, print = true) {
@@ -764,6 +829,83 @@ describe('continuous document monitor device lifecycle', () => {
       await advance(2500)
       expect(preview).toHaveBeenCalledTimes(2)
       expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+    })
+
+    // A hand holds the left edge down. Only a faint, narrow question number
+    // is newly exposed. The whole-frame comparison does not see this stroke.
+    function heldWorksheet(kind: 'covered' | 'revealed' | 'next', left = 48) {
+      const width = 320, height = 180, data = new Uint8ClampedArray(width * height * 4)
+      for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+        const printed = x >= 46 && x < 290 && (kind === 'next'
+          ? x % 17 < 9 && y % 10 < 5 : x % 13 < 7 && y % 14 < 3)
+        const number = kind === 'revealed' && ((x === left && y >= 34 && y <= 41) || (x === left + 3 && y === 41))
+        const gray = number ? 120 : printed ? 40 : 202
+        data.set(x < 42 ? [199, 151, 119, 255] : [gray, gray, gray, 255], 4 * (y * width + x))
+      }
+      return { width, height, data }
+    }
+
+    it.each(['revealed', 'next'] as const)('rechecks a faint question number on held paper without repeats or an obsolete shot (%s)', async target => {
+      const preview = prepareWarmPreview()
+      const sheets = { covered: heldWorksheet('covered'), revealed: heldWorksheet('revealed'), next: heldWorksheet('next') }
+      let current: keyof typeof sheets = 'covered'
+      readPixels(() => sheets[current])
+      const images = { covered: 'b2xk', revealed: 'bmV3', next: 'cGFnZTI=' }
+      vi.mocked(HTMLCanvasElement.prototype.toDataURL).mockImplementation(() => 'data:image/jpeg;base64,' + images[current])
+      const before = frameMonitor.extractDocumentFrameFeatures(sheets.covered)
+      const after = frameMonitor.extractDocumentFrameFeatures(sheets.revealed)
+      expect(frameMonitor.contentChanged(before.contentFingerprint, after.contentFingerprint, 12)).toBe(false)
+      expect(after.skinRatio).toBeGreaterThan(.1)
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(23_000)
+      expect(preview).toHaveBeenCalledOnce()
+      current = 'revealed'
+      await advance(2500)
+      expect(preview).toHaveBeenCalledOnce()
+      current = target
+      await advance(4500)
+      expect(preview.mock.calls.map(call => call[1])).toEqual([images.covered, images[target]])
+      await advance(23_000)
+      expect(preview).toHaveBeenCalledTimes(2)
+      expect(localApi.runDocumentMonitorOcr).not.toHaveBeenCalled()
+      expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+      expect(voiceCaptureReference('session', 'child').question_reference).toBeNull()
+    })
+
+    it('does not repeatedly capture a moving shadow in the same warm cell as a newly uncovered digit', async () => {
+      const preview = prepareWarmPreview()
+      let sheet = heldWorksheet('covered')
+      const movement = [heldWorksheet('revealed'), heldWorksheet('revealed', 66)]
+      readPixels(() => sheet)
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(23_000)
+      for (let i = 0; i < 16; i++) {
+        sheet = movement[i % 2]
+        await advance(500)
+      }
+      expect(preview).toHaveBeenCalledOnce()
+      await advance(4000)
+      expect(preview).toHaveBeenCalledTimes(2)
+    })
+
+    it('drops a warm reread when the number moves between the settled samples and the shutter', async () => {
+      const preview = prepareWarmPreview()
+      const old = heldWorksheet('covered'), exposed = heldWorksheet('revealed'), moved = heldWorksheet('revealed', 66)
+      let visible = false, moveAtShutter = true, tick = -1
+      readPixels(() => {
+        if (!visible) return old
+        const shutter = tick === Date.now()
+        tick = Date.now()
+        return shutter && moveAtShutter ? moved : exposed
+      })
+      await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active localOcrPreviewPhase="homework_capture" />) })
+      await advance(23_000)
+      visible = true
+      await advance(5000)
+      expect(preview).toHaveBeenCalledOnce()
+      moveAtShutter = false
+      await advance(5000)
+      expect(preview).toHaveBeenCalledTimes(2)
     })
 
     it('retries an empty partial read when the lamp brightens the same writing, then suppresses duplicates', async () => {

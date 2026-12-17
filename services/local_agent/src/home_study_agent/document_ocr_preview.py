@@ -6,6 +6,7 @@ from uuid import uuid4
 from .document_monitoring import DOCUMENT_ANALYSIS_STATES
 from .document_preview_accumulator import build_page_draft, verified_frame
 from .document_text_continuity import attach_text_continuity, stored_observation
+from .document_work_alignment import suggest_work
 from .document_visual_registration import LandmarkCache, METHOD, extract_landmarks, register, register_cache
 from .local_ocr.cache_lifecycle import assert_current, request_digest
 from .repository import utc_now
@@ -209,6 +210,11 @@ class DocumentOcrPreviewService:
                     scope = (row['session_id'], row['child_id'], row['phase'], row['lease_id'], row['monitor_generation'])
                     attach_text_continuity(connection, scope, row['page_token'], row['preview_id'], frame,
                                            draft, row['created_at'], before_rowid=row['capture_order'])
+            if draft:
+                draft.pop('suggested_work', None)
+                match = suggest_work(connection, row['session_id'], row['child_id'], row['preview_id'])
+                if match:
+                    draft['suggested_work'] = match
             result['page_draft'] = draft
         # A lost provider reply or a client restart must still show the result for this exact frame.
         if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_vision_request'").fetchone():
@@ -459,6 +465,12 @@ class DocumentOcrPreviewService:
                  client_action_id, inspection_turn_id, phase, page_token, json.dumps(frame) if frame is not None else None,
                  json.dumps(draft, ensure_ascii=False, allow_nan=False) if draft is not None else None,
                  text, question_count, preview['created_at'], history_reason))
+            if draft and result.get('written_response_candidates'):
+                match = suggest_work(connection, session_id, child_id, preview['preview_id'])
+                if match:
+                    # Generated from the current transaction, never cached as a
+                    # page claim. A later read must verify the originals again.
+                    draft['suggested_work'] = match
             connection.commit()
             if draft and (draft.get('registration') or {}).get('status') == 'conflicting_page':
                 # A confirmed content conflict ends every older candidate's

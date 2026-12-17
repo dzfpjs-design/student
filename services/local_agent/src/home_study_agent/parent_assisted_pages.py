@@ -2,6 +2,7 @@
 import json
 import re
 from uuid import uuid4
+from hashlib import sha256
 
 from .document_text_continuity import attach_text_continuity, stored_observation
 from .mistake_learning_intake import _digest, _now, insert_intake_card
@@ -23,9 +24,14 @@ _FORMAL_PAGES = """WITH formal AS (
            json_extract(a.details_json,'$.local_pipeline.image_sha256') AS image_hash,
            json_extract(a.details_json,'$.monitor_generation') AS generation,
            a.client_action_id, json_extract(a.details_json,'$.monitor_capture_phase') AS phase,
+           json_extract(a.details_json,'$.monitor_lease_digest') AS lease_digest,
+           CASE WHEN json_type(a.details_json,'$.monitor_paper_window') IS NOT NULL
+                THEN coalesce(json_extract(a.details_json,'$.monitor_paper_window.scope'),'') END AS paper_scope,
            json_extract(a.details_json,'$.monitor_frame_sha256') AS monitor_frame
     FROM document_page_revision r JOIN capture_artifact a
       ON a.artifact_id=r.artifact_id AND a.child_id=r.child_id AND a.session_id=r.session_id
+    JOIN daily_session s ON s.session_id=r.session_id AND s.child_id=r.child_id
+    JOIN document_monitor_session m ON m.monitor_id=r.monitor_id AND m.session_id=r.session_id AND m.child_id=r.child_id
     WHERE a.child_id=:child AND a.artifact_type='document_ocr' AND json_valid(a.details_json)
       AND (a.status='completed' OR (:show_warnings AND a.status='quality_warning'
            AND length(trim(a.extracted_text))>0
@@ -42,7 +48,7 @@ def _json(value):
 def _add_review_sections(c, child, session, items):
     # Fetch geometry only for the displayed warnings in this read transaction.
     # Avoid copying all the session's OCR receipts into the pagination sort.
-    wanted = {r['artifact_id']: r for r in items if r.get('review_only')}
+    wanted = {r['artifact_id']: r for r in items if r.get('artifact_id') and r.get('review_only')}
     if not wanted:
         return
     rows = c.execute("""SELECT a.artifact_id,a.details_json
@@ -75,6 +81,124 @@ def _add_review_sections(c, child, session, items):
     flag_numeric_differences(readings)
 
 
+# The source belongs to the original capture transaction, never to whichever
+# camera happens to be attached when a parent opens a past homework page.
+_PREVIEW_RECEIPT_JOIN = """FROM document_ocr_preview p
+    JOIN daily_session s ON s.session_id=p.session_id AND s.child_id=p.child_id
+    LEFT JOIN ocr_job j ON j.request_id='document-preview:'||p.client_action_id
+        AND j.child_id=p.child_id AND j.session_id=p.session_id
+        AND j.image_hash=p.frame_sha256 AND j.monitor_generation=p.monitor_generation
+        AND j.parent_artifact_id IS NULL AND j.artifact_id IS NULL AND j.publication_started=0
+        AND j.owner_epoch=(SELECT epoch FROM ocr_cache_epoch WHERE singleton=1) AND j.owner_key!='isolated'
+        AND j.status='completed' AND json_valid(j.result_json) AND p.history_reason IS NULL """
+_PREVIEW_RECEIPT = _PREVIEW_RECEIPT_JOIN + "WHERE p.child_id=? AND p.session_id=? AND p.preview_id=?"
+
+
+def _owned_receipt(row, preview=False):
+    # Match local_ocr.cache_lifecycle.resolve_owner without requiring a live
+    # session. A parent must be able to review finished homework on another day.
+    fields = {key: row[key] for key in ('child_id', 'session_id', 'owner_epoch', 'monitor_generation')}
+    fields['parent_artifact_id'] = None
+    if preview:
+        fields['preview_lease_id'] = row['lease_id']
+        signature = row['frame_signature']
+        if signature is not None and signature != row['frame_sha256']:
+            return False
+        # Before phases were recorded the homework signature was unqualified.
+        if row['inspection_turn_id'] is not None or row['phase'] not in (None, 'homework_capture'):
+            signature = sha256(json.dumps([signature, row['inspection_turn_id'], row['phase']]).encode()).hexdigest()
+        if row['page_token'] is not None:
+            signature = sha256(json.dumps([signature, row['page_token']]).encode()).hexdigest()
+        if signature is not None:
+            fields['preview_signature'] = signature
+    return sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest() == row['owner_key']
+
+
+def _check_retained(c, request_id):
+    from .local_ocr.cache_lifecycle import OcrSourceInvalid, reject_deleted
+    try:
+        reject_deleted(c, request_id)
+    except OcrSourceInvalid as exc:
+        raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH') from exc
+
+
+def _preview_source(c, child, session, pid):
+    row = c.execute('SELECT p.*,j.result_json,j.owner_epoch,j.owner_key ' + _PREVIEW_RECEIPT,
+                    (child, session, pid)).fetchone()
+    if not row:
+        raise AssistedPageError('ASSISTED_PAGE_SOURCE_NOT_FOUND')
+    _check_retained(c, 'document-preview:' + row['client_action_id'])
+    return row, _preview_result(row)
+
+
+def _preview_result(row):
+    if not row['result_json'] or not _owned_receipt(row, preview=True):
+        raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
+    result = _source_result(row)
+    if '\n'.join(line['text'] for line in result['lines'] if line['text'].strip()) != row['text']:
+        raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
+    return result
+
+
+def _source_result(row):
+    result = json.loads(row['result_json'])
+    if (not isinstance(result, dict) or not isinstance(result.get('lines'), list)
+            or not isinstance(result.get('question_blocks'), list)
+            or any(not isinstance(block, dict) for block in result['question_blocks'])
+            or any(not isinstance(line, dict) or not isinstance(line.get('text'), str) for line in result['lines'])):
+        raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
+    return result
+
+
+_FORMAL_JOB = """JOIN ocr_job j ON j.request_id='pipeline:'||f.client_action_id
+    AND j.artifact_id=f.artifact_id AND j.child_id=f.child_id AND j.session_id=f.session_id
+    AND j.parent_artifact_id IS NULL AND j.publication_started=1 AND j.status='completed'
+    AND j.owner_epoch=(SELECT epoch FROM ocr_cache_epoch WHERE singleton=1) AND j.owner_key!='isolated'
+    AND j.monitor_generation IS f.generation AND j.image_hash=f.image_hash AND json_valid(j.result_json)
+    AND (f.monitor_frame IS NULL OR f.monitor_frame=f.image_hash) """
+
+
+def _formal_source(c, child, session, artifact, *, read_only_warning=False):
+    row = c.execute(_FORMAL_PAGES + """SELECT f.*,j.result_json,j.monitor_generation,j.owner_epoch,j.owner_key
+                    FROM formal f """ + _FORMAL_JOB +
+                    'WHERE f.artifact_id=:artifact AND f.session_id=:session',
+                    {'child': child, 'session': session, 'artifact': artifact, 'show_warnings': read_only_warning}).fetchone()
+    if not row:
+        raise AssistedPageError('ASSISTED_PAGE_SOURCE_NOT_FOUND')
+    _check_retained(c, 'pipeline:' + row['client_action_id'])
+    if not _owned_receipt(row):
+        raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
+    return row, _source_result(row)
+
+
+def _unverified_reason(c, child, session, row):
+    request = ('pipeline:' if row['artifact_id'] else 'document-preview:') + row['client_action_id']
+    isolated = c.execute("""SELECT 1 FROM ocr_job WHERE request_id=? AND child_id=? AND session_id=?
+        AND status='quarantined' AND error_code='OCR_RESTORE_QUARANTINED'""", (request, child, session)).fetchone()
+    return 'quarantined' if isolated else 'source_unverified'
+
+
+def _same_paper_window(lease_digest, paper_scope, preview):
+    from .document_work_alignment import _window_scope
+    if lease_digest is not None and (not preview['lease_id'] or lease_digest != sha256(preview['lease_id'].encode()).hexdigest()):
+        return False
+    # Only captures predating paper windows may use the legacy pixel/lease
+    # match. A present but incomplete window must not silently downgrade.
+    if paper_scope is None:
+        return True
+    return bool(preview['page_token']) and paper_scope == _window_scope(
+        preview['session_id'], preview['child_id'], preview['monitor_generation'],
+        preview['lease_id'], preview['page_token'])
+
+
+def _same_capture(formal, preview):
+    return (preview['frame_sha256'] == formal['image_hash']
+            and preview['monitor_generation'] == formal['generation']
+            and preview['phase'] == formal['phase']
+            and formal['monitor_frame'] == formal['image_hash']
+            and _same_paper_window(formal['lease_digest'], formal['paper_scope'], preview))
+
+
 def _anchor(row):
     draft = json.loads(row['page_draft_json'] or '{}')
     anchor = draft.get('anchor_preview_id')
@@ -98,7 +222,14 @@ def _child(c, child):
 
 def _suggest_complementary_previews(c, child, session, items):
     """Re-evaluate adjacent scans, including pre-upgrade captures. No transitive selections."""
-    visible = {item['preview_id']: item for item in items if 'preview_id' in item}
+    from .document_work_alignment import formal_suggestion, suggest_work
+    visible = {item['preview_id']: item for item in items if 'preview_id' in item and not item.get('review_only')}
+    if visible:
+        for item in items:
+            if item.get('artifact_id') and not item.get('history_reason'):
+                match = formal_suggestion(c, child, session, item['artifact_id'])
+                if match and set(match['source_preview_ids']) <= visible.keys():
+                    item['suggested_work'] = match
     if len(visible) < 2:
         return
     rows = c.execute("""SELECT rowid AS capture_order, preview_id, phase, lease_id, monitor_generation, page_token,
@@ -108,6 +239,9 @@ def _suggest_complementary_previews(c, child, session, items):
         (session, child, _json(list(visible))))
     for row in rows:
         pid = row['preview_id']
+        match = suggest_work(c, session, child, pid)
+        if match and set(match['source_preview_ids']) <= visible.keys():
+            visible[pid]['suggested_work'] = match
         frame = stored_observation(row['geometry_json'], row['frame_sha256'])
         draft = json.loads(row['page_draft_json'] or '{}')
         if not draft:
@@ -171,76 +305,93 @@ class ParentAssistedPages:
             rows = c.execute(_FORMAL_PAGES + """
                 SELECT p.preview_id AS id,p.created_at,p.text,p.question_count,p.page_draft_json,
                        p.frame_sha256,p.preview_id,NULL AS artifact_id,
-                       p.phase,p.client_action_id,p.monitor_generation,0 AS review_only
-                FROM document_ocr_preview p WHERE p.child_id=:child AND p.session_id=:session
+                       p.phase,p.client_action_id,p.monitor_generation,p.history_reason IS NOT NULL AS review_only,p.history_reason
+                FROM document_ocr_preview p JOIN daily_session s ON s.session_id=p.session_id AND s.child_id=p.child_id
+                WHERE p.child_id=:child AND p.session_id=:session
                 UNION ALL
                 SELECT f.artifact_id,f.created_at,
                        CASE WHEN f.review_only THEN f.extracted_text ELSE substr(f.extracted_text,1,500) END,NULL,NULL,
                        CASE WHEN NOT f.review_only AND f.monitor_frame=f.image_hash THEN f.image_hash END,NULL,f.artifact_id,
-                       f.phase,f.client_action_id,f.generation,f.review_only
+                       f.phase,f.client_action_id,f.generation,f.review_only,NULL
                 FROM formal f WHERE :include_published AND f.session_id=:session
                 ORDER BY created_at DESC,id LIMIT 21 OFFSET :offset""", params).fetchall()
-            items = []
+            items, selectable, geometry = [], [], []
             for row in rows[:20]:
                 item = {k: row[k] for k in ('created_at', 'text', 'question_count')}
                 if row['artifact_id']:
                     item['artifact_id'] = row['artifact_id']
-                    if row['review_only']:
-                        item['review_only'] = True
                 else:
                     item.update(preview_id=row['preview_id'], anchor_id=_anchor(row))
+                if row['review_only']:
+                    item['review_only'] = True
+                    if row['preview_id']:
+                        origin = row['history_reason']
+                        item['history_reason'] = origin if origin in ('fixed_flicker', 'interrupted') else 'source_unverified'
+                else:
+                    # Resolve only the visible slice. A restored, archived or
+                    # mismatched receipt is readable but not selectable.
+                    try:
+                        if row['artifact_id']:
+                            _formal_source(c, child, session, row['artifact_id'])
+                        else:
+                            _preview_source(c, child, session, row['preview_id'])
+                    except AssistedPageError:
+                        item.update(review_only=True, history_reason=_unverified_reason(c, child, session, row))
+                    else:
+                        selectable.append(item)
+                        geometry.append(row)
                 items.append(item)
             _add_review_sections(c, child, session, items)
             _suggest_complementary_previews(c, child, session, items)
-            add_page_geometry(c, child, session, rows[:20], items, vision)
+            add_page_geometry(c, child, session, geometry, selectable, vision)
             return {'items': items, 'has_more': len(rows) > 20}
 
     @staticmethod
     def _matching_formal(c, child, session, ids):
-        rows = c.execute(_FORMAL_PAGES + """SELECT DISTINCT f.artifact_id FROM formal f
+        rows = c.execute(_FORMAL_PAGES + """SELECT DISTINCT f.artifact_id,f.lease_digest,f.paper_scope,p.lease_id,p.page_token,
+            j.child_id,j.session_id,j.monitor_generation,j.owner_epoch,j.owner_key FROM formal f """ + _FORMAL_JOB + """
             JOIN document_ocr_preview p ON p.session_id=f.session_id AND p.child_id=f.child_id
-            AND p.frame_sha256=f.image_hash AND p.monitor_generation=f.generation
-            WHERE f.session_id=:session AND p.preview_id IN (SELECT value FROM json_each(:ids))
-            LIMIT 2""", {'child': child, 'session': session, 'ids': _json(ids), 'show_warnings': False}).fetchall()
-        return rows[0][0] if len(rows) == 1 else None
+            AND p.frame_sha256=f.image_hash AND p.monitor_generation=f.generation AND p.history_reason IS NULL
+            AND p.phase=f.phase AND f.monitor_frame=f.image_hash
+            WHERE f.session_id=:session AND p.preview_id IN (SELECT value FROM json_each(:ids))""",
+            {'child': child, 'session': session, 'ids': _json(ids), 'show_warnings': False})
+        matches = {r['artifact_id'] for r in rows
+                   if _same_paper_window(r['lease_digest'], r['paper_scope'], r) and _owned_receipt(r)}
+        if len(matches) != 1:
+            return None
+        artifact = next(iter(matches))
+        try:
+            _formal_source(c, child, session, artifact)
+        except AssistedPageError:
+            # A damaged sibling must not invalidate the parent's own verified preview.
+            return None
+        return artifact
 
     @staticmethod
     def _sources(c, child, session, preview_ids, artifact, confirmed):
-        sources, scopes, shas = [], set(), set()
+        sources, scopes, previews = [], set(), []
         for pid in preview_ids:
-            row = c.execute("""SELECT p.*,j.result_json FROM document_ocr_preview p LEFT JOIN ocr_job j
-                ON j.request_id='document-preview:'||p.client_action_id AND j.child_id=p.child_id
-                AND j.session_id=p.session_id AND j.image_hash=p.frame_sha256 AND j.monitor_generation=p.monitor_generation
-                AND j.status='completed' WHERE p.child_id=? AND p.session_id=? AND p.preview_id=?""",
-                            (child, session, pid)).fetchone()
-            if not row:
-                raise AssistedPageError('ASSISTED_PAGE_SOURCE_NOT_FOUND')
+            row, result = _preview_source(c, child, session, pid)
             scopes.add(_scope(row))
-            shas.add(row['frame_sha256'])
+            previews.append(row)
             sources.append({'source_id': pid, 'source_kind': 'preview', 'frame_sha256': row['frame_sha256'],
-                            'result': json.loads(row['result_json'] or '{}')})
+                            'result': result})
         if len(scopes) > 1:
             capture_scopes = {scope[:-1] for scope in scopes}
             if not confirmed or len(capture_scopes) != 1 or not next(iter(capture_scopes))[-1]:
                 raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
         if artifact:
-            row = c.execute("""SELECT details_json FROM capture_artifact WHERE child_id=? AND session_id=?
-                             AND artifact_id=? AND artifact_type='document_ocr' AND status='completed'""",
-                            (child, session, artifact)).fetchone()
-            if not row:
-                raise AssistedPageError('ASSISTED_PAGE_SOURCE_NOT_FOUND')
-            details = json.loads(row[0])
-            pipe = details.get('local_pipeline') or {}
-            sha = pipe.get('image_sha256')
-            if details.get('monitor_capture_kind') == 'multiframe_candidate' or (shas and sha not in shas):
-                raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
-            # The artifact summary omits individual OCR lines. Accept those
-            # only from the completed job bound to this exact artifact and image.
-            job = c.execute("""SELECT result_json FROM ocr_job WHERE artifact_id=? AND child_id=? AND session_id=?
-                            AND image_hash=? AND status='completed' AND result_json IS NOT NULL LIMIT 1""",
-                            (artifact, child, session, sha)).fetchone()
+            row, result = _formal_source(c, child, session, artifact)
+            if previews and not any(_same_capture(row, preview) for preview in previews):
+                # Distinct camera frames remain distinct evidence. Only the
+                # exact proposed group with an explicit parent confirmation
+                # may accompany a differently encoded formal frame.
+                from .document_work_alignment import formal_suggestion
+                match = formal_suggestion(c, child, session, artifact) if confirmed is True else None
+                if not match or sorted(preview_ids) != sorted(match['source_preview_ids']):
+                    raise AssistedPageError('ASSISTED_PAGE_SOURCE_MISMATCH')
             sources.append({'source_id': artifact, 'artifact_id': artifact,
-                           'source_kind': 'artifact', 'frame_sha256': sha, 'result': json.loads(job[0]) if job else pipe})
+                           'source_kind': 'artifact', 'frame_sha256': row['image_hash'], 'result': result})
         if not sources:
             raise AssistedPageError('ASSISTED_PAGE_SOURCE_REQUIRED')
         keys = {_digest(scope) for scope in scopes}
@@ -277,6 +428,12 @@ class ParentAssistedPages:
                               (page_id, child)).fetchone()
             if saved:
                 readings = {key: json.loads(saved[key]) for key in saved.keys()}
+                from .document_printed_history import full_recapture_target
+                target = full_recapture_target(
+                    {**readings, 'questions': questions, 'pending': json.loads(row['pending'])},
+                    row['expected_count'], json.loads(row['expected_numbers']))
+                if target and target[0]['region_source_id'] in {s['source_id'] for s in sources}:
+                    target[0]['full_recapture'] = target[1]
                 add_paper_vision_readings(c, child, row['session_id'], ids, row['artifact_id'], readings)
                 for work in readings['written_response_candidates']:
                     work.pop('additional_regions', None)
@@ -340,11 +497,11 @@ class ParentAssistedPages:
             provenance = {k: question[k] for k in (
                 'source_ids', 'region_source_id', 'region', 'worksheet_ref', 'corroborating_preview_ids', 'selected_text_spans', 'printed_recapture_partial_id') if question.get(k) is not None}
             current = c.execute("""SELECT m.prompt_summary,q.slot,q.mistake_id FROM parent_assisted_page_question q
-                JOIN mistake_learning_card m USING(mistake_id) WHERE q.page_id=? AND q.child_id=? AND
+                JOIN mistake_learning_card m ON m.mistake_id=q.mistake_id AND m.child_id=q.child_id WHERE q.page_id=? AND q.child_id=? AND
                 (q.slot=? OR (q.section=? AND q.number=?))""", (page_id, child, slot, section, number)).fetchone()
             if not current and number is not None:
                 current = c.execute("""SELECT m.prompt_summary,q.slot,q.mistake_id FROM parent_assisted_page_question q
-                    JOIN mistake_learning_card m USING(mistake_id) WHERE q.page_id=? AND q.child_id=?
+                    JOIN mistake_learning_card m ON m.mistake_id=q.mistake_id AND m.child_id=q.child_id WHERE q.page_id=? AND q.child_id=?
                     AND q.section=? AND q.number IS NULL AND m.prompt_summary=?""", (page_id, child, section, text)).fetchone()
             if current:
                 if ' '.join(current[0].split()) != ' '.join(text.split()):
@@ -377,17 +534,14 @@ class ParentAssistedPages:
             saved = {request['partial_id']: current or request}
         for piece, link in saved.items():
             required = bool(request and request['partial_id'] == piece)
-            preview = c.execute("""SELECT p.frame_sha256,p.phase,j.result_json,
-                julianday(p.created_at)>julianday(?) AS captured_after_registration
-                FROM document_ocr_preview p JOIN ocr_job j ON j.request_id='document-preview:'||p.client_action_id
-                    AND j.image_hash=p.frame_sha256 AND j.status='completed' AND j.child_id=p.child_id
-                    AND j.session_id=p.session_id AND j.monitor_generation=p.monitor_generation
-                WHERE p.preview_id=? AND p.child_id=? AND p.session_id=?""",
-                (page['created_at'],link['preview_id'],child,link['source_session_id'])).fetchone()
-            if not preview:
+            try:
+                preview, result = _preview_source(c, child, link['source_session_id'], link['preview_id'])
+            except AssistedPageError:
                 if required:
-                    raise AssistedPageError('ASSISTED_PAGE_SOURCE_NOT_FOUND')
+                    raise
                 continue
+            captured_later = c.execute('SELECT julianday(?)>julianday(?)',
+                                       (preview['created_at'], page['created_at'])).fetchone()[0]
             # Previously viewed images from the old capture cannot be relabelled
             # as a fresh close-up, even when copied into a later session.
             reused = c.execute("""SELECT 1 FROM document_ocr_preview WHERE frame_sha256=? AND child_id=?
@@ -395,10 +549,10 @@ class ParentAssistedPages:
                     (preview['frame_sha256'],child,page['created_at'])).fetchone()
             distinct = (not reused and all(s['frame_sha256'] != preview['frame_sha256'] for s in original_sources))
             accepted = False
-            if (distinct and preview['phase'] == 'homework_capture' and preview['captured_after_registration']
-                    and preview['result_json'] and link.get('frame_sha256', preview['frame_sha256']) == preview['frame_sha256']):
+            if (distinct and preview['phase'] == 'homework_capture' and captured_later
+                    and link.get('frame_sha256', preview['frame_sha256']) == preview['frame_sha256']):
                 source = {'source_id': link['preview_id'], 'frame_sha256': preview['frame_sha256'],
-                          'result': json.loads(preview['result_json'])}
+                          'result': result}
                 accepted = apply_targeted_printed_recapture(inventory, piece, source, original_sources, count, numbers)
             if required:
                 if not accepted:
@@ -418,15 +572,23 @@ class ParentAssistedPages:
         if not ids and artifact and inventory['partial_questions']:
             # A published OCR artifact can refer to a frame also captured as a preview.
             # The history reader rejects ambiguous scopes if those pixels were seen in several.
-            history_seeds = [r[0] for r in c.execute("""SELECT preview_id FROM document_ocr_preview
-                WHERE child_id=? AND session_id=? AND frame_sha256=?""",
-                (child, session, sources[0]['frame_sha256']))]
+            seeds = c.execute(_FORMAL_PAGES + """SELECT p.preview_id,p.lease_id,p.page_token,p.session_id,
+                p.child_id,p.monitor_generation,f.lease_digest,f.paper_scope FROM formal f
+                JOIN document_ocr_preview p ON p.child_id=f.child_id AND p.session_id=f.session_id
+                  AND p.frame_sha256=f.image_hash AND p.monitor_generation=f.generation
+                  AND p.phase=f.phase AND f.monitor_frame=f.image_hash AND p.history_reason IS NULL
+                WHERE f.artifact_id=:artifact AND f.session_id=:session""",
+                {'child': child, 'session': session, 'artifact': artifact, 'show_warnings': False})
+            history_seeds = [r['preview_id'] for r in seeds
+                             if _same_paper_window(r['lease_digest'], r['paper_scope'], r)]
             aliases[artifact] = history_seeds
         elif artifact:
             artifact_sha = next(s['frame_sha256'] for s in sources if s['source_kind'] == 'artifact')
             aliases[artifact] = [s['source_id'] for s in sources if s['source_kind'] == 'preview' and s['frame_sha256'] == artifact_sha]
         recover_missing_printed_questions(c, child, session, history_seeds, inventory, count, numbers, source_aliases=aliases,
                                          selected_sources=sources, parent_confirmed=confirmed is True)
+        # _history_sources validates the complete run in this same transaction,
+        # including its unselected anchors and intervening revoked previews.
         return inventory
 
     def recapture(self, child, page_id, req, guard):
@@ -449,10 +611,13 @@ class ParentAssistedPages:
                     raise AssistedPageError('ASSISTED_PAGE_ACTION_CONFLICT')
                 return self._view(c, child, page_id)
             old = self._view(c, child, page_id, include_readings=False)
-            admitted = c.execute("""SELECT preview_id,source_session_id FROM parent_assisted_page_printed_recapture
+            admitted = c.execute("""SELECT preview_id,source_session_id,frame_sha256 FROM parent_assisted_page_printed_recapture
                 WHERE child_id=? AND page_id=? AND partial_id=?""",(child,page_id,req['partial_id'])).fetchone()
-            if admitted and dict(admitted) == {k:req[k] for k in admitted.keys()} and any(
+            if admitted and all(admitted[k] == req[k] for k in ('preview_id', 'source_session_id')) and any(
                     q.get('printed_recapture_partial_id') == req['partial_id'] for q in old['questions']):
+                preview, _ = _preview_source(c, child, admitted['source_session_id'], admitted['preview_id'])
+                if preview['frame_sha256'] != admitted['frame_sha256']:
+                    raise AssistedPageError('ASSISTED_PAGE_RECAPTURE_UNCONFIRMED')
                 c.execute('INSERT INTO parent_assisted_page_action VALUES(?,?,?,?)',(action,child,page_id,signature))
                 guard()
                 result = self._view(c, child, page_id)
@@ -461,9 +626,20 @@ class ParentAssistedPages:
             reading = c.execute('SELECT partial_questions FROM parent_assisted_page_reading WHERE child_id=? AND page_id=?',
                                 (child,page_id)).fetchone()
             parts = json.loads(reading[0]) if reading else []
-            def claim(rows):
-                return next((p.get('possible_printed_reading') for p in rows if p['partial_id'] == req['partial_id']), None)
-            previous = claim(parts)
+            def claim(inventory):
+                from .document_printed_history import full_recapture_target
+                part = next((p for p in inventory['partial_questions'] if p['partial_id'] == req['partial_id']), None)
+                if part is None:
+                    return None
+                reading = part.get('possible_printed_reading')
+                if reading:
+                    return ('history', reading['number'], reading['question_text'], reading['source_ids'])
+                target = full_recapture_target(inventory, old['expected_count'], old['expected_question_numbers'])
+                if target and target[0] is part:
+                    return ('whole', target[1]['expected_number'], part['observed_text'], part['region_source_id'],
+                            part['region'], part.get('section'), part['source_ids'])
+                return None
+            previous = claim({**old, 'partial_questions':parts})
             if not previous:
                 raise AssistedPageError('ASSISTED_PAGE_RECAPTURE_UNCONFIRMED')
             ids, artifact = old['preview_ids'], old['artifact_id']
@@ -472,12 +648,10 @@ class ParentAssistedPages:
             # Revalidate the historical transcription before projecting anything into the notebook.
             # Changes in the recognizer may affect other slots; this one-question action must never edit them.
             fresh = self._inventory(c,child,old['session_id'],ids,artifact,sources,count,numbers,confirmed)
-            verified = claim(fresh['partial_questions'])
-            if not verified or any(previous.get(k) != verified[k] for k in ('number','question_text','source_ids')):
+            if previous != claim(fresh):
                 raise AssistedPageError('ASSISTED_PAGE_RECAPTURE_UNCONFIRMED')
-            for part in parts:
-                if part['partial_id'] == req['partial_id']:
-                    part['possible_printed_reading'] = verified
+            verified = next(p for p in fresh['partial_questions'] if p['partial_id'] == req['partial_id'])
+            parts = [verified if p['partial_id'] == req['partial_id'] else p for p in parts]
             inventory = {**old, 'partial_questions': parts}
             self._apply_recaptures(c, child, page, sources, inventory, count, numbers, req)
             added = inventory['questions'][-1]

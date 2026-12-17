@@ -23,7 +23,7 @@ from ..document_lighting import (compensate_lighting, dark_surround_evidence, es
 
 from .resource_budget import CpuResourceQueue
 from .formula_recognition import FormulaRecognitionProvider
-from .arithmetic_ink import reread_operator_ink
+from .arithmetic_ink import reread_operator_ink, valid_operator_reading
 from .arithmetic_region import reread_arithmetic_region
 from .faint_ink import complementary_lines, contrast_view, covered, faint_ink_centers
 from .formula_worker import run_formula_provider_isolated
@@ -47,7 +47,7 @@ FORMULA_PROVIDER_COOLDOWN_SECONDS = 60.0
 # No locally configured provider is presently eligible to auto-apply a LaTeX
 # prediction; every formula candidate remains an editable review item.
 FORMULA_AUTO_ACCEPT_ENABLED = False
-OCR_PIPELINE_VERSION = 27
+OCR_PIPELINE_VERSION = 28
 
 
 def _incomplete_reread(reading: dict) -> bool:
@@ -556,6 +556,13 @@ class LocalOcrService:
             quality['issues'].append('formula_review_required')
             quality['passed'] = False
         review_reasons = boundary_reasons + (["correction_marks_require_review"] if correction_candidates else [])
+        # A disputed sign warrants review, but does not by itself invalidate
+        # the location of this line under the printed question.
+        if any((isinstance(line.get('operator_reread'), dict)
+                and line['operator_reread'].get('review_required') is True)
+               or ('ink_reading' in line and valid_operator_reading(line['text'], line['ink_reading']))
+               for line in lines):
+            review_reasons.append('disputed_arithmetic_operator')
         if _incomplete_reread(local_arithmetic):
             review_reasons.append('arithmetic_reread_incomplete')
         return {"pipeline_version": OCR_PIPELINE_VERSION, "text_geometry": text_geometry,
