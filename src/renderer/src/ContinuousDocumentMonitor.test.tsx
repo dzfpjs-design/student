@@ -2539,6 +2539,67 @@ describe('continuous document monitor device lifecycle', () => {
       expect(onSaved).toHaveBeenCalledOnce()
     })
 
+    it.each(['settled', 'settling', 'new ink', 'hand', 'turned', 'never settles'] as const)(
+      'checks the actual shutter image again after a slow automatic read with speckles (%s)', async kind => {
+        prepareWarmPreview()
+        const pixels = new Uint8Array(320 * 180).fill(146)
+        for (let y = 10; y < 170; y += 20) for (let x = 20; x < 300; x += 30) {
+          pixels.fill(62, y * 320 + x, y * 320 + x + 8)
+        }
+        const page = { ...features, skinRatio: .046, paperRatio: .55, contentFingerprint: { width: 320, height: 180, pixels } }
+        const speckled = pixels.slice()
+        for (const index of [8014, 14524, 22915, 32082, 38002, 41706]) speckled[index] -= 27
+        const noise = { ...page, contentFingerprint: { ...page.contentFingerprint, pixels: speckled } }
+        const edited = speckled.slice()
+        for (const index of [20324,20325,20644,20645]) edited[index] -= 32
+        features = page
+        vi.mocked(localApi.recordDocumentMonitorRevision).mockResolvedValue({
+          ...saved, session_id: 'session', child_id: 'child', observation_counts_verified: true
+        })
+        const ocr = deferred<typeof artifact>()
+        vi.mocked(localApi.runDocumentMonitorOcr).mockReturnValueOnce(ocr.promise)
+        const published = vi.fn()
+        await act(async () => { render(<ContinuousDocumentMonitor sessionId="session" childId="child" active
+          localOcrPreviewPhase="homework_capture" onSavedRevision={published} />) })
+        await advance(2000)
+        expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledOnce()
+        await advance(14500)
+        features = kind === 'hand' ? { ...page, skinRatio: .15 }
+          : kind === 'turned' ? { ...page, fingerprint: new Uint8Array(48).fill(177) }
+          : kind === 'new ink' ? { ...page, contentFingerprint: { ...page.contentFingerprint, pixels: edited } } : noise
+        await advance(500)
+        if (kind !== 'never settles') features = page
+        await advance(kind === 'settling' ? 1000 : 9500)
+        await act(async () => { ocr.resolve(artifact) })
+        if (kind === 'settling') {
+          expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+          await advance(2500)
+        }
+        if (kind === 'never settles') await advance(5100)
+        if (kind === 'settled' || kind === 'settling') {
+          expect(localApi.archiveInterruptedDocument).not.toHaveBeenCalled()
+          expect(localApi.recordDocumentMonitorRevision).toHaveBeenCalledExactlyOnceWith(
+            'session', artifact.artifact_id, frameMonitor.fingerprintSignature(page.fingerprint))
+        } else {
+          expect(localApi.recordDocumentMonitorRevision).not.toHaveBeenCalled()
+          expect(localApi.archiveInterruptedDocument).toHaveBeenCalledOnce()
+        }
+        expect(published).not.toHaveBeenCalled()
+        expect(voiceCaptureReference('session', 'child').question_reference).toBeNull()
+        if (kind === 'settled') {
+          const resolve = vi.fn()
+          const next = deferred<typeof artifact>()
+          vi.mocked(localApi.runDocumentMonitorOcr).mockReturnValueOnce(next.promise)
+          await act(async () => { window.dispatchEvent(new CustomEvent('hsc-document-monitor-voice-action', {
+            cancelable: true, detail: { sessionId: 'session', action: 'inspect', resolve }
+          })) })
+          await advance(1000)
+          expect(localApi.runDocumentMonitorOcr).toHaveBeenCalledTimes(2)
+          expect(resolve).not.toHaveBeenCalled()
+          expect(voiceCaptureReference('session', 'child').question_reference).toBeNull()
+        }
+      })
+
     it('gives a new preview a bounded turn when successive full readings become history', async () => {
       const preview = prepareWarmPreview()
       features = { ...features, skinRatio: .01, paperRatio: .72 }

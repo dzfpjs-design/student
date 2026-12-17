@@ -159,7 +159,7 @@ def local_books(c, child_id, begin, end, tables, known, *, session_ids=None):
     return list(books.values())
 
 
-def _repeated_topics(c, child, session, begin, formal):
+def _repeated_topics(c, child, session, begin, formal, *, preview_ids=None):
     """Require three distinct, adjacent and verified captures for category statistics.
 
     This is not page identity. Never promote a preview into a revision or use
@@ -186,10 +186,54 @@ def _repeated_topics(c, child, session, begin, formal):
         item['topics'] = list(dict.fromkeys(item['topics']+terms))[:6]
         proofs = evidence.setdefault(key, {})
         for src in (earliest,first,next_row):
+            if preview_ids is not None:
+                # The same image can recur under another receipt. Bind every
+                # supporting receipt, but count distinct frames only.
+                preview_ids.add(src['preview_id'])
             proofs[src['frame_sha256']] = [src['preview_id'], src['lease_id'], src['monitor_generation'],
                 src['page_token'],src['created_at'],sha256(src['text'].encode()).hexdigest()]
         item['observations'] = len(proofs)
     return list(books.values()), list(evidence.values())
+
+
+def daily_reading_topics(c, child, day, formal):
+    """Build the observation draft by capture day, independently of session completion.
+
+    A session's formal report owns its original day. Never route a pending
+    formal report's topics around approval via the separate observation draft.
+    """
+    tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not _can_read(c, tables) or not {'daily_report', 'deletion_job'} <= tables:
+        return {}
+    if c.execute("SELECT 1 FROM deletion_job WHERE child_id=? AND status!='completed' LIMIT 1", (child,)).fetchone():
+        return {}
+    begin = datetime.fromisoformat(day + 'T00:00:00+08:00')
+    sessions = c.execute("""
+        SELECT DISTINCT p.session_id FROM document_ocr_preview p
+        WHERE p.child_id=? AND julianday(p.created_at)>=julianday(?) AND julianday(p.created_at)<julianday(?)
+          AND NOT EXISTS (SELECT 1 FROM daily_report d WHERE d.child_id=p.child_id
+            AND d.session_id=p.session_id AND (d.report_date=? OR d.report_date IS NULL))
+        ORDER BY p.session_id
+    """, (child, begin.isoformat(), (begin + timedelta(days=1)).isoformat(), day))
+    books, previews, proof = {}, set(), []
+    for (session,) in sessions:
+        if not session:
+            continue
+        labels, bindings = _repeated_topics(c, child, session, begin, formal, preview_ids=previews)
+        for book, sources in zip(labels, bindings):
+            key = _key(book)
+            item, frames = books.setdefault(key, (book, set()))
+            item['topics'] = list(dict.fromkeys(item['topics'] + book['topics']))[:6]
+            frames.update(sources)
+            item['observations'] = len(frames)
+            item['observed_at'] = min(item['observed_at'], book['observed_at'],
+                                      key=lambda t: datetime.fromisoformat(t.replace('Z', '+00:00')))
+            proof.append((session, sources))
+    if not books:
+        return {}
+    version = sha256(json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return {'items': [item for item, _ in books.values()], 'preview_ids': sorted(previews),
+            'source_version': version}
 
 
 def report_textbooks(connection, child_id, session_id):

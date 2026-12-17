@@ -44,12 +44,17 @@ def schema_valid(c):
 
 
 def _projection(connection, child_id, day):
+    from .textbook_observation import daily_reading_topics
     view = _RuntimeTransactionDatabase(connection)
-    return {'version': 'daily_observation_v1',
-            'visual': project_daily_visual_evidence(view, child_id, day),
-            'timing': daily_page_observation(view, child_id, day),
-            'task_time': project_recorded_task_time(connection, child_id, day),
-            'samples': project_daily_observation(connection, child_id, day, include_all_source_ids=True)}
+    visual = project_daily_visual_evidence(view, child_id, day)
+    result = {'version': 'daily_observation_v1', 'visual': visual,
+              'timing': daily_page_observation(view, child_id, day),
+              'task_time': project_recorded_task_time(connection, child_id, day),
+              'samples': project_daily_observation(connection, child_id, day, include_all_source_ids=True)}
+    readings = daily_reading_topics(connection, child_id, day, visual.get('textbooks', []))
+    if readings:
+        result['day_topics'] = readings
+    return result
 
 
 def _source_digest(source):
@@ -256,8 +261,13 @@ class DailyReportObservationService:
                         if row and row['recipient_id'] != recipient['recipient_id']:
                             status = 'blocked'
                         elif row:
-                            if source is None: source = _source(c, child_id, day)
+                            if source is None:
+                                projection = _projection(c, child_id, day)
+                                source = _source_digest(projection)
                             status = 'prepared' if source == (row['fingerprint'],row['source_ids_json']) else 'source_changed'
+                            if status == 'prepared':
+                                item['textbooks'] = (projection['visual'].get('textbooks', [])
+                                                     + projection.get('day_topics', {}).get('items', []))
                             item['source_id'] = row['source_id']
                         else:
                             status = 'not_prepared'

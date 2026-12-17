@@ -3,7 +3,7 @@ import { useId, useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { FileScan, Pause, Play, RotateCw } from 'lucide-react'
 import { ApiError, localApi } from './api'
 import { recoverDocumentOperations } from './documentOperationRecovery'
-import { DocumentFrameMonitor, PAGE_MOVEMENT_THRESHOLD, contentChanged, documentFrameDiagnosticBands, extractDocumentFrameFeatures, fingerprintSignature, type DocumentFrameDecision, type DocumentFrameFeatures } from './documentFrameMonitor'
+import { DocumentFrameMonitor, PendingPaperMatch, PAGE_MOVEMENT_THRESHOLD, contentChanged, documentFrameDiagnosticBands, extractDocumentFrameFeatures, fingerprintSignature, type DocumentFrameDecision, type DocumentFrameFeatures } from './documentFrameMonitor'
 import { configureDocumentCameraAutofocus, mediaDeviceFailure, mediaDeviceRegistration, openDocumentCameraStream, resolveBoundVideoDevice } from './mediaDevices'
 import type { DocumentMonitorState, DocumentMonitorStatus, DocumentOcrPreviewPhase, DocumentPageRevision } from './types'
 import { paperReceipt, PaperReadReceipt } from './PaperReadReceipt'
@@ -172,7 +172,7 @@ export function ContinuousDocumentMonitor({
   const monitorRef = useRef(new DocumentFrameMonitor())
   const processingRef = useRef(false)
   const submittedPaper = useRef<{ at: number; boundary: number; fingerprint: Uint8Array;
-    content: DocumentFrameFeatures['contentFingerprint']; ownsSnapshot: () => boolean } | null>(null)
+    content: DocumentFrameFeatures['contentFingerprint']; ownsSnapshot: () => boolean; match?: PendingPaperMatch } | null>(null)
   const freshnessEpochRef = useRef(0)
   const lifecycleEpochRef = useRef(0)
   const visualInterruptionEpochRef = useRef(0)
@@ -582,9 +582,11 @@ export function ContinuousDocumentMonitor({
       submittedSignature = fingerprintSignature(snapshotFeatures.fingerprint)
       ocrStarted = true
       ocrStartedAt = Date.now()
+      const match = paper && !explicitlyRequested && childId
+        ? PendingPaperMatch.start(snapshotFeatures, captureFrameToken, ocrStartedAt) : undefined
       if (capturePhase === 'homework_capture' && !explicitlyRequested) {
         submittedPaper.current = { at: ocrStartedAt, boundary: capturePageEpoch, ownsSnapshot,
-          fingerprint: snapshotFeatures.fingerprint, content: submittedContent }
+          fingerprint: snapshotFeatures.fingerprint, content: submittedContent, match }
       }
       monitorDiagnostic('ocr_started')
       ocrPendingTimer = window.setTimeout(() => {
@@ -595,7 +597,6 @@ export function ContinuousDocumentMonitor({
       const artifact = trialFrameId ? await localApi.runDocumentMonitorOcr(sessionId, imageBase64, trialFrameId)
         : paper ? await localApi.runDocumentMonitorOcr(sessionId, imageBase64, undefined, paper.context, ownsPaper)
         : await localApi.runDocumentMonitorOcr(sessionId, imageBase64)
-      submittedPaper.current = null
       if (ocrPendingTimer !== null) { window.clearTimeout(ocrPendingTimer); ocrPendingTimer = null }
       const canKeepHistory = () => !explicitlyRequested && capturePhase === 'homework_capture'
         && captureGeneration !== undefined && monitorGenerationRef.current === captureGeneration
@@ -618,11 +619,32 @@ export function ContinuousDocumentMonitor({
         refreshLocalPreviews()
         setMessage('刚才拍清的作业已保存，继续读取当前纸面。')
       }
-      if (visualInterruptionEpochRef.current !== visualEpoch && canKeepHistory()) {
-        await saveHistory()
-        return
+      const interrupted = visualInterruptionEpochRef.current !== visualEpoch
+      let reconfirmed = false
+      if (interrupted && canKeepHistory()) {
+        // A long read can overlap isolated camera speckles. Only the original
+        // shutter, its uninterrupted scope and four fresh matching samples can
+        // recover it. Never replay an archived result or take over an inspection.
+        const stillEligible = () => match?.possible && submittedPaper.current?.match === match
+          && canKeepHistory() && paper?.current() && !pendingInspectRef.current && !forceCaptureRef.current
+          && !trialPolicyRef.current?.enabled && receiptsReadable.current
+        const deadline = performance.now() + 5000
+        while (stillEligible() && !match?.confirmed && performance.now() < deadline) {
+          await new Promise<void>(resolve => window.setTimeout(resolve, 250))
+        }
+        const frame = stillEligible() && match?.confirmed ? readLiveFeatures() : null
+        const token = deviceFrameClock.current.frameToken()
+        const checkedAt = Date.now()
+        reconfirmed = !!frame && token !== null && (deviceFrameClock.current.frameAgeMs() ?? Infinity) < 750
+          && !!match?.verifies(frame, token, checkedAt)
+          && monitorRef.current.matchesStableFrame(frame, checkedAt, token, true)
+        if (!reconfirmed) {
+          await saveHistory()
+          return
+        }
       }
-      if (!currentOrRetry()) return
+      submittedPaper.current = null
+      if (!reconfirmed && !currentOrRetry()) return
       monitorDiagnostic('ocr_result', { latency_ms: Math.max(0, Math.min(300_000, Date.now() - ocrStartedAt)), count: artifact.extracted_text.trim() ? 1 : 0 })
       const currentFeatures = readLiveFeatures()
       const resultFrameToken = deviceFrameClock.current.frameToken()
@@ -630,6 +652,14 @@ export function ContinuousDocumentMonitor({
       const fresh = resultFrameToken !== null && captureFrameToken !== null && resultFrameToken >= captureFrameToken
         && (resultFrameToken !== captureFrameToken || resultFrameAge <= 250) && resultFrameAge < 750
       const observedAt = Date.now()
+      // Even consecutive "stable" samples may drift a few pixels at a
+      // time. A result must match the shutter as well as the latest sample.
+      if (paper && canKeepHistory() && (!currentFeatures?.contentFingerprint || !submittedContent
+        || contentChanged(currentFeatures.contentFingerprint, submittedContent)
+        || (reconfirmed && (resultFrameToken === null || !match?.verifies(currentFeatures, resultFrameToken, observedAt))))) {
+        await saveHistory()
+        return
+      }
       if (!fresh || !currentFeatures || !monitorRef.current.matchesStableFrame(currentFeatures, observedAt, resultFrameToken, true)) {
         if (fresh && currentFeatures && canKeepHistory()
           && monitorRef.current.matchesStableFrame(currentFeatures, observedAt, resultFrameToken, 'submission')) {
@@ -666,6 +696,18 @@ export function ContinuousDocumentMonitor({
       if (ownsSnapshot()) {
         readerTurn.current = null
         setLastRead(receipt)
+      }
+      if (reconfirmed) {
+        // Save a corroborated reading without publishing an interrupted
+        // request to voice, grading, visibility timing or the live question.
+        if (canKeepHistory() && paper?.current() && saved.observation_counts_verified !== false
+            && saved.session_id === sessionId && saved.child_id === childId) {
+          monitorRef.current.markCaptured(snapshotFeatures.fingerprint, ocrStartedAt, snapshotFeatures.contentFingerprint)
+          setRevision(null)
+          setCloudFeedback(null)
+          setMessage('已核对拍摄前后的纸面，文字已记录。题目和手写内容仍需核对。')
+        }
+        return
       }
       if (!currentOrRetry()) return
       if (saved.observation_counts_verified === false || (saved.session_id && saved.session_id !== sessionId)
@@ -1245,6 +1287,7 @@ export function ContinuousDocumentMonitor({
         return
       }
       freshnessInvalidRef.current = false
+      submittedPaper.current?.match?.observe(features, decision, frameToken, Date.now())
       if (decision.state === 'page_changed' || decision.state === 'no_page'
         || (decision.state === 'stabilizing' && decision.motionScore >= PAGE_MOVEMENT_THRESHOLD)) {
         pageBoundaryEpochRef.current += 1

@@ -9,11 +9,7 @@ import json
 import re
 import sqlite3
 
-from .agent_runtime import _RuntimeTransactionDatabase
-from .daily_visual_evidence import cloud_page_dependency, project_daily_visual_evidence
-from .daily_page_observation import daily_page_observation
-from .daily_observation_projection import project_daily_observation
-from .daily_study_duration import project_recorded_task_time
+from .daily_visual_evidence import cloud_page_dependency
 
 # Only evidence fields and parent identity, not mutable session/monitor status.
 _PAGE = '''SELECT r.revision_id,r.child_id,r.session_id,r.monitor_id,r.artifact_id,
@@ -41,6 +37,14 @@ _SEGMENT = '''SELECT x.segment_id,x.child_id,x.revision_id,x.monitor_id,x.sessio
  JOIN daily_session s ON s.session_id=x.session_id AND s.child_id=x.child_id
  WHERE x.child_id=? AND x.segment_id=?'''
 _CLOUD_SEGMENT = _SEGMENT.replace('a.extracted_text,a.artifact_type,a.status', 'a.extracted_text,a.artifact_type,a.status,a.details_json')
+_READING = '''SELECT p.session_id,p.lease_id,p.created_at,p.page_token,p.frame_sha256,
+ p.monitor_generation,p.client_action_id,p.text
+ FROM document_ocr_preview p
+ JOIN sensor_lease l ON l.lease_id=p.lease_id AND l.session_id=p.session_id AND l.device_type='document_camera'
+ WHERE p.child_id=? AND p.preview_id=? AND p.phase='homework_capture' AND p.history_reason IS NULL
+   AND p.inspection_turn_id IS NULL AND NOT EXISTS (
+     SELECT 1 FROM daily_report d WHERE d.session_id=p.session_id AND d.child_id=p.child_id
+     AND (d.report_date IS NULL OR d.report_date=date(p.created_at,'+8 hours')))'''
 _EVENT = '''SELECT e.* FROM document_monitor_event e JOIN daily_session s
  ON s.session_id=e.session_id AND s.child_id=e.child_id WHERE e.child_id=? AND e.event_id=?'''
 _CAMERA = '''SELECT e.* FROM child_state_event e JOIN daily_session s
@@ -49,7 +53,7 @@ _TASK = '''SELECT i.plan_item_id,i.subject,i.title,i.status,i.started_at,i.compl
  p.child_id,p.session_id FROM plan_item i JOIN daily_plan p ON p.plan_id=i.plan_id
  JOIN daily_session s ON s.session_id=p.session_id AND s.child_id=p.child_id
  WHERE p.child_id=? AND i.plan_item_id=?'''
-_QUERIES = {'page':_PAGE, 'cloud_page':_CLOUD_PAGE, 'question':_QUESTION, 'question_region':_QUESTION, 'segment':_SEGMENT, 'cloud_segment':_CLOUD_SEGMENT, 'document_event':_EVENT, 'camera_event':_CAMERA, 'task':_TASK}
+_QUERIES = {'page':_PAGE, 'cloud_page':_CLOUD_PAGE, 'question':_QUESTION, 'question_region':_QUESTION, 'segment':_SEGMENT, 'cloud_segment':_CLOUD_SEGMENT, 'document_event':_EVENT, 'camera_event':_CAMERA, 'task':_TASK, 'reading_preview':_READING}
 
 
 def _hash(c, child_id, kind, identifier, region_cache=None):
@@ -64,6 +68,11 @@ def _hash(c, child_id, kind, identifier, region_cache=None):
     if len(rows) != 1:
         raise ValueError('FROZEN_SOURCE_MISSING_OR_AMBIGUOUS')
     values = list(rows[0])
+    if kind == 'reading_preview':
+        from .parent_assisted_pages import _preview_source
+        # Verify owner, lease-bound signature, OCR job, epoch and tombstones
+        # at every release. No raw preview text enters the frozen payload.
+        _preview_source(c, child_id, rows[0]['session_id'], identifier)
     if kind == 'question_region':
         from .observed_question_regions import verified_occurrences
         original=rows[0]
@@ -92,12 +101,8 @@ def build(connection, child_id, projection):
         raise ValueError('FROZEN_TRANSACTION_OR_CHILD_INVALID')
     try:
         day = projection['visual']['day']
-        view = _RuntimeTransactionDatabase(connection)
-        actual = {'version':'daily_observation_v1',
-                  'visual': project_daily_visual_evidence(view, child_id, day),
-                  'timing': daily_page_observation(view, child_id, day),
-                  'task_time': project_recorded_task_time(connection, child_id, day),
-                  'samples': project_daily_observation(connection, child_id, day, include_all_source_ids=True)}
+        from .daily_report_observation import _projection
+        actual = _projection(connection, child_id, day)
         if actual != projection:
             raise ValueError('FROZEN_PROJECTION_MISMATCH')
         # Exclusion counters depend on rejected rows, whose identities the
@@ -106,6 +111,7 @@ def build(connection, child_id, projection):
         if actual['visual'].get('excluded_invalid_count', 0) or actual['timing'].get('invalid_segments_excluded', 0):
             raise ValueError('FROZEN_REJECTED_SOURCES_UNBOUND')
         refs = set()
+        refs.update(('reading_preview', pid) for pid in actual.get('day_topics', {}).get('preview_ids', []))
         for page in actual['visual']['pages']:
             kind = 'cloud_page' if page.get('source') == 'cloud_page' else 'page'
             refs.update((kind, obs['revision_id']) for obs in page['observations'])

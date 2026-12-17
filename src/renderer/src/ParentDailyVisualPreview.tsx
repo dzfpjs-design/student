@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, localApi, requestParentLocal } from './api'
 import { parentDraftAuthorityEvent } from './parentDraftAuthority'
-import { DailyTextbooks, dailyTextbookRows, type DailyTextbook } from './TextbookReading'
+import { DailyTextbooks, dailyTextbookRows, ReportTextbooks, type DailyTextbook } from './TextbookReading'
+import type { ReportTextbook } from './types'
 import { captureDeletionUnconfirmed, captureDeletionIntent, confirmCaptureDeletion, parentVisualInvalidationActive, parentVisualInvalidationEvent } from './parentVisualInvalidation'
 
 type Page = { text: string; source?: 'local_ocr' | 'cloud_page'; observations: { revision_id: string; confidence: number; review_required: boolean; observed_at: string }[] }
@@ -10,7 +11,7 @@ type Preview = { child_id: string; learning_date: string; local_only: boolean; i
   recorded_task_time?: { tasks: { subject: string; title: string; recorded_active_seconds: number; reported_minutes: number | null }[]; omitted_count: number };
   camera_and_document_samples?: { sources: { camera?: { eligible_states?: Record<string, number> } } } }
 type PreparationStatus = 'needs_authorization' | 'not_prepared' | 'prepared' | 'source_changed' | 'unknown' | 'already_sent' | 'blocked'
-type Preparation = { child_id: string; day: string; delivery_enabled: false; recipients: { recipient_id: string; label: string; address: string; status: PreparationStatus; source_id?: string }[] }
+type Preparation = { child_id: string; day: string; delivery_enabled: false; recipients: { recipient_id: string; label: string; address: string; status: PreparationStatus; source_id?: string; textbooks?: ReportTextbook[] }[] }
 const preparationLabels: Record<PreparationStatus, string> = { needs_authorization: '需要家长授权', not_prepared: '尚未准备', prepared: '已准备，尚未发送', source_changed: '记录已变化，需重新核对', unknown: '历史发送结果未知，请先核对，勿重复发送', already_sent: '已有发送记录', blocked: '暂时无法准备' }
 const sendKey = (child: string, day: string, recipient: string): string => `hsc-visual-send-v1:${encodeURIComponent(child)}:${encodeURIComponent(day)}:${encodeURIComponent(recipient)}`
 function sendBlocked(key: string): boolean { try { return localStorage.getItem(key) !== null } catch { return true } }
@@ -214,7 +215,7 @@ export function ParentDailyVisualPreview({ childId }: { childId: string }): Reac
       <p>这是读取时的记录；数据更改后请重新查看。OCR 可能有误；看到页面不代表孩子已经学习或掌握。可见时间是采样估计，不是做题、背书或专注时长。</p>
       {books.length > 0 && <DailyTextbooks entries={books}/>}
       {books.length > 0 && state.data.document_observation.cross_day_reading === true &&
-        <p>有些课本内容来自跨日的学习会话。这里按实际拍摄日期显示，不会补写到早先的日报里。</p>}
+        <p>有些课本内容来自跨日的学习会话。这里按实际拍摄日期显示。多次拍到的相同主题可纳入当天的本机草稿，早先的日报保持不变。</p>}
       {state.data.recorded_task_time && <section aria-label="任务记录计时">
         <h4>已完成任务的记录计时</h4>
         {state.data.recorded_task_time.tasks.length === 0 ? <p>当天没有可归属到当天的已完成任务计时。</p> : <ul>{state.data.recorded_task_time.tasks.map((task, index) => <li key={index}>{task.subject}：{task.title}；计时 {(task.recorded_active_seconds / 60).toFixed(1)} 分钟{task.reported_minutes !== null && `；填写 ${task.reported_minutes} 分钟`}</li>)}</ul>}
@@ -230,7 +231,7 @@ export function ParentDailyVisualPreview({ childId }: { childId: string }): Reac
         <p>这些样本不能判断是否做题、背书或持续专注。</p>
       </section>}
       <section aria-label="日报准备状态">
-        <h4>日报准备状态</h4><p>这里显示所选日期的本机草稿状态；自动发送进度以综合日报发送状态为准。</p>
+        <h4>日报准备状态</h4><p>学习会话还没结束也能准备当天草稿。课本预览须有至少三帧印证相同主题，草稿只列出这些主题词，不附预览原文。自动发送进度以综合日报发送状态为准。</p>
         {preparation.kind === 'ready' && preparation.data.recipients.every(item => item.status !== 'already_sent' && item.status !== 'unknown' && !sendBlocked(sendKey(childId,day,item.recipient_id))) && <p>这里只准备本机草稿，尚未发送邮件。</p>}
         <button type="button" disabled={preparation.kind === 'loading' || sending} onClick={() => void loadPreparation()}>查看日报准备状态</button>
         {sendMessage && <p role="status">{sendMessage}</p>}
@@ -241,6 +242,11 @@ export function ParentDailyVisualPreview({ childId }: { childId: string }): Reac
           <span>{recipient.label}（{recipient.address}）：{recipient.status === 'prepared' && sendBlocked(sendKey(childId, day, recipient.recipient_id)) ? '发送结果需核对' : preparationLabels[recipient.status]}</span>{' '}
           {recipient.status === 'not_prepared' && <button type="button" disabled={sending} onClick={() => void loadPreparation(recipient.recipient_id)}>准备本机草稿</button>}
           {recipient.status === 'source_changed' && typeof recipient.source_id === 'string' && recipient.source_id.length > 0 && <button type="button" disabled={sending} onClick={() => void loadPreparation(recipient.recipient_id,recipient.source_id)}>更新本机草稿</button>}
+          {recipient.status === 'prepared' && recipient.source_id && !sendBlocked(sendKey(childId,day,recipient.recipient_id)) &&
+            preparation.data.child_id === childId && preparation.data.day === day && Array.isArray(recipient.textbooks) &&
+            (recipient.textbooks.length > 0
+              ? <section aria-label="草稿中的课本内容"><h5>{day} 已纳入本机草稿</h5><ReportTextbooks entries={recipient.textbooks}/></section>
+              : <p>这份草稿暂无可核对的课本主题。</p>)}
           {recipient.status === 'prepared' && recipient.source_id && (sendBlocked(sendKey(childId, day, recipient.recipient_id)) ? <span>发送结果需核对，暂不能再次发送。</span> : <button type="button" disabled onClick={() => void sendReport(recipient)}>手动发送（未开放）</button>)}
         </li>)}</ul>)}
       </section>

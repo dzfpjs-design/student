@@ -447,7 +447,9 @@ class DocumentMonitoringService:
             revision_id = str(uuid4())
             now = utc_now()
             confidence = float(artifact["confidence"] or 0)
-            review_required = confidence < .75
+            # High character confidence cannot repair a cropped margin,
+            # uncertain orientation or shadow over a line of handwriting.
+            review_required = artifact["status"] == "quality_warning" or confidence < .75
             study_signal = self._study_signal(
                 connection,
                 monitor["monitor_id"],

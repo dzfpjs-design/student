@@ -307,6 +307,21 @@ def test_legacy_motion_is_projected_and_retried_without_rewriting_camera_evidenc
         assert after["document_monitor_request"] == before["document_monitor_request"]
 
 
+def test_page_quality_warning_survives_high_character_confidence_and_restart(tmp_path):
+    database, service = _service(tmp_path)
+    service.start("study", "monitor-start")
+    _artifact(database, "cropped", "多位数的读法", .96)
+    with database.connect() as connection:
+        connection.execute("UPDATE capture_artifact SET status='quality_warning' WHERE artifact_id='cropped'")
+        connection.commit()
+    saved = service.record_revision("study", "cropped", "signature", "save")
+    reopened = DocumentMonitoringService(Database(database.path)).status("study")["latest_revision"]
+    for item in (saved, reopened):
+        assert item["review_required"]
+        assert item["study_signal"]["kind"] == "needs_review"
+        assert not item["study_signal"]["may_prompt_child"]
+
+
 def test_page_revisions_reference_local_ocr_and_compute_text_delta(tmp_path: Path) -> None:
     database, service = _service(tmp_path)
     service.start("study", "monitor-start")

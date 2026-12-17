@@ -101,6 +101,11 @@ def create_router(database, parent_auth, require_local_session):
         return call(pages.previews, child_id, session_id, offset, include_published,
                     getattr(request.app.state, 'document_vision', None))
 
+    @router.get('/assisted-page-history')
+    def interrupted_history(request: Request, child_id: str,
+                            before: Optional[str] = Query(default=None, min_length=1, max_length=64)):
+        return call(pages.interrupted_history, child_id, before, lambda: guard(request))
+
     @router.get('/assisted-pages')
     def history(child_id: str):
         return call(pages.read, child_id)

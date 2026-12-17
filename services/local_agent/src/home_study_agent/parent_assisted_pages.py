@@ -1,6 +1,7 @@
 """Parent-reported assistance and local, independently reviewable question cards."""
 import json
 import re
+from datetime import datetime
 from uuid import uuid4
 from hashlib import sha256
 
@@ -220,6 +221,69 @@ def _child(c, child):
         raise AssistedPageError('ASSISTED_PAGE_NOT_FOUND')
 
 
+# Keep the interrupted archive out of _FORMAL_PAGES, _formal_source and the
+# selectable preview list. Read only the original local OCR, never cloud text.
+_HISTORY_SCOPE = """ FROM capture_artifact a
+    JOIN daily_session s ON s.session_id=a.session_id AND s.child_id=a.child_id
+    JOIN document_monitor_session m ON m.session_id=s.session_id AND m.child_id=s.child_id
+    JOIN document_operation_receipt r ON r.client_action_id=a.client_action_id AND r.operation='ocr'
+        AND r.artifact_id=a.artifact_id AND r.child_id=a.child_id AND r.session_id=a.session_id
+    JOIN ocr_job j ON j.request_id='pipeline:'||a.client_action_id
+        AND j.artifact_id=a.artifact_id AND j.child_id=a.child_id AND j.session_id=a.session_id
+        AND j.parent_artifact_id IS NULL AND j.publication_started=1 AND j.status='completed'
+        AND j.owner_epoch=(SELECT epoch FROM ocr_cache_epoch WHERE singleton=1) AND j.owner_key!='isolated'
+        AND j.monitor_generation BETWEEN 0 AND m.generation
+    WHERE a.child_id=:child AND a.artifact_type='document_ocr_history'
+        AND a.status IN ('completed','quality_warning') AND length(trim(a.extracted_text))>0
+        AND NOT EXISTS (SELECT 1 FROM document_page_revision p WHERE p.artifact_id=a.artifact_id)
+        AND NOT EXISTS (SELECT 1 FROM deletion_job d WHERE d.child_id=a.child_id
+            AND d.target_id=a.artifact_id AND d.target_type IN ('capture_artifact','capture_artifact_raw_media'))"""
+
+
+def _interrupted_item(c, row):
+    from .document_monitoring import DocumentMonitoringService
+    try:
+        if not _owned_receipt(row) or not DocumentMonitoringService._accepted_text_matches(row):
+            return None
+        _check_retained(c, row['request_id'])
+        result = _source_result(row)
+        details = json.loads(row['details_json'])
+        if (not isinstance(details, dict) or not isinstance(details.get('local_pipeline'), dict)
+                or not isinstance(details.get('quality'), dict)):
+            return None
+        queued = datetime.fromisoformat(row['created_at'])
+        archived = datetime.fromisoformat(details.get('monitor_history_at'))
+        if queued.tzinfo is None or archived.tzinfo is None or archived < queued:
+            return None
+    except (AssistedPageError, ValueError, TypeError, RecursionError):
+        return None
+    digest = row['image_hash']
+    history_id = details.get('monitor_history_id')
+    if (not isinstance(history_id, str) or not re.fullmatch('[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', history_id)
+            or details.get('monitor_capture_kind') != 'single_frame'
+            or details.get('monitor_capture_phase') != 'homework_capture'
+            or type(details.get('monitor_generation')) is not int
+            or details['monitor_generation'] != row['monitor_generation']
+            or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)
+            or digest != details.get('monitor_frame_sha256') or digest != details['local_pipeline'].get('image_sha256')
+            or '\n'.join(line['text'] for line in result['lines']) != row['extracted_text']):
+        return None
+    # A later lease or a new camera cannot supply proof for this old frame.
+    # Database.end_runtime and crash recovery write SQLite whole seconds.
+    # Retain a valid read made in that final second without extending live leases.
+    leases = c.execute("""SELECT lease_id FROM sensor_lease WHERE session_id=:session AND device_type='document_camera'
+        AND julianday(opened_at)<=julianday(:at) AND julianday(expires_at)>julianday(:at)
+        AND (released_at IS NULL OR julianday(released_at)>=julianday(:at)
+             OR (release_reason IN ('app_shutdown','unclean_restart') AND released_at=datetime(:at)))""",
+        {'session': row['session_id'], 'at': row['created_at']})
+    if not any(isinstance(lease[0], str) and sha256(lease[0].encode()).hexdigest() == details.get('monitor_lease_digest')
+               for lease in leases):
+        return None
+    return dict(history_id=history_id, created_at=row['created_at'], text=row['extracted_text'],
+                quality_warning=row['status'] == 'quality_warning' or details['quality'].get('passed') is not True,
+                review_only=True, history_reason='interrupted')
+
+
 def _suggest_complementary_previews(c, child, session, items):
     """Re-evaluate adjacent scans, including pre-upgrade captures. No transitive selections."""
     from .document_work_alignment import formal_suggestion, suggest_work
@@ -285,6 +349,40 @@ class ParentAssistedPages:
               child_id TEXT NOT NULL REFERENCES child_profile ON DELETE CASCADE,
               partial_questions TEXT NOT NULL, written_response_candidates TEXT NOT NULL);
             """ + HANDWRITING_REVIEW_SCHEMA)
+
+    def interrupted_history(self, child, before, guard):
+        """Independent keyset page of non-actionable OCR held under its original lifecycle."""
+        with self.database.connect() as c:
+            c.execute('BEGIN')
+            _child(c, child)
+            if c.execute("SELECT 1 FROM deletion_job WHERE child_id=? AND status!='completed' LIMIT 1",
+                         (child,)).fetchone():
+                raise AssistedPageError('ASSISTED_PAGE_DELETION_PENDING')
+            params = {'child': child}
+            # Only sort keys. The OCR payload can be large and every exposed
+            # entry needs both independent receipts checked in the same snapshot.
+            index = 'SELECT j.created_at, a.artifact_id' + _HISTORY_SCOPE
+            if before:
+                cursor = c.execute(index + """ AND CASE WHEN json_valid(a.details_json) THEN
+                    json_extract(a.details_json,'$.monitor_history_id') END=:before""",
+                    dict(params, before=before)).fetchone()
+                if not cursor:
+                    raise AssistedPageError('ASSISTED_PAGE_HISTORY_CURSOR_CHANGED')
+                index += ' AND (j.created_at,a.artifact_id)<(:stamp,:id)'
+                params.update(stamp=cursor[0], id=cursor[1])
+            items = []
+            for key in c.execute(index + ' ORDER BY j.created_at DESC,a.artifact_id DESC', params):
+                row = c.execute("""SELECT a.child_id,a.session_id,a.status,a.extracted_text,a.details_json,
+                    r.content_sha256,j.request_id,j.owner_epoch,j.owner_key,j.monitor_generation,
+                    j.created_at,j.image_hash,j.result_json""" + _HISTORY_SCOPE + ' AND a.artifact_id=:id',
+                    dict(child=child, id=key['artifact_id'])).fetchone()
+                item = _interrupted_item(c, row)
+                if item:
+                    items.append(item)
+                    if len(items) == 11:
+                        break
+            guard()
+            return dict(child_id=child, items=items[:10], next_before=items[9]['history_id'] if len(items) > 10 else None)
 
     def previews(self, child, session, offset, include_published=False, vision=None):
         with self.database.connect() as c:

@@ -493,6 +493,80 @@ function hasDistributedAlignmentAnchors(value: DocumentContentFingerprint): bool
   return false
 }
 
+// Only for an automatic, already submitted homework read. A moving hand,
+// changed ink or a gap ends the proof permanently, even if the page returns.
+// This never changes the live monitor's stability, visibility or voice gates.
+export class PendingPaperMatch {
+  private readonly reference: DocumentContentFingerprint
+  private readonly fingerprint: Uint8Array
+  private matches = 0
+  private failed = false
+  private token: number
+  private at: number
+
+  static start(frame: DocumentFrameFeatures, token: number | null, at: number) {
+    const ref = frame.contentFingerprint
+    if (!ref || token === null || ref.width < 320 || ref.height < 180 || ref.width * ref.height !== ref.pixels.length
+      || frame.fingerprint.length !== 48 || !hasDistributedAlignmentAnchors(ref)) return
+    return new PendingPaperMatch(ref, frame.fingerprint, frame.skinRatio, token, at)
+  }
+
+  private constructor(ref: DocumentContentFingerprint, fingerprint: Uint8Array, private skin: number, token: number, at: number) {
+    this.reference = { ...ref, pixels: ref.pixels.slice() }
+    this.fingerprint = fingerprint.slice()
+    this.token = token
+    this.at = at
+  }
+
+  get possible() { return !this.failed }
+  get confirmed() { return !this.failed && this.matches >= 4 }
+
+  private compare(frame: DocumentFrameFeatures): 'different' | 'speckles' | 'same' {
+    const current = frame.contentFingerprint
+    const { width, height, pixels } = this.reference
+    if (!current || current.width !== width || current.height !== height || current.pixels.length !== pixels.length
+      || frame.fingerprint.length !== this.fingerprint.length || frame.paperRatio < .1 || frame.brightness < 28
+      || frame.skinRatio >= .1 || Math.abs(this.skin - frame.skinRatio) > .012
+      || fingerprintDistance(this.fingerprint, frame.fingerprint) > .65) return 'different'
+    // No image registration here. Account for every shutter pixel, including
+    // border pixels, and reject clustered changes even below the noise budget.
+    const other = current.pixels
+    let changed = 0
+    for (let i = 0; i < pixels.length; i++) {
+      const delta = pixels[i] - other[i]
+      if (Math.abs(delta) < 24) continue
+      if (Math.abs(delta) >= 48 || ++changed > 32) return 'different'
+      const x = i % width, y = Math.floor(i / width)
+      let support = 0
+      for (let row = Math.max(0, y - 1); row <= Math.min(height - 1, y + 1); row++) {
+        for (let col = Math.max(0, x - 1); col <= Math.min(width - 1, x + 1); col++) {
+          const n = row * width + col
+          if (i !== n && Math.sign(delta) * (pixels[n] - other[n]) >= 12 && ++support >= 2) return 'different'
+        }
+      }
+    }
+    return changed ? 'speckles' : 'same'
+  }
+
+  observe(frame: DocumentFrameFeatures, decision: DocumentFrameDecision, token: number | null, at: number) {
+    if (this.failed) return
+    if (token === null || token <= this.token || at <= this.at || at - this.at > 1100
+      || decision.historyOnly || !['stable', 'stabilizing', 'scene_motion'].includes(decision.state)) {
+      this.failed = true
+      return
+    }
+    this.token = token
+    this.at = at
+    const verdict = this.compare(frame)
+    if (verdict === 'different') this.failed = true
+    this.matches = verdict === 'same' && decision.state !== 'scene_motion' ? this.matches + 1 : 0
+  }
+
+  verifies(frame: DocumentFrameFeatures, token: number, now: number) {
+    return this.confirmed && token >= this.token && now >= this.at && now - this.at < 750 && this.compare(frame) === 'same'
+  }
+}
+
 function matchesPhase(a: DocumentContentFingerprint, b: DocumentContentFingerprint): boolean {
   return a.width === b.width && a.height === b.height && a.pixels.length === b.pixels.length
     && !a.pixels.some((pixel, index) => Math.abs(pixel - b.pixels[index]) > 8)

@@ -99,9 +99,14 @@ def _render(day, body, redaction):
             note = f"纸面采样可见约 {book['estimated_visible_ms'] / 1000:.0f} 秒" if book['estimated_visible_ms'] else '未取得可见时长'
             lines += [f"课本或阅读材料 · {subjects}《{book['title']}》" + (f'，涉及{topics}' if topics else '')
                       + f'（{note}，内容待核对）']
+        from .report_delivery import _textbook_lines
+        topics = [book for book in projection.get('day_topics', {}).get('items', [])
+                  if book.get('source') == 'repeated_topic' and book.get('observations', 0) >= 3]
+        if topics:
+            lines += _textbook_lines({'textbook_observations': topics}, 'daily')
         lines += ['', '高拍仪识别的页面：']
         if not visual['pages']:
-            lines += ['当天没有可用的页面识别记录。']
+            lines += ['还没有可核对的整页记录。' if topics else '当天没有可用的页面识别记录。']
         for index, page in enumerate(visual['pages'], 1):
             observations = page['observations']
             text = details[observations[0]['artifact_id']]

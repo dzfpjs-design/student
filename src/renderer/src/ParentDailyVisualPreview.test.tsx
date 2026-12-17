@@ -9,6 +9,40 @@ const payload = (child: string, day: string, pages: unknown[] = []) => ({
   document_observation: { pages }, page_observation_time: { status: 'no_segments', pages: [] }
 })
 
+it('shows day-bound draft topics after local preparation and hides stale or unverified terms', async () => {
+  const expires = new Date(Date.now() + 60000).toISOString()
+  const day = '2026-12-13'
+  const topic = { subject: '数学', title: '近似数', topics: ['万位','四舍五入'], source: 'repeated_topic',
+    observations: 3, observed_at: day+'T11:07:00Z', review_required: true, estimated_visible_ms: 0 }
+  let status = 'not_prepared'
+  const apiCalls = vi.spyOn(api, 'requestParentLocal').mockImplementation(async (path, options) => {
+    if (path.endsWith('/session')) return { expires_at: expires } as never
+    if (!path.endsWith('/delivery-preparation')) return payload('a', day) as never
+    if (options?.method === 'POST') {
+      status = 'prepared'
+      return { source_id: 'draft' } as never
+    }
+    return { child_id:'a',day,delivery_enabled:false,recipients:[{
+      recipient_id:'r',label:'家长',address:'parent@example.test',status,source_id:'draft',
+      textbooks:[topic, {...topic,title:'本机原文'}, {...topic,topics:['万位','个人笔记']}] }] } as never
+  })
+  render(<ParentDailyVisualPreview childId="a"/>)
+  fireEvent.change(screen.getByLabelText('学习记录日期'), {target:{value:day}})
+  fireEvent.click(screen.getByRole('button', {name:'查看记录'}))
+  fireEvent.click(await screen.findByRole('button', {name:'查看日报准备状态'}))
+  fireEvent.click(await screen.findByRole('button', {name:'准备本机草稿'}))
+  const draft = await screen.findByLabelText('草稿中的课本内容')
+  expect(draft).toHaveTextContent(day + ' 已纳入本机草稿')
+  expect(draft).toHaveTextContent('四舍五入')
+  expect(draft).toHaveTextContent('整页待核对，未计时')
+  expect(draft).not.toHaveTextContent(/本机原文|个人笔记/)
+  status = 'source_changed'
+  fireEvent.click(screen.getByRole('button', {name:'查看日报准备状态'}))
+  expect(await screen.findByRole('button', {name:'更新本机草稿'})).toBeEnabled()
+  expect(screen.queryByLabelText('草稿中的课本内容')).toBeNull()
+  expect(apiCalls.mock.calls.some(([path]) => path.endsWith('/send'))).toBe(false)
+})
+
 it('separates sampled textbook visibility from preview-only readings and clears them on a date change', async () => {
   const title = {subject:'科学', title:'水的变化', topics:['凝结','蒸发'], source:'formal',
     observed_at:'2026-12-17T10:07:05Z',observations:1,estimated_visible_ms:83000,review_required:false}

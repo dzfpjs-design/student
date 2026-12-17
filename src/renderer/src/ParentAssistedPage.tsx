@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import { requestParentLocal } from './api'
 import { GeometryReview } from './GeometryReview'
 import { ParentWorksheetReadings } from './ParentWorksheetReadings'
+import { ParentInterruptedPaperHistory } from './ParentInterruptedPaperHistory'
 import { bookSubjects } from './MistakeBookBrowse'
 import type { ChildProfile, SuggestedPaperWork } from './types'
 import { checkedWorkSuggestion, suggestedWorkText } from './DocumentPageDraft'
@@ -1005,6 +1006,7 @@ function PageDesk({ child, request, today, photoScope, readingLock }: {
     if (rect.top < 0 || rect.bottom > window.innerHeight) row.scrollIntoView({block:'center',behavior:'auto'})
   }, [page, receiptInScope, receipt.data])
   return <div className="assisted-page-desk" ref={desk}>
+    <ParentInterruptedPaperHistory key={child.child_id} base={base} childId={child.child_id} request={request}/>
     {sessions.failed && <Retry onClick={sessions.retry}>作业日期列表读取失败。</Retry>}
     {selectedSession ? <><label>选择作业日期<select value={selectedSession} disabled={!!readingLock.session} onChange={e => setSession(e.target.value)}>
       {available.map(s => <option key={s.session_id} value={s.session_id}>{time(s.started_at)}{s.status === 'active' ? ' · 进行中' : ''}</option>)}</select></label>
