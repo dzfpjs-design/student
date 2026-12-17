@@ -183,6 +183,20 @@ def test_native_provider_reasons_survive_email_zip_without_private_details(tmp_p
     assert b'PRIVATE_' not in raw
 
 
+def test_socket_policy_delay_is_distinct_from_remote_close_in_private_zip(tmp_path):
+    delay = dict(socket_end_kind='policy_unconfirmed', socket_policy_age_ms=2520,
+                 socket_policy_wait_ms=2032, socket_application_idle_ms=54)
+    remote = dict(socket_end_kind='remote_close', socket_close_category='service_restart')
+    logs(tmp_path, [event(event='voice.realtime.socket_ended', details={
+        **value, 'message': 'PRIVATE_SPEECH', 'url': 'PRIVATE_URL', 'reason': 'PRIVATE_REASON'})
+        for value in [delay, remote, {'socket_end_kind': 'PRIVATE_UNKNOWN', 'socket_transport_category': 'PRIVATE',
+                                    'socket_policy_age_ms': True, 'socket_policy_wait_ms': 86400001}]]
+        + [event(event='voice.realtime.keepalive_acknowledged', details={'elapsed_ms': 31})])
+    _, rows, raw = unpack(build(tmp_path))
+    assert [r['details'] for r in rows] == [delay, remote, {}, {'elapsed_ms': 31}]
+    assert b'PRIVATE' not in raw
+
+
 def test_socket_field_types_and_fixed_provider_category_survive_zip_without_original_values(tmp_path):
     logs(tmp_path, [event(event='voice.realtime.socket_open_failed', details={
         'socket_message_code_type': 'string', 'socket_message_message_type': 'array',

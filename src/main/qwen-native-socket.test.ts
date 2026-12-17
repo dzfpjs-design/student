@@ -402,6 +402,11 @@ describe('Main-owned native Qwen socket', () => {
     expect(f.policy.mock.calls.length).toBe(before + 1); expect(f.sockets[0].ended).toBe(0)
     await vi.advanceTimersByTimeAsync(200)
     expect(f.sockets[0].ended).toBe(1); expect(f.ids.size).toBe(0)
+    const end = f.establishedEnds.mock.calls[0][0]
+    expect(end.socket_end_kind).toBe('policy_unconfirmed')
+    expect(end.socket_policy_age_ms).toBeGreaterThanOrEqual(2500)
+    expect(end.socket_policy_wait_ms).toBeGreaterThanOrEqual(1900)
+    expect(end.socket_policy_wait_ms).toBeLessThan(end.socket_policy_age_ms)
     finish({ capture: 'configured', runtimeEpoch: 3 }); await Promise.resolve()
     expect(f.sockets[0].ended).toBe(1)
   })

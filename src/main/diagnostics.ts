@@ -257,7 +257,8 @@ export function sanitizeDiagnosticValue(value: unknown, depth = 0, budget = { re
             'paper_uncertain_symbols', 'paper_fragments', 'paper_pending_work'].includes(key) || Number.isInteger(item))) safe[key] = item
       else if (key === 'connection_generation' && typeof item === 'number' && Number.isSafeInteger(item) && item >= 1) safe[key] = item
       else if (key === 'retry_delay_ms' && typeof item === 'number' && [1000, 3000, 8000].includes(item)) safe[key] = item
-      else if (key === 'socket_application_idle_ms' && typeof item === 'number' && Number.isSafeInteger(item) && item >= 0 && item <= 86_400_000) safe[key] = item
+      else if (['socket_application_idle_ms', 'socket_policy_age_ms', 'socket_policy_wait_ms'].includes(key)
+        && typeof item === 'number' && Number.isSafeInteger(item) && item >= 0 && item <= 86_400_000) safe[key] = item
       else if ((key === 'exitCode' || key === 'exitSignal') && item === null) safe[key] = null
       else if (['restored','confirmed'].includes(key) && typeof item === 'number' && Number.isSafeInteger(item) && item >= 0 && item <= 1000000) safe[key] = item
       else if (key === 'recovery_windows' && typeof item === 'number' && Number.isInteger(item) && item >= 0 && item <= 2) safe[key] = item

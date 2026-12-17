@@ -330,6 +330,10 @@ def _details(value, counts: Counter, depth: int = 0, budget: list | None = None)
         if key in {'restored', 'confirmed'} and type(item) is int and 0 <= item <= 1000000:
             result[key] = item
             accepted = True
+        elif (key in {'socket_application_idle_ms', 'socket_policy_age_ms', 'socket_policy_wait_ms'}
+              and type(item) is int and 0 <= item <= 86_400_000):
+            result[key] = item
+            accepted = True
         elif key == 'recovery_windows' and type(item) is int and 0 <= item <= 2:
             result[key] = item
             accepted = True

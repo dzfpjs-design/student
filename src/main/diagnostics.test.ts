@@ -25,6 +25,9 @@ it('writes established native socket termination metadata without raw error or c
     const raw = await readFile(recorder.logPath, 'utf8')
     const rows = raw.trim().split('\n').map(line => JSON.parse(line))
     expect(rows[0]).toMatchObject({ event: 'voice.realtime.socket_ended', details })
+    expect(sanitizeDiagnosticValue({ socket_policy_age_ms: 2513, socket_policy_wait_ms: 2023,
+      endpoint: 'PRIVATE_ENDPOINT', token: 'PRIVATE_SESSION' })).toEqual({socket_policy_age_ms: 2513, socket_policy_wait_ms: 2023})
+    expect(sanitizeDiagnosticValue({ socket_policy_age_ms: 86_400_001, socket_policy_wait_ms: false })).toEqual({})
     expect(rows[1]).toMatchObject({ event: 'voice.realtime.keepalive_acknowledged', details: { runtime: 'qwen_omni_realtime', elapsed_ms: 23 } })
     expect(raw).not.toContain('PRIVATE_')
     expect(sanitizeDiagnosticValue({ socket_end_kind: 'PRIVATE_KIND', socket_close_category: 'PRIVATE_CODE',

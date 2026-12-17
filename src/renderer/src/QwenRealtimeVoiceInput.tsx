@@ -214,7 +214,7 @@ export function QwenRealtimeVoiceInput({
   /** Only true confirms durable ownership of every original; never authorizes execution. */
   onPendingInputHandoff?: (inputs: QwenRealtimeQueuedInput[], signal: AbortSignal, retry?: boolean) => Promise<boolean>
   /** Fixed local guidance only. Saved input must never enter the ASR retry queue. */
-  onRepeatRequired?: (scope: { sessionId: string; childId: string; savedNoReply?: true }) => void
+  onRepeatRequired?: (scope: { sessionId: string; childId: string; savedNoReply?: true; incompleteQuestion?: true }) => void
 }) {
   const [manualRecoveryKind, setManualRecoveryKind] = useState<ManualRecovery['kind'] | null>(null)
   const inputMode = useVoiceInputMode(childId)
@@ -360,16 +360,20 @@ export function QwenRealtimeVoiceInput({
       return scope.value === now.value && scope.documentOwner === now.documentOwner
         && scope.learningVisible === now.learningVisible && scope.mistake === now.mistake
     }
-    let unansweredScope: ReturnType<typeof readLearningScope> | null = null
+    // Keep the original view generation through key-up and ASR. A change
+    // away and back to the same-looking question also invalidates guidance.
+    let inputScope: ReturnType<typeof readLearningScope> | null = null
+    let unansweredScope: (ReturnType<typeof readLearningScope> & { incompleteQuestion: boolean }) | null = null
     const forgetUnanswered = () => {
       if (unansweredScope) repeatRequired = false
       unansweredScope = null
     }
-    const noteUnanswered = (capture?: QwenRealtimeInputCapture) => {
+    const noteUnanswered = (capture?: QwenRealtimeInputCapture, incompleteQuestion = false) => {
       if (capture?.source !== 'accepted_onset' || !conversationState.active || stopped || explicitSource
+        || !sameScope(inputScope) || !handlers.current.active
         || getVoiceCaptureOwner() !== owner.current || !handlers.current.audioAllowed || privacyStopPending(sessionId)
         || !sameRealtimeInputCapture(capture, {...capture, ...readInputContext()})) return
-      unansweredScope = readLearningScope()
+      unansweredScope = {...readLearningScope(), incompleteQuestion}
       repeatRequired = true
     }
     const updateExplicitCapture = (state: ExplicitCaptureState, detail?: string): void => {
@@ -432,11 +436,12 @@ export function QwenRealtimeVoiceInput({
         return
       }
       if (lastStatus.phase !== 'listening' || lastStatus.speechActive || lastStatus.pendingUtterances
-        || handlers.current.interactionBusy || companionSpeaking || companionPreparing) return
-      const savedNoReply = !!unansweredScope
+        || handlers.current.interactionBusy || handlers.current.localTutorPlayback || companionSpeaking || companionPreparing) return
+      const cue = unansweredScope?.incompleteQuestion ? {incompleteQuestion:true as const}
+        : unansweredScope ? {savedNoReply:true as const} : {}
       forgetUnanswered()
       repeatRequired = false
-      try { handlers.current.onRepeatRequired?.(savedNoReply ? {sessionId, childId, savedNoReply:true} : {sessionId, childId}) }
+      try { handlers.current.onRepeatRequired?.({sessionId, childId, ...cue}) }
       catch { /* A guidance consumer cannot break or revive transport ownership. */ }
     }
 
@@ -576,8 +581,13 @@ export function QwenRealtimeVoiceInput({
       terminalGuidance = recovery?.guidance ?? null
       if (providerGuidance) attempt = retryDelays.length
       const retryGeneration = connectionGeneration
-      noteUnanswered(session?.takeUnansweredNativeInput?.())
-      if (conversationState.active && ['QWEN_REALTIME_INPUT_ACTIVITY_UNCONFIRMED',
+      const interrupted = session?.interruptedNativeInput?.()
+      const saved = session?.takeUnansweredNativeInput?.()
+      if (interrupted) {
+        updateExplicitCapture('idle')
+        noteUnanswered(interrupted, true)
+      } else if (saved) noteUnanswered(saved)
+      else if (!unansweredScope && conversationState.active && ['QWEN_REALTIME_INPUT_ACTIVITY_UNCONFIRMED',
         'QWEN_REALTIME_INPUT_TRANSCRIPTION_FAILED'].includes(reason)) {
         forgetUnanswered()
         repeatRequired = true
@@ -636,8 +646,9 @@ export function QwenRealtimeVoiceInput({
       } catch { /* Diagnostics cannot prevent the already scheduled recovery. */ }
       publish({
         runtime: 'qwen_omni_realtime', phase: 'recovering', speechActive: false,
-        pendingUtterances: 0, recoverable: true, detail: unansweredScope
-          ? '刚才的话已保存，还没收到答复。正在重新连接。'
+        pendingUtterances: 0, recoverable: true, detail: unansweredScope?.incompleteQuestion
+          ? '刚才那段话可能没收全。正在重新连接，等连好再说。'
+          : unansweredScope ? '刚才的话已保存，还没收到答复。正在重新连接。'
           : `${message} ${Math.ceil(delay / 1000)}秒后重连。`,
       })
     }
@@ -942,7 +953,10 @@ export function QwenRealtimeVoiceInput({
             if (!accepted && curriculum === owner) retireCurriculum()
             return accepted
           },
-          captureInputContext: readInputContext,
+          captureInputContext: () => {
+            if (ownsConnection()) inputScope = readLearningScope()
+            return readInputContext()
+          },
           onNativeUnanswered: capture => { if (nativeRuntimeCurrent()) noteUnanswered(capture) },
           onInputCompleted: (utterance, capture) => {
             const owned = ownsConnection()
@@ -1105,7 +1119,7 @@ export function QwenRealtimeVoiceInput({
       publish({ ...lastStatus, phase: 'wake_standby', speechActive: false, detail: undefined })
     }, 1_000)
 
-    const interrupt = (): void => { invalidateReplies(); session?.interrupt() }
+    const interrupt = (): void => { forgetUnanswered(); invalidateReplies(); session?.interrupt() }
     const privacyPause = (): void => {
       stopped = true
       stopWaitingForCapture()
@@ -1178,6 +1192,7 @@ export function QwenRealtimeVoiceInput({
       finish: () => controls.finish('keyboard'),
       cancel: () => { if (explicitSource === 'keyboard') controls.cancel() } })
     const verifyExplicitScope = (): void => {
+      if (inputScope && !sameScope(inputScope)) inputScope = null
       if (unansweredScope && !sameScope(unansweredScope)) forgetUnanswered()
       if (householdRecovery && !sameScope(householdRecovery.scope)) householdRecovery = undefined
       if (curriculum && !sameScope(curriculum.scope)) retireCurriculum()

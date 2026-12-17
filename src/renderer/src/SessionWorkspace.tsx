@@ -5650,8 +5650,9 @@ function AgentCommandPanel({ workspace, childName, childGrade, run, refreshActiv
           onRepeatRequired={(scope) => {
             if (!mountedRef.current || speechSuppressedRef.current || privacyStopped
               || scope.sessionId !== workspace.session.session_id || scope.childId !== workspace.session.child_id) return
-            const message = scope.savedNoReply
-              ? '刚才的话已保存，但还没收到答复。请再说一次，我接着听。'
+            const message = scope.incompleteQuestion
+              ? '语音已恢复。刚才那段话可能没收全，请从头再说一遍。'
+              : scope.savedNoReply ? '刚才的话已保存，但还没收到答复。请再说一次，我接着听。'
               : '刚才有一段声音没有识别完成。现在可以再说一次。'
             setReply(message)
             speakReply(message, undefined, { localOnly: true,

@@ -332,6 +332,7 @@ export class QwenRealtimeVoiceSession {
   private nativeKeepaliveSentAt: number | null = null
   private readonly nativeResponseDiagnostics = new NativeResponseDiagnostics()
   private manualAudio: QwenManualAudio | null = null
+  private interruptedInput?: QwenRealtimeInputCapture
   private voiceInputMode: VoiceInputMode
   private explicitCapture: 'idle' | 'waiting' | 'ready' = 'idle'
   private explicitReplyPending = false
@@ -928,7 +929,7 @@ export class QwenRealtimeVoiceSession {
         const retained=this.enterLocalWakeRecovery()
         if(!retained)this.close('child_safety_recovery')
         this.options.callbacks.onLocalSafety?.(control,retained)
-      },failed:message=>this.fail(new Error(message))})
+      },failed:(message, interrupted)=>this.fail(new Error(message), interrupted)})
   }
   private receiveNative(event: RealtimeServerEvent,responseId: string|undefined): void {
     switch(event.type){
@@ -1277,6 +1278,10 @@ export class QwenRealtimeVoiceSession {
   takeUnansweredNativeInput(): QwenRealtimeInputCapture | undefined {
     return this.manualAudio?.takeUnanswered()
   }
+  interruptedNativeInput(): QwenRealtimeInputCapture | undefined {
+    // Lease loss may replace this transport directly, without fail().
+    return this.failureReported ? this.interruptedInput : this.manualAudio?.unfinishedExplicitInput?.()
+  }
 
   takePendingInputsForReconnect(): QwenRealtimeQueuedInput[] {
     if (this.transcriptRecoveryTimer !== null) window.clearTimeout(this.transcriptRecoveryTimer)
@@ -1309,6 +1314,7 @@ export class QwenRealtimeVoiceSession {
   }
   private retireNativeSocket():void{
     this.stopNativeKeepalive()
+    this.interruptedInput = undefined
     this.nativeVendorGeneratingResponseId=null;this.clearNativeRestore();this.nativeSendEpoch++;this.nativeSocketOpen=false;this.nativeSocketReady=false
     this.explicitReplyPending=false;this.explicitQuietUntil=0
     if(this.explicitCapture!=='idle')this.reportExplicitCapture('idle','语音连接已中断，这段录音未提交。')
@@ -2383,8 +2389,9 @@ export class QwenRealtimeVoiceSession {
     },protectedPlaybackBarrier.remainingMs(performance.now()))
   }
 
-  private fail(error: unknown): void {
+  private fail(error: unknown, interrupted?: QwenRealtimeInputCapture): void {
     if (this.closed || this.failureReported) return
+    this.interruptedInput = interrupted ?? this.manualAudio?.unfinishedExplicitInput?.()
     this.failureReported = true
     this.stopNativeKeepalive()
     this.stopAudioHealthPolling()

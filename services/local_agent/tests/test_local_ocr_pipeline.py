@@ -687,7 +687,7 @@ def test_clipped_real_spread_never_combines_ruler_with_other_page_dialogue(tmp_p
     assert result["wrong_question_candidates"] == []
     assert result["proven_wrong_questions"] == []
     assert result["manual_review"]["required"] is True
-    assert result["pipeline_version"] == 3
+    assert result["pipeline_version"] == OCR_PIPELINE_VERSION
     assert LocalOcrService.default(service.path).get(done["job_id"])["result"] == result
     assert network_attempts == []
 
@@ -757,7 +757,11 @@ def test_blocked_formula_provider_times_out_without_leaking_spawn_worker(tmp_pat
 def test_formula_worker_crash_degrades_to_manual_edit_without_candidate(tmp_path: Path) -> None:
     payload = image_bytes()
     before = {child.pid for child in multiprocessing.active_children()}
-    service = LocalOcrService(tmp_path / "ocr.db", [FakeEngine()], formula_providers=[SpawnFixtureFormulaProvider("crash")], formula_timeout_seconds=.5)
+    # Exercise the actual crash path. A half-second deadline can expire
+    # during Windows spawn before the child ever reaches the crash fixture.
+    # The separate blocked-provider test covers the short-deadline path.
+    service = LocalOcrService(tmp_path / "ocr.db", [FakeEngine()],
+                              formula_providers=[SpawnFixtureFormulaProvider("crash")])
 
     result = service.run(service.enqueue(payload)["job_id"], payload)["result"]
 

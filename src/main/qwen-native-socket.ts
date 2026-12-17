@@ -23,7 +23,12 @@ type SocketEnd = {
   socket_transport_category?: SocketTransportCategory
   socket_provider_category?: ProviderCategory
 }
-type SocketEndDiagnostic = SocketEnd & { elapsed_ms: number; socket_application_idle_ms: number }
+type SocketEndDiagnostic = SocketEnd & {
+  elapsed_ms: number
+  socket_application_idle_ms: number
+  socket_policy_age_ms?: number
+  socket_policy_wait_ms?: number
+}
 type FinishOptions = { announce?: boolean; payloadFailure?: PayloadFailure; end?: SocketEnd }
 
 const closeCategories: Partial<Record<number, SocketCloseCategory>> = {
@@ -192,6 +197,10 @@ export class QwenNativeSocketRelay {
           ? (code ? 'local_failure' : 'local_close') : row.retirement
         this.options.onEstablishedEnd({ ...end, socket_end_kind: end?.socket_end_kind ?? fallbackKind,
           elapsed_ms: Math.max(0, now - row.openedAt),
+          ...(fallbackKind === 'policy_unconfirmed' ? {
+            socket_policy_age_ms: Math.max(0, now - row.lastPolicy),
+            ...(row.policyFlight ? { socket_policy_wait_ms: Math.max(0, now - row.lastPolicyAttempt) } : {}),
+          } : {}),
           socket_application_idle_ms: Math.max(0, now - Math.max(row.openedAt, row.lastApplicationAt ?? row.openedAt)),
         })
       } catch { /* Logging cannot interrupt socket cleanup or renderer notification. */ }

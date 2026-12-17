@@ -25,7 +25,7 @@ type Options = {
   onCurriculumTutor?: (text: string, capture: QwenRealtimeInputCapture, dispatch: QwenCurriculumTutorDispatch) => boolean
   currentDiagnosticAnswerTool?: (capture: QwenRealtimeInputCapture) => string | undefined
   responseBound: (responseId: string, allowed: boolean) => void
-  failed: (message: string) => void
+  failed: (message: string, interrupted?: QwenRealtimeInputCapture) => void
   status: (phase: 'listening' | 'transcribing', speechActive: boolean, pending: number) => void
   inputDiscarded?: () => void
   explicitCaptureLimit?: () => void
@@ -350,6 +350,12 @@ export class QwenManualAudio {
     }
   }
   hasSeenResponse(responseId: string): boolean { return this.seenResponses.has(responseId) }
+  // Inspect the newest gesture before failure closes the microphone gate.
+  // Silence, ambient VAD and an older superseded request cannot trigger a cue.
+  unfinishedExplicitInput(): QwenRealtimeInputCapture | undefined {
+    const latest = this.recording ?? this.queued[this.queued.length - 1] ?? this.committed
+    if (!this.disposed && latest?.explicit && latest.voiced && !latest.superseded) return latest.capture
+  }
   takeUnanswered(responseId?: string): QwenRealtimeInputCapture | undefined {
     const pending = this.unanswered
     if (!pending || (responseId !== undefined && this.responseInputs.get(responseId) !== pending.itemId)) return
@@ -405,7 +411,13 @@ export class QwenManualAudio {
   }
   pendingCount(): number { return this.queued.length + (this.recording ? 1 : 0) + (this.committed ? 1 : 0) }
   hasPendingWork(): boolean { return this.pendingCount() > 0 || this.expectedResponse !== null || this.continuation !== null }
-  private fail(message: string): void { if (!this.disposed) { this.dispose(); this.options.failed(message) } }
+  private fail(message: string): void {
+    if (this.disposed) return
+    const interrupted = this.unfinishedExplicitInput()
+    this.dispose()
+    if (interrupted) this.options.failed(message, interrupted)
+    else this.options.failed(message)
+  }
   dispose(): void {
     this.disposed = true; this.epoch++
     if (this.inputTimer !== null) clearTimeout(this.inputTimer)

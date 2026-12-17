@@ -68,9 +68,17 @@ def test_preparation_ocr_requires_live_lease_and_observation_permission(tmp_path
         sid,_=advance_to_study(client,child_id='child-primary-4')
         db=Database(tmp_path/'test.db')
         with db.connect() as c:
-            c.execute("UPDATE daily_session SET state='homework_capture',observation_status=? WHERE session_id=?",('paused' if restriction=='paused' else 'enabled',sid)); c.commit()
+            c.execute("UPDATE daily_session SET state='homework_capture',observation_status='enabled' WHERE session_id=?", (sid,))
+            c.commit()
         if restriction=='paused': DeviceRegistry(db).register(sid,'document_camera','a'*64,{})
         assert client.post(f'/v1/sessions/{sid}/document-monitor/start',json={'client_action_id':'synthetic-start'}).status_code==200
+        if restriction == 'paused':
+            # An already registered device is still not permission to read
+            # after the parent pauses. Registering after the pause is forbidden.
+            with db.connect() as c:
+                assert c.execute("SELECT 1 FROM sensor_lease WHERE session_id=? AND device_type='document_camera' AND status='active'", (sid,)).fetchone()
+                c.execute("UPDATE daily_session SET observation_status='paused' WHERE session_id=?", (sid,))
+                c.commit()
         response=client.post(f'/v1/sessions/{sid}/document-monitor/ocr',json={'image_base64':base64.b64encode(b'x'*2048).decode(),'client_action_id':'synthetic-ocr'})
         assert response.status_code==409
         with db.connect() as c:

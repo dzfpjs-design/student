@@ -2,7 +2,7 @@
 No runtime source parsing or arbitrary field-name passthrough.
 """
 
-LOGGER_SOURCE_SHA256 = '5cd432927a5f7ba217ca04d08e62bb30ff748b8e40272b95b0d0168fb59eb075'
+LOGGER_SOURCE_SHA256 = '28ec1013dc4025c2de1fe57f9d12f806d0744533e16ffbd0dd45c63572c6a323'
 ROUTES_SOURCE_SHA256 = 'f8205342306a4fbf62f1a9d54651ef8380e023c1a76f7d61159816747313ab14'
 EVENTS = frozenset(('app_process_started',
  'app_quit_codec_disposed',
@@ -367,6 +367,13 @@ BOOLEANS = BOOLEANS.union(('has_more','allowed','capture_ready'))
 ENUMS['scope'] = frozenset(('canonical_voice_only',))
 ENUMS['window'] = frozenset(('initial','recovery'))
 EVENTS = EVENTS.union(('voice.realtime.socket_open_failed', 'voice.realtime.socket_message_rejected'))
+EVENTS = EVENTS.union(('voice.realtime.socket_ended', 'voice.realtime.keepalive_acknowledged'))
+ENUMS['socket_end_kind'] = frozenset(('provider_error', 'policy_unconfirmed', 'owner_changed', 'invalid_payload',
+    'unconfirmed', 'local_close', 'local_failure', 'remote_close', 'transport_error', 'heartbeat_timeout',
+    'heartbeat_send_failed', 'provider_error_event', 'provider_response_failed'))
+ENUMS['socket_close_category'] = frozenset(('normal', 'going_away', 'no_status', 'abnormal', 'policy',
+    'server_error', 'service_restart', 'try_later', 'other'))
+ENUMS['socket_transport_category'] = frozenset(('reset', 'timeout', 'unreachable', 'broken_pipe', 'protocol', 'unknown'))
 ENUMS['socket_open_stage'] = frozenset(('policy', 'owner', 'configuration', 'preflight', 'dial', 'handshake', 'post_open_policy'))
 ENUMS['socket_open_failure'] = frozenset(('timeout', 'transport_error', 'http_rejected', 'socket_closed', 'other'))
 ENUMS['socket_open_retirement'] = frozenset(('none', 'provider_error', 'policy_unconfirmed', 'owner_changed', 'invalid_payload', 'unconfirmed', 'closed'))

@@ -6462,7 +6462,7 @@ def _create_app_without_money_owner(
             session_id,
             image_bytes,
             payload.client_action_id,
-            privacy_lifecycle.preferences()["raw_media_storage_allowed"],
+            (await run_local(privacy_lifecycle.preferences))["raw_media_storage_allowed"],
         )
         # Explicit "photograph this question" captures need the same bounded
         # page-reading fallback as continuous monitoring.  The service keeps
@@ -6473,10 +6473,14 @@ def _create_app_without_money_owner(
             session_id,
             artifact,
             image_bytes,
-            allowed=privacy_lifecycle.preferences()["cloud_model_text_allowed"],
+            allowed=(await run_local(privacy_lifecycle.preferences))["cloud_model_text_allowed"],
         )
-        artifact["ocr_review"] = ocr_review_queue.prepare(artifact, repository.get_workspace(session_id)["session"]["child_id"], session_id, payload.client_action_id)
-        behavior_integration.ocr_completed(session_id, artifact, payload.client_action_id)
+        def finish_capture():
+            child_id = repository.get_workspace(session_id)["session"]["child_id"]
+            artifact["ocr_review"] = ocr_review_queue.prepare(artifact, child_id, session_id, payload.client_action_id)
+            if not locally_restricted(artifact.get("details")):
+                behavior_integration.ocr_completed(session_id, artifact, payload.client_action_id)
+        await run_local(finish_capture)
         return artifact
 
     @application.get("/v1/sessions/{session_id}/document-monitor/previews")
@@ -6512,7 +6516,7 @@ def _create_app_without_money_owner(
                 return preview
             # The local preview is saved. Cloud review has its own source and
             # permission guards and must not hold up the next page or speech.
-            if document_vision.configured and privacy_lifecycle.preferences()['cloud_model_text_allowed']:
+            if document_vision.configured and (await run_local(privacy_lifecycle.preferences))['cloud_model_text_allowed']:
                 try:
                     cloud = await run_local(document_vision.stage_preview, session_id, preview, image,
                                             payload.expected_generation, payload.expected_lease_id,
@@ -6608,13 +6612,9 @@ def _create_app_without_money_owner(
         # Repeated monitoring frames stay ephemeral. VisualCaptureProducer may
         # retain exactly one encrypted source only if this artifact is later
         # accepted as a document page revision.
-        homework_capture = None
-
-        try:
-            capture_phase, monitor_generation = await run_local(document_monitoring.capture_scope, session_id)
-            def require_live_monitor() -> None:
-                document_monitoring.capture_scope(session_id, capture_phase, monitor_generation)
-
+        def prepare_capture(capture_phase, monitor_generation):
+            homework_capture = None
+            homework_child = None
             if capture_phase != 'study' and payload.trial_frame_id:
                 raise ValueError('document trial frame not authorized for this phase')
             paper_window = None
@@ -6624,7 +6624,8 @@ def _create_app_without_money_owner(
                 with database.connect() as connection:
                     connection.execute('BEGIN')
                     session = document_monitoring._active_study_session(session_id, connection)
-                    homework_capture = HomeworkVisionCapture.current(connection, session_id, monitor_generation, session['child_id'])
+                    homework_child = session['child_id']
+                    homework_capture = HomeworkVisionCapture.current(connection, session_id, monitor_generation, homework_child)
                     if payload.paper_context:
                         from .document_work_alignment import open_window
                         paper_window = open_window(connection, session_id, session['child_id'],
@@ -6653,22 +6654,35 @@ def _create_app_without_money_owner(
                 if (prior_details.get('monitor_generation') != monitor_generation
                         or prior_details.get('monitor_capture_phase', 'study') != capture_phase):
                     raise ValueError('DOCUMENT_CAPTURE_RESULT_OUT_OF_SCOPE')
-                await run_local(document_trial_capture.bind_ocr, session_id, payload.trial_frame_id, existing['artifact_id'], frame_digest)
+                document_trial_capture.bind_ocr(session_id, payload.trial_frame_id, existing['artifact_id'], frame_digest)
                 replayed = media_ai._artifact_for_workflow(existing["artifact_id"])
                 publication = replayed.get('details', {}).get('monitor_cloud_publication')
                 if publication is not None:
                     replayed['cloud_candidate_publication'] = publication
-                return replayed
+                return homework_capture, homework_child, paper_window, frame_digest, replayed
+            return homework_capture, homework_child, paper_window, frame_digest, None
+
+        try:
+            capture_phase, monitor_generation = await run_local(document_monitoring.capture_scope, session_id)
+            def require_live_monitor() -> None:
+                document_monitoring.capture_scope(session_id, capture_phase, monitor_generation)
+
+            homework_capture, homework_child, paper_window, frame_digest, replay = await run_local(
+                prepare_capture, capture_phase, monitor_generation)
+            if replay is not None:
+                return replay
             # CPU OCR must not occupy the event loop serving speech and stop.
             async with formal_reader(session_id, homework_capture):
-                await run_local(require_live_monitor)
-                if homework_capture:
-                    with database.connect() as connection:
-                        if homework_capture != HomeworkVisionCapture.current(
-                                connection, session_id, monitor_generation, session['child_id']):
-                            raise ValueError('DOCUMENT_HOMEWORK_CAPTURE_SOURCE_CHANGED')
-                document_operation_receipts.require_current_delivery(session_id, payload.client_action_id, 'ocr',
-                                                                     claim=True, frame_sha256=frame_digest)
+                def claim_frame():
+                    require_live_monitor()
+                    if homework_capture:
+                        with database.connect() as connection:
+                            if homework_capture != HomeworkVisionCapture.current(
+                                    connection, session_id, monitor_generation, homework_child):
+                                raise ValueError('DOCUMENT_HOMEWORK_CAPTURE_SOURCE_CHANGED')
+                    document_operation_receipts.require_current_delivery(session_id, payload.client_action_id, 'ocr',
+                                                                         claim=True, frame_sha256=frame_digest)
+                await run_local(claim_frame)
                 try:
                     artifact = await run_local(
                         ocr_workflow.process, session_id, image_bytes, payload.client_action_id, False,
@@ -6710,13 +6724,17 @@ def _create_app_without_money_owner(
             # insufficient grounds for ordinary, wider image fallback.
             text_review = single_frame and (needs_document_vision(artifact, include_diagram_hint=not geometry)
                                              or select_vision_rows(review_source))
-            geometry_only = False
-            if geometry and not text_review:
+            def should_review():
+                if text_review:
+                    return True
+                if not geometry:
+                    return False
                 with database.connect() as connection:
-                    geometry_only = bool(photo_consent_signature(connection, artifact['child_id'], document_vision))
-            if text_review or geometry_only:
+                    return bool(photo_consent_signature(connection, artifact['child_id'], document_vision))
+
+            if await run_local(should_review):
                 vision_request_id = "artifact:" + artifact["artifact_id"]
-                if privacy_lifecycle.preferences()["cloud_model_text_allowed"]:
+                if (await run_local(privacy_lifecycle.preferences))["cloud_model_text_allowed"]:
                     def vision_still_allowed() -> bool:
                         require_live_monitor()
                         return privacy_lifecycle.preferences()["cloud_model_text_allowed"]
@@ -6734,7 +6752,7 @@ def _create_app_without_money_owner(
                             child_id=artifact["child_id"], request_id=vision_request_id,
                             local_ocr_insufficient=True, session_id=session_id,
                             still_allowed=vision_still_allowed, review_result=review_source,
-                            photo_only=geometry_only,
+                            photo_only=not text_review,
                             **({"homework_capture": homework_capture} if homework_capture else {}),
                             orientation_degrees=(
                                 ((details.get("local_pipeline") or {}).get("quality") or {})
@@ -6784,7 +6802,7 @@ def _create_app_without_money_owner(
                                           monitor_changes, baseline=baseline,
                                           on_saved=saved_homework_ocr if capture_phase != 'study' else None)
             details = publication['details']
-            artifact["details"] = visual_capture.publish(visual_prepared) if visual_prepared else details
+            artifact["details"] = await run_local(visual_capture.publish, visual_prepared) if visual_prepared else details
             if publication['cloud_candidate_publication'] is not None:
                 artifact['cloud_candidate_publication'] = publication['cloud_candidate_publication']
             await run_local(document_trial_capture.bind_ocr, session_id, payload.trial_frame_id, artifact['artifact_id'], frame_digest)
@@ -6793,16 +6811,18 @@ def _create_app_without_money_owner(
                 'details': {'original_action_id': error.original_action_id}}) from error
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
-        if capture_phase == 'study' and payload.capture_kind == 'single_frame' and not locally_restricted(details):
-            behavior_integration.ocr_completed(session_id, artifact, payload.client_action_id)
         if capture_phase == 'study':
-            document_operation_receipts.record(session_id, payload.client_action_id, 'ocr', artifact['artifact_id'])
+            def finish_study_frame():
+                if payload.capture_kind == 'single_frame' and not locally_restricted(details):
+                    behavior_integration.ocr_completed(session_id, artifact, payload.client_action_id)
+                document_operation_receipts.record(session_id, payload.client_action_id, 'ocr', artifact['artifact_id'])
+            await run_local(finish_study_frame)
         return artifact
 
     @application.get('/v1/sessions/{session_id}/document-monitor/receipts/{operation}/{client_action_id}')
     async def document_operation_receipt(session_id: str, operation: str, client_action_id: str) -> dict:
         try:
-            return document_operation_receipts.read(session_id, client_action_id, operation)
+            return await run_local(document_operation_receipts.read, session_id, client_action_id, operation)
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -6842,20 +6862,20 @@ def _create_app_without_money_owner(
 
     @application.get('/v1/sessions/{session_id}/document-monitor/receipts')
     async def pending_document_receipts(session_id: str) -> list:
-        return document_operation_receipts.pending(session_id)
+        return await run_local(document_operation_receipts.pending, session_id)
 
     @application.post('/v1/sessions/{session_id}/document-monitor/receipts/{operation}/{client_action_id}/prepare')
     async def prepare_document_receipt(session_id: str, operation: str, client_action_id: str,
                                        payload: Optional[DocumentDeliveryPrepareRequest] = None) -> dict:
         try:
-            return document_operation_receipts.prepare(session_id, client_action_id, operation, payload.supersedes if payload else ())
+            return await run_local(document_operation_receipts.prepare, session_id, client_action_id, operation, payload.supersedes if payload else ())
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
     @application.post('/v1/sessions/{session_id}/document-monitor/receipts/{operation}/{client_action_id}/acknowledge')
     async def acknowledge_document_receipt(session_id: str, operation: str, client_action_id: str) -> dict:
         try:
-            return document_operation_receipts.acknowledge(session_id, client_action_id, operation)
+            return await run_local(document_operation_receipts.acknowledge, session_id, client_action_id, operation)
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -6868,7 +6888,7 @@ def _create_app_without_money_owner(
     @application.get("/v1/sessions/{session_id}/document-monitor/learning-context")
     async def document_learning_context(session_id: str) -> dict:
         try:
-            return document_learning.context_for_session(session_id)
+            return await run_local(document_learning.context_for_session, session_id)
         except ValueError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
 
@@ -6921,6 +6941,11 @@ def _create_app_without_money_owner(
 
     @application.post("/v1/sessions/{session_id}/document-monitor/revisions")
     async def record_document_monitor_revision(session_id: str, payload: DocumentMonitorRevisionRequest) -> dict:
+        # A page and its receipt form one operation. Drain a cancelled write
+        # before releasing the caller, without stalling the voice policy route.
+        return await run_local(_record_document_revision, session_id, payload)
+
+    def _record_document_revision(session_id: str, payload: DocumentMonitorRevisionRequest) -> dict:
         try:
             with database.connect() as connection:
                 captured = connection.execute("SELECT details_json FROM capture_artifact WHERE artifact_id=? AND session_id=?",
@@ -6939,11 +6964,11 @@ def _create_app_without_money_owner(
                 def saved_page(connection, revision):
                     document_operation_receipts.record(session_id, payload.client_action_id, 'revision',
                         revision['artifact_id'], revision['revision_id'], connection=connection)
-                revision = await asyncio.to_thread(document_monitoring.record_revision,
+                revision = document_monitoring.record_revision(
                     session_id, payload.artifact_id, payload.content_signature, payload.client_action_id,
                     expected_generation=epoch, expected_phase=phase, _before_record=claim_page, _on_recorded=saved_page)
                 return revision
-            revision = await asyncio.to_thread(visual_capture.record_revision,
+            revision = visual_capture.record_revision(
                 session_id, payload.artifact_id, payload.content_signature, payload.client_action_id,
                 expected_generation=epoch, _before_record=claim_page,
             )
